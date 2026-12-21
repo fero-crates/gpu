@@ -1,24 +1,54 @@
 //! Internal Hardware Abstraction Layer (HAL) dispatching to native OS GPU backends.
 
-#[cfg(target_os = "macos")]
+mod noop;
+
+#[cfg(all(target_os = "macos", feature = "metal"))]
 mod metal;
-#[cfg(target_os = "macos")]
+#[cfg(all(target_os = "macos", feature = "metal"))]
 pub(crate) use metal::{
     HalAdapter, HalBlas, HalBuffer, HalComputePipeline, HalDevice, HalInstance, HalQuerySet,
     HalRenderPipeline, HalSampler, HalShaderModule, HalSurface, HalSurfaceTexture, HalTexture,
     HalTextureView, HalTlas,
 };
+#[cfg(all(target_os = "macos", not(feature = "metal")))]
+pub(crate) use noop::{
+    HalAdapter, HalBlas, HalBuffer, HalComputePipeline, HalDevice, HalInstance, HalQuerySet,
+    HalRenderPipeline, HalSampler, HalShaderModule, HalSurface, HalSurfaceTexture, HalTexture,
+    HalTextureView, HalTlas,
+};
 
-#[cfg(target_os = "windows")]
+#[cfg(all(target_os = "windows", feature = "dx12"))]
 mod dx12;
-#[cfg(any(target_os = "linux", target_os = "windows", target_os = "android"))]
+#[cfg(all(target_os = "windows", not(feature = "dx12")))]
+mod dx12 {
+    pub(crate) use crate::hal::noop::*;
+}
+
+#[cfg(all(
+    any(target_os = "linux", target_os = "windows", target_os = "android"),
+    feature = "vulkan"
+))]
 mod vulkan;
+#[cfg(all(target_os = "windows", not(feature = "vulkan")))]
+mod vulkan {
+    pub(crate) use crate::hal::noop::*;
+}
+
 #[cfg(target_os = "windows")]
 mod windows;
 
 use std::sync::Arc;
 
-#[cfg(any(target_os = "linux", target_os = "android"))]
+#[cfg(all(
+    any(target_os = "linux", target_os = "android"),
+    not(feature = "vulkan")
+))]
+pub(crate) use noop::{
+    HalAdapter, HalBlas, HalBuffer, HalComputePipeline, HalDevice, HalInstance, HalQuerySet,
+    HalRenderPipeline, HalSampler, HalShaderModule, HalSurface, HalSurfaceTexture, HalTexture,
+    HalTextureView, HalTlas,
+};
+#[cfg(all(any(target_os = "linux", target_os = "android"), feature = "vulkan"))]
 pub(crate) use vulkan::{
     HalAdapter, HalBlas, HalBuffer, HalComputePipeline, HalDevice, HalInstance, HalQuerySet,
     HalRenderPipeline, HalSampler, HalShaderModule, HalSurface, HalSurfaceTexture, HalTexture,
@@ -31,9 +61,15 @@ pub(crate) use windows::{
     HalTextureView, HalTlas,
 };
 
-#[cfg(target_arch = "wasm32")]
+#[cfg(all(target_arch = "wasm32", feature = "webgpu"))]
 mod web;
-#[cfg(target_arch = "wasm32")]
+#[cfg(all(target_arch = "wasm32", not(feature = "webgpu")))]
+pub(crate) use noop::{
+    HalAdapter, HalBlas, HalBuffer, HalComputePipeline, HalDevice, HalInstance, HalQuerySet,
+    HalRenderPipeline, HalSampler, HalShaderModule, HalSurface, HalSurfaceTexture, HalTexture,
+    HalTextureView, HalTlas,
+};
+#[cfg(all(target_arch = "wasm32", feature = "webgpu"))]
 pub(crate) use web::{
     HalAdapter, HalBlas, HalBuffer, HalComputePipeline, HalDevice, HalInstance, HalQuerySet,
     HalRenderPipeline, HalSampler, HalShaderModule, HalSurface, HalSurfaceTexture, HalTexture,
@@ -46,7 +82,7 @@ use crate::types::{
 };
 
 /// Metal buffer index where vertex buffer slots begin (`0..23` reserved for bind groups).
-#[cfg(target_os = "macos")]
+#[cfg(all(target_os = "macos", feature = "metal"))]
 pub(crate) const VERTEX_BUFFER_SLOT_BASE: u32 = 24;
 
 /// Flattened bind group resource stored for command encoding.

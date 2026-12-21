@@ -1,0 +1,248 @@
+//! Fallback no-op HAL used when a platform GPU backend feature is disabled.
+
+#![allow(dead_code)]
+
+use crate::{
+    error::{GpuError, GpuResult},
+    hal::RecordedCommand,
+    types::{
+        AdapterInfo, Backend, Backends, BlasDescriptor, BufferDescriptor, CompositeAlphaMode,
+        ComputePipelineDescriptor, DeviceDescriptor, DeviceType, Extent3d, Features, Limits,
+        Origin3d, PresentMode, QuerySetDescriptor, RenderPipelineDescriptor, RequestAdapterOptions,
+        SamplerDescriptor, ShaderSource, SurfaceCapabilities, SurfaceConfiguration, SurfaceTarget,
+        TexelCopyBufferLayout, TextureDescriptor, TextureFormat, TextureViewDescriptor,
+        TlasDescriptor,
+    },
+};
+
+#[derive(Clone)]
+pub(crate) struct HalInstance;
+
+#[derive(Clone)]
+pub(crate) struct HalAdapter;
+
+#[derive(Clone)]
+pub(crate) struct HalDevice;
+
+#[derive(Clone)]
+pub(crate) struct HalBuffer;
+
+#[derive(Clone)]
+pub(crate) struct HalTexture;
+
+#[derive(Clone)]
+pub(crate) struct HalTextureView;
+
+#[derive(Clone)]
+pub(crate) struct HalSampler;
+
+#[derive(Clone)]
+pub(crate) struct HalQuerySet;
+
+#[derive(Clone)]
+pub(crate) struct HalBlas;
+
+#[derive(Clone)]
+pub(crate) struct HalTlas;
+
+#[derive(Clone)]
+pub(crate) struct HalShaderModule;
+
+#[derive(Clone)]
+pub(crate) struct HalRenderPipeline;
+
+#[derive(Clone)]
+pub(crate) struct HalComputePipeline;
+
+pub(crate) struct HalSurface;
+
+pub(crate) struct HalSurfaceTexture;
+
+fn disabled_err<T>() -> GpuResult<T> {
+    Err(GpuError::Unsupported(
+        "GPU backend feature is disabled for this target".to_string(),
+    ))
+}
+
+impl HalInstance {
+    pub(crate) fn new(_backends: Backends) -> HalInstance {
+        HalInstance
+    }
+
+    pub(crate) fn enumerate_adapters(&self) -> Vec<HalAdapter> {
+        Vec::new()
+    }
+
+    pub(crate) fn request_adapter(
+        &self,
+        _options: &RequestAdapterOptions,
+    ) -> GpuResult<HalAdapter> {
+        Err(GpuError::NoAdapter(
+            "no GPU backend feature enabled for this target".to_string(),
+        ))
+    }
+
+    pub(crate) fn create_surface(&self, _target: SurfaceTarget) -> GpuResult<HalSurface> {
+        disabled_err()
+    }
+}
+
+impl HalAdapter {
+    pub(crate) fn get_info(&self) -> AdapterInfo {
+        AdapterInfo {
+            name: "Disabled".to_string(),
+            vendor: 0,
+            device: 0,
+            device_type: DeviceType::Other,
+            backend: Backend::Vulkan,
+        }
+    }
+
+    pub(crate) fn limits(&self) -> Limits {
+        Limits::default()
+    }
+
+    pub(crate) fn features(&self) -> Features {
+        Features::NONE
+    }
+
+    pub(crate) fn request_device(&self, _desc: &DeviceDescriptor) -> GpuResult<HalDevice> {
+        disabled_err()
+    }
+}
+
+impl HalDevice {
+    pub(crate) fn create_buffer(&self, _desc: &BufferDescriptor) -> GpuResult<HalBuffer> {
+        disabled_err()
+    }
+
+    pub(crate) fn create_buffer_with_data(
+        &self,
+        _desc: &BufferDescriptor,
+        _data: &[u8],
+    ) -> GpuResult<HalBuffer> {
+        disabled_err()
+    }
+
+    pub(crate) fn create_texture(&self, _desc: &TextureDescriptor) -> GpuResult<HalTexture> {
+        disabled_err()
+    }
+
+    pub(crate) fn create_sampler(&self, _desc: &SamplerDescriptor) -> GpuResult<HalSampler> {
+        disabled_err()
+    }
+
+    pub(crate) fn create_query_set(&self, _desc: &QuerySetDescriptor) -> GpuResult<HalQuerySet> {
+        disabled_err()
+    }
+
+    pub(crate) fn create_blas(&self, _desc: &BlasDescriptor) -> GpuResult<HalBlas> {
+        disabled_err()
+    }
+
+    pub(crate) fn create_tlas(&self, _desc: &TlasDescriptor) -> GpuResult<HalTlas> {
+        disabled_err()
+    }
+
+    pub(crate) fn create_shader_module(
+        &self,
+        _label: Option<&str>,
+        _source: &ShaderSource,
+    ) -> GpuResult<HalShaderModule> {
+        disabled_err()
+    }
+
+    pub(crate) fn create_render_pipeline(
+        &self,
+        _desc: &RenderPipelineDescriptor,
+    ) -> GpuResult<HalRenderPipeline> {
+        disabled_err()
+    }
+
+    pub(crate) fn create_compute_pipeline(
+        &self,
+        _desc: &ComputePipelineDescriptor,
+    ) -> GpuResult<HalComputePipeline> {
+        disabled_err()
+    }
+
+    pub(crate) fn write_buffer(
+        &self,
+        _buffer: &HalBuffer,
+        _offset: u64,
+        _data: &[u8],
+    ) -> GpuResult<()> {
+        disabled_err()
+    }
+
+    pub(crate) fn write_texture(
+        &self,
+        _dst: &HalTexture,
+        _mip_level: u32,
+        _origin: Origin3d,
+        _data: &[u8],
+        _layout: TexelCopyBufferLayout,
+        _size: Extent3d,
+    ) -> GpuResult<()> {
+        disabled_err()
+    }
+
+    pub(crate) fn read_buffer_blocking(
+        &self,
+        _buffer: &HalBuffer,
+        _offset: u64,
+        _size: u64,
+    ) -> GpuResult<Vec<u8>> {
+        disabled_err()
+    }
+
+    pub(crate) fn submit(&self, _command_buffers: &[Vec<RecordedCommand>]) -> GpuResult<()> {
+        disabled_err()
+    }
+
+    pub(crate) fn poll_wait(&self) {}
+}
+
+impl HalBuffer {
+    pub(crate) fn write_mapped(&self, _offset: u64, _data: &[u8]) -> GpuResult<()> {
+        disabled_err()
+    }
+}
+
+impl HalTexture {
+    pub(crate) fn create_view(&self, _desc: &TextureViewDescriptor) -> GpuResult<HalTextureView> {
+        disabled_err()
+    }
+}
+
+impl HalSurface {
+    pub(crate) fn get_capabilities(&self, _adapter: &HalAdapter) -> SurfaceCapabilities {
+        SurfaceCapabilities {
+            formats: vec![TextureFormat::Bgra8UnormSrgb],
+            present_modes: vec![PresentMode::Fifo],
+            alpha_modes: vec![CompositeAlphaMode::Opaque],
+        }
+    }
+
+    pub(crate) fn configure(
+        &mut self,
+        _device: &HalDevice,
+        _config: &SurfaceConfiguration,
+    ) -> GpuResult<()> {
+        disabled_err()
+    }
+
+    pub(crate) fn get_current_texture(&self) -> GpuResult<HalSurfaceTexture> {
+        disabled_err()
+    }
+}
+
+impl HalSurfaceTexture {
+    pub(crate) fn create_view(&self, _format: TextureFormat) -> HalTextureView {
+        HalTextureView
+    }
+
+    pub(crate) fn present(self) -> GpuResult<()> {
+        disabled_err()
+    }
+}

@@ -1,9 +1,20 @@
 [package]
 name = "gpu"
-version = "0.2.0"
+version = "0.2.1"
 description = "Cross-platform safe GPU compute and rendering library for Fero (Metal, Direct3D 12, Vulkan, WebGPU)"
 license = "MIT"
 repository = "https://github.com/fero-crates/gpu"
 authors = ["Fero Contributors"]
 categories = ["graphics", "game-development"]
 keywords = ["gpu", "metal", "dx12", "vulkan", "wgsl"]
+
+[features]
+default = ["wgsl", "vulkan", "dx12", "metal", "webgpu"]
+wgsl = []
+vulkan = []
+dx12 = []
+metal = []
+webgpu = []
+
+[doc]
+all-features = true

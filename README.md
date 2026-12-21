@@ -31,3 +31,7 @@ let (device, queue) = adapter.request_device(&DeviceDescriptor::default()).unwra
 ## License
 
 MIT
+
+## Feature Flags
+
+All backends and the WGSL compiler are enabled by default (`default = ["wgsl", "vulkan", "dx12", "metal", "webgpu"]`). Disable `wgsl` when shipping precompiled native shaders, or select a single backend on Windows (`dx12` vs `vulkan`).

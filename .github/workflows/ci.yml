@@ -70,3 +70,7 @@ jobs:
           fero check -D warnings --target linux-x64
           fero check -D warnings --target windows-x64
           fero check -D warnings --target js-wasm32
+          fero check -D warnings --no-default-features --target linux-x64
+          fero check -D warnings --no-default-features -F dx12 --target windows-x64
+          fero check -D warnings --no-default-features -F vulkan --target windows-x64
+          fero check -D warnings --no-default-features -F webgpu --target js-wasm32
