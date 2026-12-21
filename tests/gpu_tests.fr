@@ -2,8 +2,7 @@
 use gpu::{
     AccelerationStructureFlags, AccelerationStructureGeometryFlags, AddressMode, BlasDescriptor,
     BlasTriangleGeometry, BlasTriangleGeometrySizeDescriptor, Features, FilterMode, IndexFormat,
-    SamplerBindingType, SamplerDescriptor, StorageTextureAccess, TextureSampleType,
-    TextureViewDimension, TlasDescriptor, TlasInstance,
+    StorageTextureAccess, TlasDescriptor, TlasInstance,
 };
 use gpu::{
     Backends, BindGroupDescriptor, BindGroupEntry, BindGroupLayoutDescriptor, BindGroupLayoutEntry,
@@ -15,10 +14,11 @@ use gpu::{
     PipelineLayoutDescriptor, PrimitiveState, QuerySetDescriptor, QueryType, Queue,
     RenderBundleDescriptor, RenderBundleEncoderDescriptor, RenderPassColorAttachment,
     RenderPassDepthStencilAttachment, RenderPassDescriptor, RenderPipelineDescriptor,
-    RequestAdapterOptions, ShaderModuleDescriptor, ShaderSource, ShaderStages, StencilFaceState,
-    StencilOperation, StencilState, StoreOp, TexelCopyBufferInfo, TexelCopyBufferLayout,
-    TexelCopyTextureInfo, TextureAspect, TextureDescriptor, TextureDimension, TextureFormat,
-    TextureUsages, TextureViewDescriptor, VertexAttribute, VertexBufferLayout, VertexFormat,
+    RequestAdapterOptions, SamplerBindingType, SamplerDescriptor, ShaderModuleDescriptor,
+    ShaderSource, ShaderStages, StencilFaceState, StencilOperation, StencilState, StoreOp,
+    TexelCopyBufferInfo, TexelCopyBufferLayout, TexelCopyTextureInfo, TextureAspect,
+    TextureDescriptor, TextureDimension, TextureFormat, TextureSampleType, TextureUsages,
+    TextureViewDescriptor, TextureViewDimension, VertexAttribute, VertexBufferLayout, VertexFormat,
     VertexState, VertexStepMode, wgsl_to_hlsl, wgsl_to_msl, wgsl_to_spirv,
 };
 
