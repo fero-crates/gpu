@@ -229,6 +229,8 @@ struct SpirvBuilder {
     struct_fields: HashMap<u32, Vec<(String, u32)>>,
     globals: HashMap<String, VarInfo>,
     helper_fns: HashMap<String, (u32, u32)>, // name -> (fn_id, ret_ty_id)
+    array_elem_types: HashMap<u32, u32>,     // OpTypeArray id -> elem type id
+    fn_vars: Vec<u32>,                       // Function-scoped OpVariable instructions
     uses_subgroups: bool,
 }
 
@@ -253,6 +255,8 @@ impl SpirvBuilder {
             struct_fields: HashMap::new(),
             globals: HashMap::new(),
             helper_fns: HashMap::new(),
+            array_elem_types: HashMap::new(),
+            fn_vars: Vec::new(),
             uses_subgroups: false,
         }
     }
@@ -625,6 +629,10 @@ impl SpirvBuilder {
                     _ => (self.ty_f32(), 4),
                 };
                 if let Some(TypeArg::Int(n)) = ty.generics.get(1) {
+                    let key = format!("arr_{}_{}", elem_id, n);
+                    if let Some(&id) = self.type_cache.get(&key) {
+                        return id;
+                    }
                     let len_id = self.const_u32_id(*n);
                     let id = self.alloc_id();
                     push_inst(
@@ -632,6 +640,8 @@ impl SpirvBuilder {
                         OP_TYPE_ARRAY,
                         &[id, elem_id, len_id],
                     );
+                    self.type_cache.insert(key, id);
+                    self.array_elem_types.insert(id, elem_id);
                     id
                 } else {
                     let id = self.alloc_id();
@@ -844,10 +854,12 @@ impl SpirvBuilder {
         let entry_lbl = self.alloc_id();
         push_inst(&mut fn_body, OP_LABEL, &[entry_lbl]);
 
+        self.fn_vars.clear();
+        let mut stmts_body = Vec::new();
         let mut local_vars: HashMap<String, (u32, u32)> = HashMap::new();
         let entry_out = EntryOut::None;
         let terminated = self.emit_stmts(
-            &mut fn_body,
+            &mut stmts_body,
             &f.body,
             &mut locals,
             &mut local_vars,
@@ -855,6 +867,8 @@ impl SpirvBuilder {
             None,
             f.ret_ty.is_some(),
         );
+        fn_body.extend(std::mem::take(&mut self.fn_vars));
+        fn_body.extend(stmts_body);
         if !terminated {
             if f.ret_ty.is_some() {
                 let z = self.const_f32_id(0.0);
@@ -1035,10 +1049,13 @@ impl SpirvBuilder {
         push_inst(&mut fn_body, OP_FUNCTION, &[void_ty, fn_id, 0, fn_ty]);
         push_inst(&mut fn_body, OP_LABEL, &[entry_lbl]);
 
+        self.fn_vars.clear();
+        let mut stmts_body = Vec::new();
+
         let mut init_loads = Vec::new();
         for (name, &(var_id, ty_id)) in local_vars.iter() {
             let loaded = self.alloc_id();
-            push_inst(&mut fn_body, OP_LOAD, &[ty_id, loaded, var_id]);
+            push_inst(&mut stmts_body, OP_LOAD, &[ty_id, loaded, var_id]);
             init_loads.push((name.clone(), loaded, ty_id));
         }
         for (name, val_id, ty_id) in init_loads.into_iter() {
@@ -1050,17 +1067,17 @@ impl SpirvBuilder {
             let mut ops = vec![struct_ty, 0];
             for &(var_id, fty) in field_vars.iter() {
                 let loaded = self.alloc_id();
-                push_inst(&mut fn_body, OP_LOAD, &[fty, loaded, var_id]);
+                push_inst(&mut stmts_body, OP_LOAD, &[fty, loaded, var_id]);
                 ops.push(loaded);
             }
             let st_val = self.alloc_id();
             ops[1] = st_val;
-            push_inst(&mut fn_body, OP_COMPOSITE_CONSTRUCT, &ops);
+            push_inst(&mut stmts_body, OP_COMPOSITE_CONSTRUCT, &ops);
             locals.insert(pname, (st_val, struct_ty));
         }
 
         let terminated = self.emit_stmts(
-            &mut fn_body,
+            &mut stmts_body,
             &f.body,
             &mut locals,
             &mut local_vars,
@@ -1068,6 +1085,8 @@ impl SpirvBuilder {
             None,
             false,
         );
+        fn_body.extend(std::mem::take(&mut self.fn_vars));
+        fn_body.extend(stmts_body);
         if !terminated {
             push_inst(&mut fn_body, OP_RETURN, &[]);
         }
@@ -1114,7 +1133,11 @@ impl SpirvBuilder {
                         };
                         let ptr_ty = self.ty_ptr(SC_FUNCTION, val_ty);
                         let var_id = self.alloc_id();
-                        push_inst(body, OP_VARIABLE, &[ptr_ty, var_id, SC_FUNCTION]);
+                        push_inst(
+                            &mut self.fn_vars,
+                            OP_VARIABLE,
+                            &[ptr_ty, var_id, SC_FUNCTION],
+                        );
                         if let Some((v, _)) = init_val {
                             push_inst(body, OP_STORE, &[var_id, v]);
                         }
@@ -1559,12 +1582,32 @@ impl SpirvBuilder {
                     Some((res, res_ty))
                 }
             }
-            Expr::Index { base, .. } => {
-                let ptr = self.emit_lvalue_ptr(body, expr, locals, local_vars)?;
-                if let Expr::Ident(ref gname) = **base {
-                    let elem_ty = self.globals.get(gname).and_then(|g| g.elem_ty_id)?;
+            Expr::Index { base, index } => {
+                if let Some(ptr) = self.emit_lvalue_ptr(body, expr, locals, local_vars) {
+                    if let Expr::Ident(ref gname) = **base {
+                        if let Some(elem_ty) = self.globals.get(gname).and_then(|g| g.elem_ty_id) {
+                            let res = self.alloc_id();
+                            push_inst(body, OP_LOAD, &[elem_ty, res, ptr]);
+                            return Some((res, elem_ty));
+                        }
+                    }
+                }
+                let (base_id, base_ty) = self.emit_expr(body, base, locals, local_vars)?;
+                let (idx_id, _) = self.emit_expr(body, index, locals, local_vars)?;
+                if let Some(&elem_ty) = self.array_elem_types.get(&base_ty) {
+                    let ptr_arr = self.ty_ptr(SC_FUNCTION, base_ty);
+                    let var_id = self.alloc_id();
+                    push_inst(
+                        &mut self.fn_vars,
+                        OP_VARIABLE,
+                        &[ptr_arr, var_id, SC_FUNCTION],
+                    );
+                    push_inst(body, OP_STORE, &[var_id, base_id]);
+                    let ptr_elem = self.ty_ptr(SC_FUNCTION, elem_ty);
+                    let chain = self.alloc_id();
+                    push_inst(body, OP_ACCESS_CHAIN, &[ptr_elem, chain, var_id, idx_id]);
                     let res = self.alloc_id();
-                    push_inst(body, OP_LOAD, &[elem_ty, res, ptr]);
+                    push_inst(body, OP_LOAD, &[elem_ty, res, chain]);
                     return Some((res, elem_ty));
                 }
                 None
@@ -1720,6 +1763,16 @@ impl SpirvBuilder {
                         let res = self.alloc_id();
                         push_inst(body, OP_CONVERT_F_TO_S, &[ity, res, src]);
                         Some((res, ity))
+                    }
+                    "array" => {
+                        let arr_ty = self.resolve_type(callee);
+                        let res = self.alloc_id();
+                        let mut ops = vec![arr_ty, res];
+                        for &(aid, _) in eval_args.iter() {
+                            ops.push(aid);
+                        }
+                        push_inst(body, OP_COMPOSITE_CONSTRUCT, &ops);
+                        Some((res, arr_ty))
                     }
                     "vec2" | "vec3" | "vec4" | "vec2f" | "vec3f" | "vec4f" => {
                         let ty = self.resolve_type(callee);

@@ -39,6 +39,7 @@ jobs:
           vulkaninfo --summary || true
 
       - name: Check formatting
+        if: runner.os != 'Windows'
         run: fero fmt --check
 
       - name: Run GPU tests (Linux Vulkan Lavapipe)

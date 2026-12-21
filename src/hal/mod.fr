@@ -67,57 +67,57 @@ pub(crate) enum BoundResource {
 /// Recorded triangle geometry for a BLAS build command.
 #[derive(Clone)]
 pub(crate) struct BlasGeometryBuildRecord {
-    pub vertex_buffer: HalBuffer,
-    pub vertex_offset: u64,
-    pub vertex_stride: u64,
-    pub vertex_format: VertexFormat,
-    pub vertex_count: u32,
-    pub index_buffer: Option<HalBuffer>,
-    pub index_offset: u64,
-    pub index_format: Option<IndexFormat>,
-    pub index_count: Option<u32>,
+    pub(crate) vertex_buffer: HalBuffer,
+    pub(crate) vertex_offset: u64,
+    pub(crate) vertex_stride: u64,
+    pub(crate) vertex_format: VertexFormat,
+    pub(crate) vertex_count: u32,
+    pub(crate) index_buffer: Option<HalBuffer>,
+    pub(crate) index_offset: u64,
+    pub(crate) index_format: Option<IndexFormat>,
+    pub(crate) index_count: Option<u32>,
     #[allow(dead_code)]
-    pub flags: AccelerationStructureGeometryFlags,
+    pub(crate) flags: AccelerationStructureGeometryFlags,
 }
 
 /// Recorded BLAS instance for a TLAS build command.
 #[derive(Clone)]
 pub(crate) struct TlasInstanceBuildRecord {
-    pub blas: HalBlas,
-    pub transform: [f32; 12],
+    pub(crate) blas: HalBlas,
+    pub(crate) transform: [f32; 12],
     #[allow(dead_code)]
-    pub custom_index: u32,
-    pub mask: u8,
-    pub opaque: bool,
+    pub(crate) custom_index: u32,
+    pub(crate) mask: u8,
+    pub(crate) opaque: bool,
 }
 
 /// Flattened entry inside a bind group.
 #[derive(Clone)]
 pub(crate) struct BoundEntry {
-    pub binding: u32,
-    pub visibility: ShaderStages,
+    pub(crate) binding: u32,
+    pub(crate) visibility: ShaderStages,
     #[allow(dead_code)]
-    pub ty: BindingType,
-    pub resource: BoundResource,
+    pub(crate) ty: BindingType,
+    pub(crate) resource: BoundResource,
 }
 
 /// Recorded color attachment for a render pass.
 #[derive(Clone)]
 pub(crate) struct ColorAttachmentRecord {
-    pub view: HalTextureView,
-    pub resolve_target: Option<HalTextureView>,
-    pub load_op: LoadOp<Color>,
-    pub store_op: StoreOp,
+    pub(crate) view: HalTextureView,
+    pub(crate) resolve_target: Option<HalTextureView>,
+    pub(crate) load_op: LoadOp<Color>,
+    pub(crate) store_op: StoreOp,
 }
 
 /// Recorded depth/stencil attachment for a render pass.
 #[derive(Clone)]
 pub(crate) struct DepthStencilAttachmentRecord {
-    pub view: HalTextureView,
-    pub depth_load_op: Option<LoadOp<f32>>,
-    pub depth_store_op: Option<StoreOp>,
-    pub stencil_load_op: Option<LoadOp<u32>>,
-    pub stencil_store_op: Option<StoreOp>,
+    pub(crate) view: HalTextureView,
+    pub(crate) depth_load_op: Option<LoadOp<f32>>,
+    pub(crate) depth_store_op: Option<StoreOp>,
+    pub(crate) stencil_load_op: Option<LoadOp<u32>>,
+    pub(crate) stencil_store_op: Option<StoreOp>,
 }
 
 /// Individual command recorded inside a render pass.

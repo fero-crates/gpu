@@ -17,11 +17,11 @@ use crate::{
 #[allow(dead_code)]
 #[derive(Copy, Clone, Debug)]
 pub(crate) struct ReflectedBinding {
-    pub group: u32,
-    pub binding: u32,
+    pub(crate) group: u32,
+    pub(crate) binding: u32,
     /// Vulkan `VkDescriptorType` numeric value (0=SAMPLER, 2=SAMPLED_IMAGE, 3=STORAGE_IMAGE,
     /// 6=UNIFORM_BUFFER, 7=STORAGE_BUFFER).
-    pub vk_desc_type: u32,
+    pub(crate) vk_desc_type: u32,
 }
 
 /// Parses WGSL source code and compiles it to Apple Metal Shading Language (MSL).

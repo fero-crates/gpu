@@ -7,36 +7,36 @@ use crate::{
 
 #[derive(Clone, Debug)]
 pub(crate) struct AliasDecl {
-    pub name: String,
-    pub ty: TypeExpr,
+    pub(crate) name: String,
+    pub(crate) ty: TypeExpr,
 }
 
 #[derive(Clone, Debug)]
 pub(crate) struct Module {
-    pub aliases: Vec<AliasDecl>,
-    pub structs: Vec<StructDecl>,
-    pub globals: Vec<GlobalVar>,
-    pub consts: Vec<ConstDecl>,
-    pub functions: Vec<FuncDecl>,
+    pub(crate) aliases: Vec<AliasDecl>,
+    pub(crate) structs: Vec<StructDecl>,
+    pub(crate) globals: Vec<GlobalVar>,
+    pub(crate) consts: Vec<ConstDecl>,
+    pub(crate) functions: Vec<FuncDecl>,
 }
 
 #[derive(Clone, Debug)]
 pub(crate) struct Attr {
-    pub name: String,
-    pub args: Vec<String>,
+    pub(crate) name: String,
+    pub(crate) args: Vec<String>,
 }
 
 #[derive(Clone, Debug)]
 pub(crate) struct StructField {
-    pub attrs: Vec<Attr>,
-    pub name: String,
-    pub ty: TypeExpr,
+    pub(crate) attrs: Vec<Attr>,
+    pub(crate) name: String,
+    pub(crate) ty: TypeExpr,
 }
 
 #[derive(Clone, Debug)]
 pub(crate) struct StructDecl {
-    pub name: String,
-    pub fields: Vec<StructField>,
+    pub(crate) name: String,
+    pub(crate) fields: Vec<StructField>,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -51,24 +51,24 @@ pub(crate) enum AddressSpace {
 
 #[derive(Clone, Debug)]
 pub(crate) struct GlobalVar {
-    pub attrs: Vec<Attr>,
-    pub space: AddressSpace,
-    pub name: String,
-    pub ty: TypeExpr,
+    pub(crate) attrs: Vec<Attr>,
+    pub(crate) space: AddressSpace,
+    pub(crate) name: String,
+    pub(crate) ty: TypeExpr,
 }
 
 #[derive(Clone, Debug)]
 pub(crate) struct ConstDecl {
-    pub name: String,
-    pub ty: Option<TypeExpr>,
-    pub value: Expr,
+    pub(crate) name: String,
+    pub(crate) ty: Option<TypeExpr>,
+    pub(crate) value: Expr,
 }
 
 #[derive(Clone, Debug)]
 pub(crate) struct FuncParam {
-    pub attrs: Vec<Attr>,
-    pub name: String,
-    pub ty: TypeExpr,
+    pub(crate) attrs: Vec<Attr>,
+    pub(crate) name: String,
+    pub(crate) ty: TypeExpr,
 }
 
 #[derive(Clone, Debug, Copy, PartialEq, Eq)]
@@ -81,20 +81,20 @@ pub(crate) enum ShaderStage {
 
 #[derive(Clone, Debug)]
 pub(crate) struct FuncDecl {
-    pub attrs: Vec<Attr>,
-    pub stage: ShaderStage,
-    pub workgroup_size: [u32; 3],
-    pub name: String,
-    pub params: Vec<FuncParam>,
-    pub ret_attrs: Vec<Attr>,
-    pub ret_ty: Option<TypeExpr>,
-    pub body: Vec<Stmt>,
+    pub(crate) attrs: Vec<Attr>,
+    pub(crate) stage: ShaderStage,
+    pub(crate) workgroup_size: [u32; 3],
+    pub(crate) name: String,
+    pub(crate) params: Vec<FuncParam>,
+    pub(crate) ret_attrs: Vec<Attr>,
+    pub(crate) ret_ty: Option<TypeExpr>,
+    pub(crate) body: Vec<Stmt>,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) struct TypeExpr {
-    pub name: String,
-    pub generics: Vec<TypeArg>,
+    pub(crate) name: String,
+    pub(crate) generics: Vec<TypeArg>,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -105,9 +105,9 @@ pub(crate) enum TypeArg {
 
 #[derive(Clone, Debug)]
 pub(crate) struct SwitchCase {
-    pub selectors: Vec<Expr>,
-    pub is_default: bool,
-    pub body: Vec<Stmt>,
+    pub(crate) selectors: Vec<Expr>,
+    pub(crate) is_default: bool,
+    pub(crate) body: Vec<Stmt>,
 }
 
 #[derive(Clone, Debug)]

@@ -17,8 +17,8 @@ struct MslCtx<'a> {
 
 /// Result of translating WGSL into Apple MSL.
 pub(crate) struct MslTranslation {
-    pub source: String,
-    pub workgroup_sizes: HashMap<String, [u32; 3]>,
+    pub(crate) source: String,
+    pub(crate) workgroup_sizes: HashMap<String, [u32; 3]>,
 }
 
 /// Translates a parsed WGSL [`Module`] into Apple Metal Shading Language (MSL).
