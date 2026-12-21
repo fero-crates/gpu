@@ -1,0 +1,2061 @@
+//! Event Horizon — Interactive GPU Compute Singularity & Relativistic Particle Galaxy.
+//!
+//! Showcases `gpu` + `window` working together with 100% pure WGSL (Metal / DX12 / Vulkan):
+//! - **Compute Pass**: Simulates 32,768 relativistic plasma particles in a zero-copy `STORAGE |
+//!   VERTEX` buffer with tilted Kerr accretion dynamics, curl turbulence, helical polar jets,
+//!   binary tidal physics, and Chladni harmonic resonance.
+//! - **Backdrop Render Pass**: Procedural relativistic black hole with Schwarzschild event horizon
+//!   shadow, tilted Interstellar-style gravitationally lensed photon arches, Doppler beaming,
+//!   Einstein-ring starfield, and deep cosmic nebula.
+//! - **Instanced Particle Render Pass**: Renders all 32,768 silky velocity-stretched HDR plasma
+//!   filaments in a single additive instanced draw call (`pass.draw(6, 32768, 0, 0)`).
+//! - **GPU Telemetry HUD Pass**: Renders a frosted dark-glass top-right overlay with live FPS,
+//!   active regime, GPU adapter info, and keycap controls in a single instanced draw call (SDF
+//!   rounded panels + `R8Unorm` bitmap font atlas).
+//!
+//! # Controls
+//! - **Move Mouse**: Aim the interactive gravitational well
+//! - **Left Click (Hold)**: Spawn a singing gravity vortex around the cursor
+//! - **Right Click (Hold)**: Trigger a plasma shockwave repulsor
+//! - **Space**: Detonate a supernova relativistic shockwave pulse
+//! - **1 / 2 / 3** or **Mouse Wheel**: Switch cosmic regime:
+//!   1. *Gargantua Accretion* (tilted Kerr black hole + helical relativistic jets)
+//!   2. *Binary Tidal Dance* (fire & ice orbiting twin singularities)
+//!   3. *Harmonic Mandala* (breathing 6-fold cosmic Chladni-rose resonance)
+//! - **R**: Reset particle galaxy
+//! - **H**: Toggle top-right telemetry HUD visibility
+//! - **Esc**: Quit
+//!
+//! # Headless Snapshot Mode
+//! Pass `--snapshot <path.ppm> [frames] [mode]` to render offscreen without opening a window.
+
+use std::time::Instant;
+
+use gpu::{
+    Backends, BindGroupDescriptor, BindGroupEntry, BindGroupLayoutDescriptor, BindGroupLayoutEntry,
+    BindingResource, BindingType, BlendComponent, BlendFactor, BlendOperation, BlendState,
+    BufferBindingType, BufferDescriptor, BufferInitDescriptor, BufferUsages, Color,
+    ColorTargetState, ColorWrites, CommandEncoderDescriptor, CompositeAlphaMode,
+    ComputePipelineDescriptor, Device, DeviceDescriptor, Extent3d, FilterMode, FragmentState,
+    Instance, LoadOp, MultisampleState, Origin3d, PipelineLayoutDescriptor, PowerPreference,
+    PresentMode, PrimitiveState, Queue, RenderPassColorAttachment, RenderPassDescriptor,
+    RenderPipelineDescriptor, RequestAdapterOptions, SamplerBindingType, SamplerDescriptor,
+    ShaderModuleDescriptor, ShaderSource, ShaderStages, StoreOp, SurfaceConfiguration,
+    SurfaceTarget, TexelCopyBufferInfo, TexelCopyBufferLayout, TexelCopyTextureInfo, TextureAspect,
+    TextureDescriptor, TextureDimension, TextureFormat, TextureSampleType, TextureUsages,
+    TextureView, TextureViewDescriptor, TextureViewDimension, VertexAttribute, VertexBufferLayout,
+    VertexFormat, VertexState, VertexStepMode,
+};
+use window::{ElementState, Event, KeyCode, MouseButton, RawWindowHandle, Window, WindowAttributes};
+
+const PARTICLE_COUNT: u32 = 32768;
+const WORKGROUP_SIZE: u32 = 128;
+const MAX_HUD_INSTANCES: u32 = 512;
+const ATLAS_COLS: u32 = 16;
+const ATLAS_ROWS: u32 = 8;
+const CELL_SIZE: u32 = 8;
+const ATLAS_W: u32 = ATLAS_COLS * CELL_SIZE;
+const ATLAS_H: u32 = ATLAS_ROWS * CELL_SIZE;
+
+// ---------------------------------------------------------------------------
+// Pure WGSL Shaders (cross-compiles cleanly to MSL, SPIR-V, and HLSL)
+// ---------------------------------------------------------------------------
+
+const SIM_WGSL: &str = r#"
+struct SimUniforms {
+    time_dt_aspect_mode: vec4<f32>,
+    mouse_force: vec4<f32>,
+    pulse_params: vec4<f32>,
+};
+
+@group(0) @binding(0) var<uniform> u: SimUniforms;
+@group(0) @binding(1) var<storage, read_write> particles: array<vec4<f32> >;
+
+fn floor_f(x: f32) -> f32 {
+    let fi = f32(i32(x));
+    if x < fi {
+        return fi - 1.0;
+    }
+    return fi;
+}
+
+fn fract_f(x: f32) -> f32 {
+    return x - floor_f(x);
+}
+
+fn hash11(p: f32) -> f32 {
+    return fract_f(sin(p * 127.1 + 311.7) * 43758.5453);
+}
+
+@compute @workgroup_size(128, 1, 1)
+fn simulate(@builtin(global_invocation_id) gid: vec3<u32>) {
+    let idx = gid.x;
+    if idx >= 32768u {
+        return;
+    }
+
+    let base = idx * 2u;
+    let pv = particles[base];
+    let meta = particles[base + 1u];
+
+    var px = pv.x;
+    var py = pv.y;
+    var vx = pv.z;
+    var vy = pv.w;
+    var heat = meta.x;
+    var size = meta.y;
+    var phase = meta.z;
+    var layer = meta.w;
+
+    let time = u.time_dt_aspect_mode.x;
+    let dt = u.time_dt_aspect_mode.y;
+    let aspect = u.time_dt_aspect_mode.z;
+    let mode = u.time_dt_aspect_mode.w;
+    let pulse = u.pulse_params.x;
+
+    // 14-degree cinema tilt basis for Mode 0 accretion disk & jets
+    let tc = 0.9703;
+    let ts = 0.2419;
+
+    let r2 = px * px + py * py;
+    let r = sqrt(r2 + 0.0004);
+    let nx = px / r;
+    let ny = py / r;
+    let tx = -ny;
+    let ty = nx;
+
+    var ax = 0.0;
+    var ay = 0.0;
+
+    if mode < 0.5 {
+        // Mode 0: Tilted Gargantua Relativistic Accretion Disk + Helical Polar Jets
+        let dx = px * tc + py * ts;
+        let dy = -px * ts + py * tc;
+
+        if layer >= 0.935 {
+            // Needle-sharp helical relativistic polar jets (6.5% of particles)
+            var jet_dir = -1.0;
+            if phase > 3.14159 {
+                jet_dir = 1.0;
+            }
+            let helix_x = sin(dy * 14.0 - time * 6.0 * jet_dir + phase) * (0.018 + abs(dy) * 0.055);
+            let adx = (helix_x - dx) * 18.0;
+            let ady = jet_dir * (1.8 / (abs(dy) + 0.35));
+            ax = adx * tc - ady * ts;
+            ay = adx * ts + ady * tc;
+            heat = clamp(heat + dt * 1.6, 0.72, 1.0);
+        } else if layer >= 0.30 {
+            // Flat relativistic accretion disk orbiting in tilted plane
+            let flat_y = dy * 3.1;
+            let dr2 = dx * dx + flat_y * flat_y + 0.04;
+            let dr = sqrt(dr2);
+            let grav = 0.62 / dr2;
+            let swirl = 0.42 / (dr + 0.16);
+            let wave = sin(dr * 9.0 - time * 1.4 + phase) * 0.045;
+            let adx = -(dx / dr) * grav - (flat_y / dr) * swirl + (dx / dr) * wave;
+            let ady = -dy * 1.65 + (dx / dr) * swirl * 0.32;
+            ax = adx * tc - ady * ts;
+            ay = adx * ts + ady * tc;
+        } else {
+            // Outer gravitationally lensed Einstein halo & cosmic dust spiral
+            let grav = 0.38 / (r2 + 0.08);
+            let swirl = 0.24 / (r + 0.25);
+            let curl_x = cos(py * 3.2 + time * 0.45 + phase * 0.5) * 0.09;
+            let curl_y = -sin(px * 3.2 - time * 0.45 + phase * 0.5) * 0.09;
+            ax = -nx * grav + tx * swirl + curl_x;
+            ay = -ny * grav + ty * swirl + curl_y;
+        }
+    } else if mode < 1.5 {
+        // Mode 1: Fire & Ice Binary Singularity Tidal Dance
+        let sep = 0.48;
+        let a_ang = time * 0.55;
+        let c1x = cos(a_ang) * sep;
+        let c1y = sin(a_ang) * sep * 0.58;
+        let c2x = -c1x;
+        let c2y = -c1y;
+
+        let d1x = px - c1x;
+        let d1y = py - c1y;
+        let r1sq = d1x * d1x + d1y * d1y + 0.038;
+        let r1 = sqrt(r1sq);
+
+        let d2x = px - c2x;
+        let d2y = py - c2y;
+        let r2sq = d2x * d2x + d2y * d2y + 0.038;
+        let r2b = sqrt(r2sq);
+
+        let g1 = 0.32 / r1sq;
+        let g2 = 0.32 / r2sq;
+        let s1 = 0.34 / (r1 + 0.14);
+        let s2 = 0.34 / (r2b + 0.14);
+        let rep1 = 0.014 / (r1sq * r1sq + 0.002);
+        let rep2 = 0.014 / (r2sq * r2sq + 0.002);
+
+        ax = -(d1x / r1) * (g1 - rep1) - (d1y / r1) * s1 - (d2x / r2b) * (g2 - rep2) - (d2y / r2b) * s2;
+        ay = -(d1y / r1) * (g1 - rep1) + (d1x / r1) * s1 - (d2y / r2b) * (g2 - rep2) + (d2x / r2b) * s2;
+    } else {
+        // Mode 2: Sacred 6-Fold Cosmic Rose & Harmonic Resonance Mandala
+        let c3 = 4.0 * nx * nx * nx - 3.0 * nx;
+        let s3 = 3.0 * ny - 4.0 * ny * ny * ny;
+        let rot_c = cos(time * 0.55);
+        let rot_s = sin(time * 0.55);
+        let petal3 = c3 * rot_c + s3 * rot_s;
+        let petal6 = 2.0 * petal3 * petal3 - 1.0;
+
+        var target_r = 0.56 + 0.28 * petal3;
+        var swirl_dir = 0.42;
+        if layer < 0.36 {
+            target_r = 0.30 + 0.14 * petal6;
+            swirl_dir = -0.38;
+        } else if layer > 0.78 {
+            target_r = 0.88 + 0.09 * petal6;
+            swirl_dir = 0.25;
+        }
+
+        let r_err = r - target_r;
+        let ch_x = sin(py * 5.0 + time * 0.7) * 0.07;
+        let ch_y = cos(px * 5.0 - time * 0.7) * 0.07;
+        ax = -nx * r_err * 3.8 + tx * swirl_dir + ch_x;
+        ay = -ny * r_err * 3.8 + ty * swirl_dir + ch_y;
+    }
+
+    // Supernova radial pulse impulse
+    if pulse > 0.01 {
+        let wave_r = (1.0 - pulse) * 1.45;
+        let dist_w = abs(r - wave_r);
+        let ring_boost = pulse * 3.0 / (dist_w * dist_w * 24.0 + 0.08);
+        ax += (nx * 1.2 + tx * 0.8) * ring_boost;
+        ay += (ny * 1.2 + ty * 0.8) * ring_boost;
+        heat = clamp(heat + ring_boost * dt * 0.7, 0.0, 1.0);
+    }
+
+    // Interactive mouse gravity well / repulsor
+    let m_strength = u.mouse_force.z;
+    if abs(m_strength) > 0.01 {
+        let mdx = px - u.mouse_force.x;
+        let mdy = py - u.mouse_force.y;
+        let mr2 = mdx * mdx + mdy * mdy + 0.028;
+        let mr = sqrt(mr2);
+        let m_pull = m_strength * 0.65 / mr2;
+        let m_swirl = m_strength * 0.48 / (mr + 0.12);
+        ax += -(mdx / mr) * m_pull - (mdy / mr) * m_swirl;
+        ay += -(mdy / mr) * m_pull + (mdx / mr) * m_swirl;
+        heat = clamp(heat + abs(m_pull) * dt * 0.18, 0.0, 1.0);
+    }
+
+    // Symplectic Euler integration with gentle velocity damping
+    let damp = 1.0 - dt * 0.55;
+    vx = (vx + ax * dt) * damp;
+    vy = (vy + ay * dt) * damp;
+
+    // Clamp max relativistic speed to keep silky, controlled streaks
+    let spd2 = vx * vx + vy * vy;
+    if spd2 > 3.24 {
+        let inv_s = 1.8 / sqrt(spd2);
+        vx *= inv_s;
+        vy *= inv_s;
+    }
+
+    px += vx * dt;
+    py += vy * dt;
+
+    // Heat follows inner proximity & kinetic energy
+    let speed = sqrt(vx * vx + vy * vy);
+    let target_heat = clamp(speed * 0.34 + 0.22 / (r + 0.16) - 0.10, 0.05, 1.0);
+    heat = mix(heat, target_heat, clamp(dt * 2.4, 0.0, 1.0));
+
+    // Respawn particles swallowed by the event horizon or escaped off-screen
+    let swallowed = (mode < 0.5 && layer < 0.935 && r < 0.185);
+    let escaped = (abs(px) > aspect * 1.45 || abs(py) > 1.38);
+    let jet_done = (mode < 0.5 && layer >= 0.935 && r > 1.32);
+
+    if swallowed || escaped || jet_done {
+        let seed = f32(idx) * 0.731 + time * 19.37 + phase;
+        let h1 = hash11(seed);
+        let h2 = hash11(seed + 13.7);
+        let h3 = hash11(seed + 41.3);
+        let ang = h1 * 6.2831853;
+        if layer >= 0.935 && mode < 0.5 {
+            var sign_y = -1.0;
+            if phase > 3.14159 {
+                sign_y = 1.0;
+            }
+            let ldx = (h2 - 0.5) * 0.025;
+            let ldy = sign_y * (0.21 + h3 * 0.05);
+            px = ldx * tc - ldy * ts;
+            py = ldx * ts + ldy * tc;
+            let lvx = (h2 - 0.5) * 0.08;
+            let lvy = sign_y * (1.05 + h3 * 0.55);
+            vx = lvx * tc - lvy * ts;
+            vy = lvx * ts + lvy * tc;
+            heat = 0.92;
+        } else {
+            let spawn_r = 0.36 + h2 * 0.92;
+            if mode < 0.5 && layer >= 0.30 {
+                let ldx = cos(ang) * spawn_r;
+                let ldy = sin(ang) * spawn_r * 0.34;
+                px = ldx * tc - ldy * ts;
+                py = ldx * ts + ldy * tc;
+                let orb_v = sqrt(0.55 / (spawn_r + 0.08));
+                let lvx = -sin(ang) * orb_v * (0.88 + h3 * 0.24);
+                let lvy = cos(ang) * orb_v * 0.38 * (0.88 + h3 * 0.24);
+                vx = lvx * tc - lvy * ts;
+                vy = lvx * ts + lvy * tc;
+            } else {
+                px = cos(ang) * spawn_r;
+                py = sin(ang) * spawn_r;
+                let orb_v = sqrt(0.42 / (spawn_r + 0.10));
+                vx = -sin(ang) * orb_v * (0.85 + h3 * 0.3);
+                vy = cos(ang) * orb_v * (0.85 + h3 * 0.3);
+            }
+            heat = 0.18 + h3 * 0.30;
+        }
+        phase = ang;
+    }
+
+    particles[base] = vec4<f32>(px, py, vx, vy);
+    particles[base + 1u] = vec4<f32>(heat, size, phase, layer);
+}
+"#;
+
+const BACKDROP_WGSL: &str = r#"
+struct FrameUniforms {
+    time_dt_aspect_mode: vec4<f32>,
+    mouse_force: vec4<f32>,
+    pulse_params: vec4<f32>,
+};
+
+@group(0) @binding(0) var<uniform> u: FrameUniforms;
+
+struct VsOut {
+    @builtin(position) pos: vec4<f32>,
+    @location(0) uv: vec2<f32>,
+};
+
+@vertex
+fn vs_main(@builtin(vertex_index) vid: u32) -> VsOut {
+    let pts = array<vec2<f32>, 3>(
+        vec2<f32>(-1.0, -1.0),
+        vec2<f32>(3.0, -1.0),
+        vec2<f32>(-1.0, 3.0),
+    );
+    let p = pts[vid];
+    var out_v: VsOut;
+    out_v.pos = vec4<f32>(p, 0.0, 1.0);
+    out_v.uv = p;
+    return out_v;
+}
+
+fn sstep(e0: f32, e1: f32, x: f32) -> f32 {
+    let t = clamp((x - e0) / (e1 - e0), 0.0, 1.0);
+    return t * t * (3.0 - 2.0 * t);
+}
+
+fn floor_f(x: f32) -> f32 {
+    let fi = f32(i32(x));
+    if x < fi {
+        return fi - 1.0;
+    }
+    return fi;
+}
+
+fn fract_f(x: f32) -> f32 {
+    return x - floor_f(x);
+}
+
+fn scale2(v: vec2<f32>, s: f32) -> vec2<f32> {
+    return vec2<f32>(v.x * s, v.y * s);
+}
+
+fn scale3(v: vec3<f32>, s: f32) -> vec3<f32> {
+    return vec3<f32>(v.x * s, v.y * s, v.z * s);
+}
+
+fn mix3(a: vec3<f32>, b: vec3<f32>, t: f32) -> vec3<f32> {
+    return vec3<f32>(mix(a.x, b.x, t), mix(a.y, b.y, t), mix(a.z, b.z, t));
+}
+
+fn nebula_layer(p: vec2<f32>, t: f32) -> f32 {
+    var q = p;
+    var acc = 0.0;
+    var amp = 0.55;
+    var i: u32 = 0u;
+    while i < 4u {
+        let wx = sin(q.y * 1.9 + t * 0.18) + cos(q.x * 1.4 - t * 0.14);
+        let wy = cos(q.x * 1.9 - t * 0.16) - sin(q.y * 1.5 + t * 0.18);
+        q = vec2<f32>(q.x * 1.65 + wx * 0.42, q.y * 1.65 + wy * 0.42);
+        let ridge = 1.0 - abs(sin(q.x) * cos(q.y));
+        acc += ridge * ridge * amp;
+        amp *= 0.52;
+        i += 1u;
+    }
+    return acc;
+}
+
+fn star_layer(p: vec2<f32>, scale: f32, t: f32) -> f32 {
+    let gpx = p.x * scale;
+    let gpy = p.y * scale;
+    let cx = floor_f(gpx);
+    let cy = floor_f(gpy);
+    let fx = gpx - cx - 0.5;
+    let fy = gpy - cy - 0.5;
+    let h = fract_f(sin(cx * 127.1 + cy * 311.7) * 43758.5453);
+    if h < 0.935 {
+        return 0.0;
+    }
+    let ox = (fract_f(h * 19.13) - 0.5) * 0.68;
+    let oy = (fract_f(h * 47.71) - 0.5) * 0.68;
+    let dx = fx - ox;
+    let dy = fy - oy;
+    let d2 = dx * dx + dy * dy;
+    let tw = 0.65 + 0.35 * sin(t * (2.2 + h * 4.0) + h * 62.8);
+    let spark = 0.0014 / (d2 + 0.00045);
+    return spark * tw * sstep(0.935, 0.995, h);
+}
+
+@fragment
+fn fs_main(frag: VsOut) -> @location(0) vec4<f32> {
+    let time = u.time_dt_aspect_mode.x;
+    let aspect = u.time_dt_aspect_mode.z;
+    let mode = u.time_dt_aspect_mode.w;
+    let pulse = u.pulse_params.x;
+
+    let p = vec2<f32>(frag.uv.x * aspect, frag.uv.y);
+    let r = length(p);
+    var eh = 0.11;
+    var lens_strength = 0.015;
+    if mode < 0.5 {
+        eh = 0.215;
+        lens_strength = 0.052;
+    }
+
+    // Gravitational lensing warp of background space (Einstein ring distortion!)
+    let lens = 1.0 + lens_strength / (r * r + 0.016);
+    let swirl_ang = 0.16 / (r + 0.22) + time * 0.025;
+    let cs = cos(swirl_ang);
+    let sn = sin(swirl_ang);
+    let lensed = scale2(vec2<f32>(p.x * cs - p.y * sn, p.x * sn + p.y * cs), lens);
+
+    // Rich deep-space cosmic nebula backdrop
+    let n1 = nebula_layer(scale2(lensed, 1.15) + vec2<f32>(time * 0.03, -time * 0.015), time);
+    let n2 = nebula_layer(scale2(lensed, 2.05) - vec2<f32>(time * 0.04, time * 0.025), time * 1.2);
+
+    var col = vec3<f32>(0.006, 0.009, 0.024);
+    let indigo = vec3<f32>(0.07, 0.11, 0.36);
+    let magenta = vec3<f32>(0.42, 0.07, 0.34);
+    let amber = vec3<f32>(0.92, 0.38, 0.08);
+    let cyan = vec3<f32>(0.05, 0.44, 0.68);
+
+    col = col + scale3(indigo, clamp(n1 - 0.48, 0.0, 1.5) * 0.62);
+    col = col + scale3(magenta, clamp(n2 - 0.75, 0.0, 1.2) * 0.36);
+    col = col + scale3(cyan, clamp(n1 * n2 - 0.68, 0.0, 1.0) * 0.28);
+
+    // Crisp lensed multi-scale background starfield
+    let stars = star_layer(lensed, 13.0, time) * 0.72 + star_layer(lensed, 28.0, time) * 0.48;
+    col = col + scale3(vec3<f32>(0.82, 0.91, 1.0), stars * 0.88);
+
+    if mode < 0.5 {
+        // Mode 0: Tilted Gargantua Kerr Black Hole (14-degree cinematic tilt)
+        let tc = 0.9703;
+        let ts = 0.2419;
+        let dp = vec2<f32>(p.x * tc + p.y * ts, -p.x * ts + p.y * tc);
+
+        // Relativistic Doppler beaming: left approaching side hotter & brighter, right warmer
+        let doppler = clamp(1.0 - dp.x * 0.58, 0.42, 1.65);
+
+        // Glowing equatorial accretion disk plane with seamless molten plasma bands
+        let disk_y = abs(dp.y) * 4.4;
+        let disk_r = sqrt(dp.x * dp.x * 0.44 + disk_y * disk_y);
+        let band_ring = 0.032 / (disk_y * disk_y + 0.018) * (0.38 / (abs(r - 0.56) * 2.2 + 0.22));
+        let spiral_noise = 0.78 + 0.22 * sin(r * 16.0 - time * 2.8 + dp.x * 2.5 + n2 * 3.0);
+        let disk_col = mix3(
+            amber,
+            vec3<f32>(1.0, 0.88, 0.62),
+            sstep(0.18, -0.78, dp.x) * 0.88,
+        );
+        let disk_mask = sstep(eh * 0.95, eh + 0.05, r) * sstep(1.52, 0.28, disk_r);
+        col = col + scale3(disk_col, band_ring * spiral_noise * doppler * disk_mask * 0.92);
+
+        // Gravitationally lensed upper & lower Gargantua photon arches curving over the shadow!
+        let arch_r = eh + 0.058 + 0.022 * sstep(0.1, 0.9, abs(dp.y) / (r + 0.001));
+        let arch_dist = abs(r - arch_r);
+        let arch_glow = 0.0042 / (arch_dist * arch_dist + 0.00055);
+        let arch_polar = sstep(0.02, 0.55, abs(dp.y) / (r + 0.001));
+        let arch_wave = 0.78 + 0.22 * sin(dp.x * 16.0 - time * 3.0);
+        let arch_tint = mix3(
+            vec3<f32>(1.0, 0.44, 0.10),
+            vec3<f32>(1.0, 0.92, 0.74),
+            sstep(0.05, 0.0, arch_dist),
+        );
+        col = col + scale3(arch_tint, arch_glow * (0.35 + 0.65 * arch_polar) * arch_wave * doppler * 0.78);
+
+        // Razor-thin blazing photon sphere ring hugging the event horizon
+        let pr_dist = abs(r - eh);
+        let photon_ring = 0.0015 / (pr_dist * pr_dist + 0.000075);
+        col = col + scale3(vec3<f32>(1.0, 0.86, 0.64), photon_ring * 0.52);
+
+        // Soft sapphire atmospheric aura along the tilted polar jet axis
+        let jet_glow = 0.0018 / (dp.x * dp.x * 18.0 + 0.003) * sstep(eh + 0.02, eh + 0.25, abs(dp.y)) * sstep(1.25, 0.35, abs(dp.y));
+        col = col + scale3(vec3<f32>(0.16, 0.58, 1.0), jet_glow * 0.55);
+
+        // Pitch-black Schwarzschild event horizon shadow
+        let shadow = sstep(eh - 0.005, eh + 0.011, r);
+        col = scale3(col, shadow);
+
+        // Luminous front-side accretion bridge crossing in front of the black hole shadow!
+        let front_y = dp.y + 0.032;
+        let front_band = 0.0028 / (front_y * front_y * 16.0 + 0.0011) * sstep(eh + 0.18, 0.0, abs(dp.x));
+        let front_col = mix3(vec3<f32>(1.0, 0.48, 0.12), vec3<f32>(1.0, 0.90, 0.68), sstep(0.12, -0.22, dp.x));
+        col = col + scale3(front_col, front_band * doppler * 0.52);
+    } else if mode < 1.5 {
+        // Mode 1: Fire & Ice Binary Black Holes
+        let sep = 0.48;
+        let a_ang = time * 0.55;
+        let c1 = vec2<f32>(cos(a_ang) * sep, sin(a_ang) * sep * 0.58);
+        let c2 = vec2<f32>(-c1.x, -c1.y);
+        let r1 = length(p - c1);
+        let r2 = length(p - c2);
+
+        let bh_r = 0.095;
+        let pr1 = 0.0012 / (abs(r1 - bh_r) * abs(r1 - bh_r) + 0.00018);
+        let pr2 = 0.0012 / (abs(r2 - bh_r) * abs(r2 - bh_r) + 0.00018);
+        let aura1 = 0.009 / (r1 * r1 + 0.008);
+        let aura2 = 0.009 / (r2 * r2 + 0.008);
+
+        col = col + scale3(vec3<f32>(1.0, 0.46, 0.12), aura1 * 0.48 + pr1 * 0.42);
+        col = col + scale3(vec3<f32>(0.16, 0.68, 1.0), aura2 * 0.48 + pr2 * 0.42);
+        col = scale3(col, sstep(bh_r - 0.006, bh_r + 0.010, r1) * sstep(bh_r - 0.006, bh_r + 0.010, r2));
+    } else {
+        // Mode 2: Sacred 6-Fold Cosmic Rose Harmonic Resonance Backdrop
+        let nx = p.x / (r + 0.0001);
+        let ny = p.y / (r + 0.0001);
+        let c3 = 4.0 * nx * nx * nx - 3.0 * nx;
+        let s3 = 3.0 * ny - 4.0 * ny * ny * ny;
+        let rot_c = cos(time * 0.55);
+        let rot_s = sin(time * 0.55);
+        let petal3 = c3 * rot_c + s3 * rot_s;
+        let petal6 = 2.0 * petal3 * petal3 - 1.0;
+
+        let rose_r = 0.56 + 0.28 * petal3;
+        let inner_r = 0.30 + 0.14 * petal6;
+        let d_outer = abs(r - rose_r);
+        let d_inner = abs(r - inner_r);
+        let g_outer = 0.0028 / (d_outer * d_outer + 0.0012);
+        let g_inner = 0.0022 / (d_inner * d_inner + 0.0010);
+
+        col = col + scale3(vec3<f32>(0.88, 0.26, 0.62), g_outer * 0.38);
+        col = col + scale3(vec3<f32>(0.14, 0.82, 0.95), g_inner * 0.42);
+        let core_g = 0.0035 / (r * r + 0.0025);
+        col = col + scale3(vec3<f32>(1.0, 0.85, 0.55), core_g * 0.42);
+    }
+
+    // Expanding supernova shockwave ring on Space press
+    if pulse > 0.01 {
+        let wave_r = (1.0 - pulse) * 1.45;
+        let dw = abs(r - wave_r);
+        let shock = pulse * 0.0045 / (dw * dw + 0.0012);
+        col = col + scale3(vec3<f32>(0.55, 0.85, 1.0), shock * 0.85);
+    }
+
+    // Interactive mouse gravity aura
+    let mf = u.mouse_force.z;
+    if abs(mf) > 0.01 {
+        let md = length(p - vec2<f32>(u.mouse_force.x, u.mouse_force.y));
+        let mglow = 0.0045 / (md * md + 0.005);
+        var mcol = vec3<f32>(1.0, 0.35, 0.25);
+        if mf > 0.0 {
+            mcol = vec3<f32>(0.35, 0.85, 1.0);
+        }
+        col = col + scale3(mcol, mglow * 0.42);
+    }
+
+    // Soft cinema vignette + ACES-like filmic tonemap
+    let vig = sstep(1.90, 0.38, r);
+    col = scale3(col, 0.42 + 0.58 * vig);
+    col = col / (col + vec3<f32>(0.78, 0.78, 0.78));
+    return vec4<f32>(col, 1.0);
+}
+"#;
+
+const PARTICLE_WGSL: &str = r#"
+struct FrameUniforms {
+    time_dt_aspect_mode: vec4<f32>,
+    mouse_force: vec4<f32>,
+    pulse_params: vec4<f32>,
+};
+
+@group(0) @binding(0) var<uniform> u: FrameUniforms;
+
+struct VsOut {
+    @builtin(position) pos: vec4<f32>,
+    @location(0) local: vec2<f32>,
+    @location(1) color: vec4<f32>,
+};
+
+fn scale2(v: vec2<f32>, s: f32) -> vec2<f32> {
+    return vec2<f32>(v.x * s, v.y * s);
+}
+
+fn scale3(v: vec3<f32>, s: f32) -> vec3<f32> {
+    return vec3<f32>(v.x * s, v.y * s, v.z * s);
+}
+
+fn mix3(a: vec3<f32>, b: vec3<f32>, t: f32) -> vec3<f32> {
+    return vec3<f32>(mix(a.x, b.x, t), mix(a.y, b.y, t), mix(a.z, b.z, t));
+}
+
+@vertex
+fn vs_main(
+    @builtin(vertex_index) vid: u32,
+    @location(0) pv: vec4<f32>,
+    @location(1) meta: vec4<f32>,
+) -> VsOut {
+    let corners = array<vec2<f32>, 6>(
+        vec2<f32>(-1.0, -1.0),
+        vec2<f32>(1.0, -1.0),
+        vec2<f32>(-1.0, 1.0),
+        vec2<f32>(1.0, -1.0),
+        vec2<f32>(1.0, 1.0),
+        vec2<f32>(-1.0, 1.0),
+    );
+    let corner = corners[vid];
+    let time = u.time_dt_aspect_mode.x;
+    let aspect = u.time_dt_aspect_mode.z;
+    let mode = u.time_dt_aspect_mode.w;
+    let pulse = u.pulse_params.x;
+
+    let pos = vec2<f32>(pv.x, pv.y);
+    let vel = vec2<f32>(pv.z, pv.w);
+    let heat = meta.x;
+    let base_sz = meta.y;
+    let layer = meta.w;
+
+    let speed = length(vel);
+    var dir = vec2<f32>(1.0, 0.0);
+    if speed > 0.001 {
+        dir = scale2(vel, 1.0 / speed);
+    }
+    let perp = vec2<f32>(-dir.y, dir.x);
+
+    // Delicate, luminous velocity-stretched plasma filaments
+    let streak_len = base_sz * (1.35 + speed * 5.2 + pulse * 2.4);
+    let streak_w = base_sz * (0.72 + heat * 0.32);
+    let world = pos + scale2(dir, corner.x * streak_len) + scale2(perp, corner.y * streak_w);
+
+    // Rich saturated blackbody plasma palette
+    let c_cool = vec3<f32>(0.24, 0.12, 0.82);
+    let c_crimson = vec3<f32>(0.94, 0.22, 0.16);
+    let c_amber = vec3<f32>(1.0, 0.58, 0.10);
+    let c_gold = vec3<f32>(1.0, 0.90, 0.56);
+
+    var col = mix3(c_cool, c_crimson, clamp(heat * 2.2, 0.0, 1.0));
+    col = mix3(col, c_amber, clamp((heat - 0.30) * 2.2, 0.0, 1.0));
+    col = mix3(col, c_gold, clamp((heat - 0.66) * 3.0, 0.0, 1.0));
+
+    var alpha = 0.095 + heat * 0.165;
+    let r = length(pos);
+
+    if mode < 0.5 {
+        if layer >= 0.935 {
+            col = mix3(vec3<f32>(0.10, 0.54, 1.0), vec3<f32>(0.72, 0.95, 1.0), heat);
+            alpha = 0.11 + heat * 0.12;
+        } else if layer < 0.30 {
+            col = mix3(vec3<f32>(0.30, 0.22, 0.92), vec3<f32>(0.94, 0.38, 0.58), heat);
+            alpha = 0.068 + heat * 0.105;
+        }
+        if r < 0.212 && (layer < 0.62 || layer >= 0.935) {
+            alpha = 0.0;
+        }
+    } else if mode < 1.5 {
+        let sep = 0.48;
+        let a_ang = time * 0.55;
+        let c1 = vec2<f32>(cos(a_ang) * sep, sin(a_ang) * sep * 0.58);
+        let c2 = vec2<f32>(-c1.x, -c1.y);
+        let r1 = length(pos - c1);
+        let r2 = length(pos - c2);
+
+        if layer < 0.50 {
+            col = mix3(vec3<f32>(0.10, 0.58, 1.0), vec3<f32>(0.65, 0.95, 1.0), heat);
+        } else {
+            col = mix3(vec3<f32>(0.96, 0.24, 0.16), vec3<f32>(1.0, 0.82, 0.30), heat);
+        }
+        alpha = 0.092 + heat * 0.145;
+        if r1 < 0.092 || r2 < 0.092 {
+            alpha = 0.0;
+        }
+    } else {
+        if layer < 0.36 {
+            col = mix3(vec3<f32>(0.08, 0.78, 0.94), vec3<f32>(0.72, 1.0, 1.0), heat);
+            alpha = 0.11 + heat * 0.15;
+        } else if layer < 0.78 {
+            col = mix3(vec3<f32>(0.88, 0.18, 0.64), vec3<f32>(1.0, 0.80, 0.32), heat);
+            alpha = 0.105 + heat * 0.145;
+        } else {
+            col = mix3(vec3<f32>(0.42, 0.24, 1.0), vec3<f32>(0.96, 0.54, 0.92), heat);
+            alpha = 0.085 + heat * 0.12;
+        }
+    }
+
+    var out_v: VsOut;
+    out_v.pos = vec4<f32>(world.x / aspect, world.y, 0.0, 1.0);
+    out_v.local = corner;
+    out_v.color = vec4<f32>(col, alpha);
+    return out_v;
+}
+
+@fragment
+fn fs_main(frag: VsOut) -> @location(0) vec4<f32> {
+    let d2 = dot(frag.local, frag.local);
+    if d2 >= 1.0 {
+        discard;
+    }
+    let core = (1.0 - d2) * (1.0 - d2);
+    let glow = core * (0.45 + 0.35 / (d2 * 8.0 + 0.22));
+    let intensity = clamp(glow, 0.0, 1.15);
+    let rgb = scale3(frag.color.xyz, intensity);
+    return vec4<f32>(rgb, frag.color.w * core);
+}
+"#;
+
+const HUD_WGSL: &str = r#"
+@group(0) @binding(0) var atlas_tex: texture_2d<f32>;
+@group(0) @binding(1) var atlas_smp: sampler;
+
+struct VsOut {
+    @builtin(position) pos: vec4<f32>,
+    @location(0) uv: vec2<f32>,
+    @location(1) local: vec2<f32>,
+    @location(2) meta: vec4<f32>,
+    @location(3) color: vec4<f32>,
+};
+
+fn sstep(e0: f32, e1: f32, x: f32) -> f32 {
+    let t = clamp((x - e0) / (e1 - e0), 0.0, 1.0);
+    return t * t * (3.0 - 2.0 * t);
+}
+
+@vertex
+fn vs_main(
+    @builtin(vertex_index) vid: u32,
+    @location(0) rect: vec4<f32>,
+    @location(1) meta: vec4<f32>,
+    @location(2) color: vec4<f32>,
+) -> VsOut {
+    let corners = array<vec2<f32>, 6>(
+        vec2<f32>(0.0, 0.0),
+        vec2<f32>(1.0, 0.0),
+        vec2<f32>(0.0, 1.0),
+        vec2<f32>(1.0, 0.0),
+        vec2<f32>(1.0, 1.0),
+        vec2<f32>(0.0, 1.0),
+    );
+    let c = corners[vid];
+    let x = mix(rect.x, rect.z, c.x);
+    let y = mix(rect.y, rect.w, c.y);
+
+    var uv = vec2<f32>(0.0, 0.0);
+    if meta.x >= 0.0 {
+        uv = vec2<f32>(mix(meta.x, meta.z, c.x), mix(meta.y, meta.w, c.y));
+    }
+
+    var out_v: VsOut;
+    out_v.pos = vec4<f32>(x, y, 0.0, 1.0);
+    out_v.uv = uv;
+    out_v.local = c;
+    out_v.meta = meta;
+    out_v.color = color;
+    return out_v;
+}
+
+@fragment
+fn fs_main(frag: VsOut) -> @location(0) vec4<f32> {
+    // Sample unconditionally so texture derivatives remain in uniform control flow
+    let atlas_a = textureSample(atlas_tex, atlas_smp, frag.uv).x;
+
+    if frag.meta.x >= 0.0 {
+        let a = atlas_a * frag.color.w;
+        if a < 0.01 {
+            discard;
+        }
+        return vec4<f32>(frag.color.xyz, a);
+    }
+
+    // Anti-aliased SDF rounded rectangle (fill when meta.x > -1.5, 1px stroke otherwise)
+    let rad = frag.meta.y;
+    let w_px = frag.meta.z;
+    let h_px = frag.meta.w;
+    let qx = abs((frag.local.x - 0.5) * w_px) - (w_px * 0.5 - rad);
+    let qy = abs((frag.local.y - 0.5) * h_px) - (h_px * 0.5 - rad);
+    let ox = max(qx, 0.0);
+    let oy = max(qy, 0.0);
+    let dist = sqrt(ox * ox + oy * oy) + min(max(qx, qy), 0.0) - rad;
+
+    var cov = sstep(0.75, -0.75, dist);
+    if frag.meta.x <= -1.5 {
+        cov = sstep(0.75, -0.25, dist) * sstep(-1.85, -0.85, dist);
+    }
+
+    let a = frag.color.w * cov;
+    if a < 0.005 {
+        discard;
+    }
+    return vec4<f32>(frag.color.xyz, a);
+}
+"#;
+
+// ---------------------------------------------------------------------------
+// Crisp 5x7 Monospace Bitmap Font Atlas (ASCII 32..=126 -> 128x64 R8Unorm)
+// ---------------------------------------------------------------------------
+
+fn glyph_rows(ch: u8) -> [u8; 7] {
+    match ch {
+        b'0' => [0x0E, 0x11, 0x13, 0x15, 0x19, 0x11, 0x0E],
+        b'1' => [0x04, 0x0C, 0x04, 0x04, 0x04, 0x04, 0x0E],
+        b'2' => [0x0E, 0x11, 0x01, 0x06, 0x08, 0x10, 0x1F],
+        b'3' => [0x0E, 0x11, 0x01, 0x06, 0x01, 0x11, 0x0E],
+        b'4' => [0x02, 0x06, 0x0A, 0x12, 0x1F, 0x02, 0x02],
+        b'5' => [0x1F, 0x10, 0x1E, 0x01, 0x01, 0x11, 0x0E],
+        b'6' => [0x06, 0x08, 0x10, 0x1E, 0x11, 0x11, 0x0E],
+        b'7' => [0x1F, 0x01, 0x02, 0x04, 0x08, 0x08, 0x08],
+        b'8' => [0x0E, 0x11, 0x11, 0x0E, 0x11, 0x11, 0x0E],
+        b'9' => [0x0E, 0x11, 0x11, 0x0F, 0x01, 0x02, 0x0C],
+        b'A' => [0x0E, 0x11, 0x11, 0x1F, 0x11, 0x11, 0x11],
+        b'B' => [0x1E, 0x11, 0x11, 0x1E, 0x11, 0x11, 0x1E],
+        b'C' => [0x0E, 0x11, 0x10, 0x10, 0x10, 0x11, 0x0E],
+        b'D' => [0x1C, 0x12, 0x11, 0x11, 0x11, 0x12, 0x1C],
+        b'E' => [0x1F, 0x10, 0x10, 0x1E, 0x10, 0x10, 0x1F],
+        b'F' => [0x1F, 0x10, 0x10, 0x1E, 0x10, 0x10, 0x10],
+        b'G' => [0x0E, 0x11, 0x10, 0x17, 0x11, 0x11, 0x0F],
+        b'H' => [0x11, 0x11, 0x11, 0x1F, 0x11, 0x11, 0x11],
+        b'I' => [0x0E, 0x04, 0x04, 0x04, 0x04, 0x04, 0x0E],
+        b'J' => [0x07, 0x02, 0x02, 0x02, 0x02, 0x12, 0x0C],
+        b'K' => [0x11, 0x12, 0x14, 0x18, 0x14, 0x12, 0x11],
+        b'L' => [0x10, 0x10, 0x10, 0x10, 0x10, 0x10, 0x1F],
+        b'M' => [0x11, 0x1B, 0x15, 0x15, 0x11, 0x11, 0x11],
+        b'N' => [0x11, 0x19, 0x15, 0x13, 0x11, 0x11, 0x11],
+        b'O' => [0x0E, 0x11, 0x11, 0x11, 0x11, 0x11, 0x0E],
+        b'P' => [0x1E, 0x11, 0x11, 0x1E, 0x10, 0x10, 0x10],
+        b'Q' => [0x0E, 0x11, 0x11, 0x11, 0x15, 0x12, 0x0D],
+        b'R' => [0x1E, 0x11, 0x11, 0x1E, 0x14, 0x12, 0x11],
+        b'S' => [0x0F, 0x10, 0x10, 0x0E, 0x01, 0x01, 0x1E],
+        b'T' => [0x1F, 0x04, 0x04, 0x04, 0x04, 0x04, 0x04],
+        b'U' => [0x11, 0x11, 0x11, 0x11, 0x11, 0x11, 0x0E],
+        b'V' => [0x11, 0x11, 0x11, 0x11, 0x11, 0x0A, 0x04],
+        b'W' => [0x11, 0x11, 0x11, 0x15, 0x15, 0x1B, 0x11],
+        b'X' => [0x11, 0x11, 0x0A, 0x04, 0x0A, 0x11, 0x11],
+        b'Y' => [0x11, 0x11, 0x0A, 0x04, 0x04, 0x04, 0x04],
+        b'Z' => [0x1F, 0x01, 0x02, 0x04, 0x08, 0x10, 0x1F],
+        b'a' => [0x00, 0x00, 0x0E, 0x01, 0x0F, 0x11, 0x0F],
+        b'b' => [0x10, 0x10, 0x1E, 0x11, 0x11, 0x11, 0x1E],
+        b'c' => [0x00, 0x00, 0x0E, 0x11, 0x10, 0x11, 0x0E],
+        b'd' => [0x01, 0x01, 0x0F, 0x11, 0x11, 0x11, 0x0F],
+        b'e' => [0x00, 0x00, 0x0E, 0x11, 0x1F, 0x10, 0x0E],
+        b'f' => [0x06, 0x08, 0x1C, 0x08, 0x08, 0x08, 0x08],
+        b'g' => [0x00, 0x00, 0x0F, 0x11, 0x0F, 0x01, 0x0E],
+        b'h' => [0x10, 0x10, 0x1E, 0x11, 0x11, 0x11, 0x11],
+        b'i' => [0x04, 0x00, 0x0C, 0x04, 0x04, 0x04, 0x0E],
+        b'j' => [0x02, 0x00, 0x06, 0x02, 0x02, 0x12, 0x0C],
+        b'k' => [0x10, 0x10, 0x12, 0x14, 0x18, 0x14, 0x12],
+        b'l' => [0x0C, 0x04, 0x04, 0x04, 0x04, 0x04, 0x0E],
+        b'm' => [0x00, 0x00, 0x1A, 0x15, 0x15, 0x15, 0x11],
+        b'n' => [0x00, 0x00, 0x1E, 0x11, 0x11, 0x11, 0x11],
+        b'o' => [0x00, 0x00, 0x0E, 0x11, 0x11, 0x11, 0x0E],
+        b'p' => [0x00, 0x00, 0x1E, 0x11, 0x1E, 0x10, 0x10],
+        b'q' => [0x00, 0x00, 0x0F, 0x11, 0x0F, 0x01, 0x01],
+        b'r' => [0x00, 0x00, 0x16, 0x19, 0x10, 0x10, 0x10],
+        b's' => [0x00, 0x00, 0x0F, 0x10, 0x0E, 0x01, 0x1E],
+        b't' => [0x08, 0x08, 0x1E, 0x08, 0x08, 0x09, 0x06],
+        b'u' => [0x00, 0x00, 0x11, 0x11, 0x11, 0x13, 0x0D],
+        b'v' => [0x00, 0x00, 0x11, 0x11, 0x11, 0x0A, 0x04],
+        b'w' => [0x00, 0x00, 0x11, 0x11, 0x15, 0x15, 0x0A],
+        b'x' => [0x00, 0x00, 0x11, 0x0A, 0x04, 0x0A, 0x11],
+        b'y' => [0x00, 0x00, 0x11, 0x11, 0x0F, 0x01, 0x0E],
+        b'z' => [0x00, 0x00, 0x1F, 0x02, 0x04, 0x08, 0x1F],
+        b'-' => [0x00, 0x00, 0x00, 0x1F, 0x00, 0x00, 0x00],
+        b'.' => [0x00, 0x00, 0x00, 0x00, 0x00, 0x0C, 0x0C],
+        b',' => [0x00, 0x00, 0x00, 0x00, 0x04, 0x04, 0x08],
+        b':' => [0x00, 0x0C, 0x0C, 0x00, 0x0C, 0x0C, 0x00],
+        b'/' => [0x01, 0x02, 0x02, 0x04, 0x08, 0x08, 0x10],
+        b'(' => [0x02, 0x04, 0x08, 0x08, 0x08, 0x04, 0x02],
+        b')' => [0x08, 0x04, 0x02, 0x02, 0x02, 0x04, 0x08],
+        b'[' => [0x0E, 0x08, 0x08, 0x08, 0x08, 0x08, 0x0E],
+        b']' => [0x0E, 0x02, 0x02, 0x02, 0x02, 0x02, 0x0E],
+        b'|' => [0x04, 0x04, 0x04, 0x04, 0x04, 0x04, 0x04],
+        b'+' => [0x00, 0x04, 0x04, 0x1F, 0x04, 0x04, 0x00],
+        b'_' => [0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x1F],
+        _ => [0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00],
+    }
+}
+
+fn build_font_atlas_r8() -> Vec<u8> {
+    let mut pixels = vec![0u8; (ATLAS_W * ATLAS_H) as usize];
+    for ch in 32u8..=126u8 {
+        let cell = (ch - 32) as u32;
+        let col = cell % ATLAS_COLS;
+        let row = cell / ATLAS_COLS;
+        let ox = col * CELL_SIZE;
+        let oy = row * CELL_SIZE;
+        let rows = glyph_rows(ch);
+        for (ry, &bits) in rows.iter().enumerate() {
+            for rx in 0u32..5u32 {
+                if (bits & (1u8 << (4 - rx))) != 0 {
+                    let px = ox + rx;
+                    let py = oy + (ry as u32);
+                    pixels[(py * ATLAS_W + px) as usize] = 255;
+                }
+            }
+        }
+    }
+    pixels
+}
+
+// ---------------------------------------------------------------------------
+// Top-Right Telemetry HUD Builder
+// ---------------------------------------------------------------------------
+
+struct HudView<'a> {
+    viewport_w: f32,
+    viewport_h: f32,
+    fps: f32,
+    mode: usize,
+    mode_name: &'a str,
+    gpu_name: &'a str,
+    visible: bool,
+}
+
+struct HudBuilder {
+    vw: f32,
+    vh: f32,
+    bytes: Vec<u8>,
+    count: u32,
+}
+
+impl HudBuilder {
+    fn new(vw: f32, vh: f32) -> HudBuilder {
+        HudBuilder {
+            vw: vw.max(1.0),
+            vh: vh.max(1.0),
+            bytes: Vec::with_capacity(256 * 48),
+            count: 0,
+        }
+    }
+
+    fn push_raw(&mut self, rect: [f32; 4], meta: [f32; 4], color: [f32; 4]) {
+        if self.count >= MAX_HUD_INSTANCES {
+            return;
+        }
+        let ndc = [
+            (rect[0] / self.vw) * 2.0 - 1.0,
+            1.0 - (rect[1] / self.vh) * 2.0,
+            ((rect[0] + rect[2]) / self.vw) * 2.0 - 1.0,
+            1.0 - ((rect[1] + rect[3]) / self.vh) * 2.0,
+        ];
+        for v in [
+            ndc[0], ndc[1], ndc[2], ndc[3], meta[0], meta[1], meta[2], meta[3], color[0], color[1],
+            color[2], color[3],
+        ] {
+            self.bytes.extend_from_slice(&v.to_le_bytes());
+        }
+        self.count += 1;
+    }
+
+    fn fill_rounded(&mut self, rect: [f32; 4], radius: f32, color: [f32; 4]) {
+        self.push_raw(rect, [-1.0, radius, rect[2], rect[3]], color);
+    }
+
+    fn stroke_rounded(&mut self, rect: [f32; 4], radius: f32, color: [f32; 4]) {
+        self.push_raw(rect, [-2.0, radius, rect[2], rect[3]], color);
+    }
+
+    fn draw_text(&mut self, x: f32, y: f32, scale: f32, text: &str, color: [f32; 4]) {
+        let gw = 5.0 * scale;
+        let gh = 7.0 * scale;
+        let adv = 6.0 * scale;
+        let aw = ATLAS_W as f32;
+        let ah = ATLAS_H as f32;
+
+        let mut cx = x;
+        for b in text.bytes() {
+            if b > 32 && b <= 126 {
+                let cell = (b - 32) as u32;
+                let col = (cell % ATLAS_COLS) as f32;
+                let row = (cell / ATLAS_COLS) as f32;
+                let u0 = (col * (CELL_SIZE as f32)) / aw;
+                let v0 = (row * (CELL_SIZE as f32)) / ah;
+                let u1 = (col * (CELL_SIZE as f32) + 5.0) / aw;
+                let v1 = (row * (CELL_SIZE as f32) + 7.0) / ah;
+                self.push_raw([cx, y, gw, gh], [u0, v0, u1, v1], color);
+            }
+            cx += adv;
+        }
+    }
+
+    fn draw_keycap(&mut self, x: f32, y: f32, key: &str, label: &str, accent: [f32; 4]) {
+        let scale = 1.5;
+        let pill_w = 40.0;
+        let pill_h = 18.0;
+        self.fill_rounded([x, y, pill_w, pill_h], 4.0, [0.12, 0.16, 0.28, 0.90]);
+        self.stroke_rounded(
+            [x, y, pill_w, pill_h],
+            4.0,
+            [accent[0], accent[1], accent[2], 0.42],
+        );
+        let text_w = (key.len() as f32) * (6.0 * scale) - scale;
+        let kx = x + (pill_w - text_w) * 0.5;
+        let ky = y + (pill_h - 7.0 * scale) * 0.5;
+        self.draw_text(kx, ky, scale, key, [0.92, 0.95, 1.0, 0.96]);
+        self.draw_text(x + pill_w + 8.0, ky, scale, label, [0.68, 0.74, 0.86, 0.92]);
+    }
+}
+
+fn truncate_ascii(s: &str, max_len: usize) -> String {
+    let mut out = String::new();
+    for ch in s.chars() {
+        let ascii = if ch.is_ascii() && (ch as u32) >= 32 && (ch as u32) <= 126 {
+            ch
+        } else {
+            ' '
+        };
+        if out.len() >= max_len {
+            break;
+        }
+        out.push(ascii);
+    }
+    out
+}
+
+fn build_hud_instances(hud: &HudView<'_>) -> (Vec<u8>, u32) {
+    if !hud.visible {
+        return (Vec::new(), 0);
+    }
+
+    let mut b = HudBuilder::new(hud.viewport_w, hud.viewport_h);
+
+    // Accent tint tracks the active cosmic regime
+    let accent = match hud.mode {
+        0 => [1.0, 0.68, 0.24, 1.0],
+        1 => [0.24, 0.78, 1.0, 1.0],
+        _ => [0.94, 0.36, 0.78, 1.0],
+    };
+
+    // Card anchored cleanly in the top-right corner
+    let margin = 18.0;
+    let card_w = 344.0;
+    let card_h = 204.0;
+    let card_x = (hud.viewport_w - card_w - margin).max(margin);
+    let card_y = margin;
+
+    // Frosted obsidian-glass panel + crisp luminous rim + left accent bar
+    b.fill_rounded(
+        [card_x, card_y, card_w, card_h],
+        10.0,
+        [0.035, 0.050, 0.105, 0.78],
+    );
+    b.stroke_rounded(
+        [card_x, card_y, card_w, card_h],
+        10.0,
+        [accent[0], accent[1], accent[2], 0.36],
+    );
+    b.fill_rounded(
+        [card_x + 1.0, card_y + 10.0, 3.0, card_h - 20.0],
+        1.5,
+        [accent[0], accent[1], accent[2], 0.92],
+    );
+
+    let pad_x = card_x + 16.0;
+    let inner_w = card_w - 30.0;
+
+    // Header row: Title (left) + live FPS badge pill (right)
+    b.draw_text(
+        pad_x,
+        card_y + 15.0,
+        2.0,
+        "EVENT HORIZON",
+        [0.96, 0.97, 1.0, 0.98],
+    );
+
+    let fps_int = hud.fps.round().max(0.0) as u32;
+    let fps_str = format!("{} FPS", fps_int);
+    let fps_col = if fps_int >= 55 {
+        [0.32, 0.96, 0.68, 1.0]
+    } else if fps_int >= 30 {
+        [1.0, 0.78, 0.28, 1.0]
+    } else {
+        [1.0, 0.38, 0.34, 1.0]
+    };
+    let fps_tw = (fps_str.len() as f32) * 12.0 - 2.0;
+    let badge_w = (fps_tw + 16.0).max(86.0);
+    let badge_h = 22.0;
+    let badge_x = card_x + card_w - 14.0 - badge_w;
+    let badge_y = card_y + 11.0;
+    b.fill_rounded(
+        [badge_x, badge_y, badge_w, badge_h],
+        5.0,
+        [
+            fps_col[0] * 0.18,
+            fps_col[1] * 0.18,
+            fps_col[2] * 0.18,
+            0.85,
+        ],
+    );
+    b.stroke_rounded(
+        [badge_x, badge_y, badge_w, badge_h],
+        5.0,
+        [fps_col[0], fps_col[1], fps_col[2], 0.65],
+    );
+    b.draw_text(
+        badge_x + (badge_w - fps_tw) * 0.5,
+        badge_y + 4.0,
+        2.0,
+        &fps_str,
+        fps_col,
+    );
+
+    // Subtle divider #1
+    b.fill_rounded(
+        [pad_x, card_y + 42.0, inner_w, 1.0],
+        0.5,
+        [0.45, 0.55, 0.75, 0.25],
+    );
+
+    // Telemetry section (aligned key / value rows)
+    let lbl_col = [0.52, 0.60, 0.76, 0.92];
+    let val_col = [0.88, 0.92, 0.98, 0.96];
+    let val_x = pad_x + 56.0;
+
+    let mode_line = format!("{} / {}", hud.mode + 1, truncate_ascii(hud.mode_name, 22));
+    b.draw_text(pad_x, card_y + 52.0, 1.5, "MODE", lbl_col);
+    b.draw_text(val_x, card_y + 52.0, 1.5, &mode_line, accent);
+
+    let gpu_line = truncate_ascii(hud.gpu_name, 26);
+    b.draw_text(pad_x, card_y + 72.0, 1.5, "GPU", lbl_col);
+    b.draw_text(
+        val_x,
+        card_y + 72.0,
+        1.5,
+        &gpu_line,
+        [0.76, 0.88, 1.0, 0.95],
+    );
+
+    b.draw_text(pad_x, card_y + 92.0, 1.5, "SIM", lbl_col);
+    b.draw_text(val_x, card_y + 92.0, 1.5, "32,768 particles", val_col);
+
+    // Subtle divider #2
+    b.fill_rounded(
+        [pad_x, card_y + 112.0, inner_w, 1.0],
+        0.5,
+        [0.45, 0.55, 0.75, 0.25],
+    );
+
+    // Compact 2-column keycap control legend
+    let col2_x = pad_x + 162.0;
+    b.draw_keycap(pad_x, card_y + 122.0, "LMB", "Gravity", accent);
+    b.draw_keycap(col2_x, card_y + 122.0, "RMB", "Repulsor", accent);
+
+    b.draw_keycap(pad_x, card_y + 148.0, "SPC", "Pulse", accent);
+    b.draw_keycap(col2_x, card_y + 148.0, "1-3", "Regime", accent);
+
+    b.draw_keycap(pad_x, card_y + 174.0, "R", "Reset", accent);
+    b.draw_keycap(col2_x, card_y + 174.0, "H", "Hide HUD", accent);
+
+    (b.bytes, b.count)
+}
+
+// ---------------------------------------------------------------------------
+// Initial Galaxy Seeding (deterministic PRNG, zero extra deps)
+// ---------------------------------------------------------------------------
+
+struct Rng {
+    state: u64,
+}
+
+impl Rng {
+    fn new(seed: u64) -> Rng {
+        Rng { state: seed }
+    }
+
+    fn next_u32(&mut self) -> u32 {
+        self.state = self
+            .state
+            .wrapping_mul(6364136223846793005)
+            .wrapping_add(1442695040888963407);
+        (self.state >> 32) as u32
+    }
+
+    fn next_f32(&mut self) -> f32 {
+        (self.next_u32() as f32) / (u32::MAX as f32)
+    }
+}
+
+fn generate_initial_particles() -> Vec<u8> {
+    let mut rng = Rng::new(0x51a9_01a7_cafe_babe);
+    let mut bytes = Vec::with_capacity((PARTICLE_COUNT as usize) * 32);
+
+    let tc = 0.9703f32;
+    let ts = 0.2419f32;
+
+    for i in 0..PARTICLE_COUNT {
+        let u = rng.next_f32();
+        let v = rng.next_f32();
+        let w = rng.next_f32();
+        let layer = (i as f32) / (PARTICLE_COUNT as f32);
+
+        let (px, py, vx, vy, heat, size, phase) = if layer >= 0.935 {
+            let sign_y = if (i & 1) == 0 { 1.0f32 } else { -1.0f32 };
+            let dy = sign_y * (0.22 + u * 0.98);
+            let dx = (v - 0.5) * (0.02 + dy.abs() * 0.06);
+            let px = dx * tc - dy * ts;
+            let py = dx * ts + dy * tc;
+            let lvx = (v - 0.5) * 0.08;
+            let lvy = sign_y * (0.95 + w * 0.65);
+            let vx = lvx * tc - lvy * ts;
+            let vy = lvx * ts + lvy * tc;
+            let phase = if sign_y > 0.0 { 4.71f32 } else { 1.57f32 };
+            (px, py, vx, vy, 0.78 + w * 0.22, 0.0028 + w * 0.0036, phase)
+        } else if layer >= 0.30 {
+            let arm = if (i & 1) == 0 { 0.0f32 } else { 3.1415926f32 };
+            let rad = 0.26 + u * u * 1.05;
+            let spiral = arm + rad * 5.2 + (v - 0.5) * 1.15;
+            let ldx = spiral.cos() * rad;
+            let ldy = spiral.sin() * rad * 0.34;
+            let px = ldx * tc - ldy * ts;
+            let py = ldx * ts + ldy * tc;
+            let orb_v = (0.55 / (rad + 0.08)).sqrt();
+            let lvx = -spiral.sin() * orb_v * (0.9 + w * 0.2);
+            let lvy = spiral.cos() * orb_v * 0.38 * (0.9 + w * 0.2);
+            let vx = lvx * tc - lvy * ts;
+            let vy = lvx * ts + lvy * tc;
+            let heat = (1.10 - rad * 0.80).clamp(0.12, 1.0);
+            let size = 0.0026 + w * 0.0044;
+            (px, py, vx, vy, heat, size, spiral)
+        } else {
+            let rad = 0.34 + u.sqrt() * 1.12;
+            let ang = v * 6.2831853;
+            let px = ang.cos() * rad;
+            let py = ang.sin() * rad * 0.84;
+            let orb_v = (0.44 / (rad + 0.10)).sqrt();
+            let vx = -ang.sin() * orb_v;
+            let vy = ang.cos() * orb_v;
+            let heat = (0.55 - rad * 0.32).clamp(0.06, 0.75);
+            let size = 0.0024 + w * 0.0040;
+            (px, py, vx, vy, heat, size, ang)
+        };
+
+        for f in [px, py, vx, vy, heat, size, phase, layer] {
+            bytes.extend_from_slice(&f.to_le_bytes());
+        }
+    }
+    bytes
+}
+
+struct SimParams {
+    time: f32,
+    dt: f32,
+    aspect: f32,
+    mode: f32,
+    mouse_x: f32,
+    mouse_y: f32,
+    mouse_force: f32,
+    pulse: f32,
+}
+
+fn pack_uniforms(p: &SimParams) -> [u8; 48] {
+    let vals = [
+        p.time,
+        p.dt,
+        p.aspect,
+        p.mode,
+        p.mouse_x,
+        p.mouse_y,
+        p.mouse_force,
+        0.0,
+        p.pulse,
+        0.0,
+        0.0,
+        0.0,
+    ];
+    let mut out = [0u8; 48];
+    for (i, &v) in vals.iter().enumerate() {
+        let b = v.to_le_bytes();
+        out[i * 4] = b[0];
+        out[i * 4 + 1] = b[1];
+        out[i * 4 + 2] = b[2];
+        out[i * 4 + 3] = b[3];
+    }
+    out
+}
+
+// ---------------------------------------------------------------------------
+// Renderer State
+// ---------------------------------------------------------------------------
+
+struct SingularityApp {
+    uniform_buf: gpu::Buffer,
+    particle_buf: gpu::Buffer,
+    hud_buf: gpu::Buffer,
+    sim_bg: gpu::BindGroup,
+    render_bg: gpu::BindGroup,
+    hud_bg: gpu::BindGroup,
+    sim_pipeline: gpu::ComputePipeline,
+    backdrop_pipeline: gpu::RenderPipeline,
+    particle_pipeline: gpu::RenderPipeline,
+    hud_pipeline: gpu::RenderPipeline,
+}
+
+impl SingularityApp {
+    fn new(device: &Device, queue: &Queue, target_format: TextureFormat) -> SingularityApp {
+        let initial_bytes = generate_initial_particles();
+        let particle_buf = device
+            .create_buffer_init(&BufferInitDescriptor {
+                label: Some("singularity_particles"),
+                contents: &initial_bytes,
+                usage: BufferUsages::STORAGE | BufferUsages::VERTEX | BufferUsages::COPY_DST,
+            })
+            .unwrap();
+
+        let uniform_buf = device
+            .create_buffer(&BufferDescriptor {
+                label: Some("singularity_uniforms"),
+                size: 48,
+                usage: BufferUsages::UNIFORM | BufferUsages::COPY_DST,
+                mapped_at_creation: false,
+            })
+            .unwrap();
+
+        let hud_buf = device
+            .create_buffer(&BufferDescriptor {
+                label: Some("hud_instances"),
+                size: (MAX_HUD_INSTANCES as u64) * 48,
+                usage: BufferUsages::VERTEX | BufferUsages::COPY_DST,
+                mapped_at_creation: false,
+            })
+            .unwrap();
+
+        // Upload 5x7 crisp bitmap font atlas (128x64 R8Unorm)
+        let atlas_tex = device
+            .create_texture(&TextureDescriptor {
+                label: Some("hud_font_atlas"),
+                size: Extent3d::d2(ATLAS_W, ATLAS_H),
+                mip_level_count: 1,
+                sample_count: 1,
+                dimension: TextureDimension::D2,
+                format: TextureFormat::R8Unorm,
+                usage: TextureUsages::TEXTURE_BINDING | TextureUsages::COPY_DST,
+            })
+            .unwrap();
+        let atlas_pixels = build_font_atlas_r8();
+        queue
+            .write_texture(
+                TexelCopyTextureInfo {
+                    texture: &atlas_tex,
+                    mip_level: 0,
+                    origin: Origin3d::ZERO,
+                    aspect: TextureAspect::All,
+                },
+                &atlas_pixels,
+                TexelCopyBufferLayout {
+                    offset: 0,
+                    bytes_per_row: Some(ATLAS_W),
+                    rows_per_image: Some(ATLAS_H),
+                },
+                Extent3d::d2(ATLAS_W, ATLAS_H),
+            )
+            .unwrap();
+        let atlas_view = atlas_tex
+            .create_view(&TextureViewDescriptor::default())
+            .unwrap();
+        let atlas_smp = device
+            .create_sampler(&SamplerDescriptor {
+                label: Some("hud_font_smp"),
+                mag_filter: FilterMode::Nearest,
+                min_filter: FilterMode::Nearest,
+                ..SamplerDescriptor::default()
+            })
+            .unwrap();
+
+        let sim_bgl = device.create_bind_group_layout(&BindGroupLayoutDescriptor {
+            label: Some("sim_bgl"),
+            entries: &[
+                BindGroupLayoutEntry {
+                    binding: 0,
+                    visibility: ShaderStages::COMPUTE,
+                    ty: BindingType::Buffer {
+                        ty: BufferBindingType::Uniform,
+                    },
+                },
+                BindGroupLayoutEntry {
+                    binding: 1,
+                    visibility: ShaderStages::COMPUTE,
+                    ty: BindingType::Buffer {
+                        ty: BufferBindingType::Storage { read_only: false },
+                    },
+                },
+            ],
+        });
+        let sim_bg = device
+            .create_bind_group(&BindGroupDescriptor {
+                label: Some("sim_bg"),
+                layout: &sim_bgl,
+                entries: &[
+                    BindGroupEntry {
+                        binding: 0,
+                        resource: BindingResource::Buffer {
+                            buffer: &uniform_buf,
+                            offset: 0,
+                            size: None,
+                        },
+                    },
+                    BindGroupEntry {
+                        binding: 1,
+                        resource: BindingResource::Buffer {
+                            buffer: &particle_buf,
+                            offset: 0,
+                            size: None,
+                        },
+                    },
+                ],
+            })
+            .unwrap();
+
+        let render_bgl = device.create_bind_group_layout(&BindGroupLayoutDescriptor {
+            label: Some("render_bgl"),
+            entries: &[BindGroupLayoutEntry {
+                binding: 0,
+                visibility: ShaderStages::VERTEX | ShaderStages::FRAGMENT,
+                ty: BindingType::Buffer {
+                    ty: BufferBindingType::Uniform,
+                },
+            }],
+        });
+        let render_bg = device
+            .create_bind_group(&BindGroupDescriptor {
+                label: Some("render_bg"),
+                layout: &render_bgl,
+                entries: &[BindGroupEntry {
+                    binding: 0,
+                    resource: BindingResource::Buffer {
+                        buffer: &uniform_buf,
+                        offset: 0,
+                        size: None,
+                    },
+                }],
+            })
+            .unwrap();
+
+        let hud_bgl = device.create_bind_group_layout(&BindGroupLayoutDescriptor {
+            label: Some("hud_bgl"),
+            entries: &[
+                BindGroupLayoutEntry {
+                    binding: 0,
+                    visibility: ShaderStages::FRAGMENT,
+                    ty: BindingType::Texture {
+                        sample_type: TextureSampleType::Float { filterable: true },
+                        view_dimension: TextureViewDimension::D2,
+                    },
+                },
+                BindGroupLayoutEntry {
+                    binding: 1,
+                    visibility: ShaderStages::FRAGMENT,
+                    ty: BindingType::Sampler(SamplerBindingType::Filtering),
+                },
+            ],
+        });
+        let hud_bg = device
+            .create_bind_group(&BindGroupDescriptor {
+                label: Some("hud_bg"),
+                layout: &hud_bgl,
+                entries: &[
+                    BindGroupEntry {
+                        binding: 0,
+                        resource: BindingResource::TextureView(&atlas_view),
+                    },
+                    BindGroupEntry {
+                        binding: 1,
+                        resource: BindingResource::Sampler(&atlas_smp),
+                    },
+                ],
+            })
+            .unwrap();
+
+        let sim_shader = device
+            .create_shader_module(&ShaderModuleDescriptor {
+                label: Some("sim_wgsl"),
+                source: ShaderSource::Wgsl(SIM_WGSL),
+            })
+            .unwrap();
+        let backdrop_shader = device
+            .create_shader_module(&ShaderModuleDescriptor {
+                label: Some("backdrop_wgsl"),
+                source: ShaderSource::Wgsl(BACKDROP_WGSL),
+            })
+            .unwrap();
+        let particle_shader = device
+            .create_shader_module(&ShaderModuleDescriptor {
+                label: Some("particle_wgsl"),
+                source: ShaderSource::Wgsl(PARTICLE_WGSL),
+            })
+            .unwrap();
+        let hud_shader = device
+            .create_shader_module(&ShaderModuleDescriptor {
+                label: Some("hud_wgsl"),
+                source: ShaderSource::Wgsl(HUD_WGSL),
+            })
+            .unwrap();
+
+        let sim_pl = device.create_pipeline_layout(&PipelineLayoutDescriptor {
+            label: Some("sim_pl"),
+            bind_group_layouts: &[&sim_bgl],
+        });
+        let sim_pipeline = device
+            .create_compute_pipeline(&ComputePipelineDescriptor {
+                label: Some("sim_pipe"),
+                layout: Some(&sim_pl),
+                module: &sim_shader,
+                entry_point: "simulate",
+                workgroup_size: [WORKGROUP_SIZE, 1, 1],
+            })
+            .unwrap();
+
+        let render_pl = device.create_pipeline_layout(&PipelineLayoutDescriptor {
+            label: Some("render_pl"),
+            bind_group_layouts: &[&render_bgl],
+        });
+
+        let backdrop_targets = [ColorTargetState::opaque(target_format)];
+        let backdrop_pipeline = device
+            .create_render_pipeline(&RenderPipelineDescriptor {
+                label: Some("backdrop_pipe"),
+                layout: Some(&render_pl),
+                vertex: VertexState {
+                    module: &backdrop_shader,
+                    entry_point: "vs_main",
+                    buffers: &[],
+                },
+                primitive: PrimitiveState::default(),
+                depth_stencil: None,
+                multisample: MultisampleState::default(),
+                fragment: Some(FragmentState {
+                    module: &backdrop_shader,
+                    entry_point: "fs_main",
+                    targets: &backdrop_targets,
+                }),
+            })
+            .unwrap();
+
+        let additive = BlendState {
+            color: BlendComponent {
+                src_factor: BlendFactor::SrcAlpha,
+                dst_factor: BlendFactor::One,
+                operation: BlendOperation::Add,
+            },
+            alpha: BlendComponent::OVER,
+        };
+        let particle_targets = [ColorTargetState {
+            format: target_format,
+            blend: Some(additive),
+            write_mask: ColorWrites::ALL,
+        }];
+        let p_attrs = [
+            VertexAttribute {
+                format: VertexFormat::Float32x4,
+                offset: 0,
+                shader_location: 0,
+            },
+            VertexAttribute {
+                format: VertexFormat::Float32x4,
+                offset: 16,
+                shader_location: 1,
+            },
+        ];
+        let p_vbl = [VertexBufferLayout {
+            array_stride: 32,
+            step_mode: VertexStepMode::Instance,
+            attributes: &p_attrs,
+        }];
+        let particle_pipeline = device
+            .create_render_pipeline(&RenderPipelineDescriptor {
+                label: Some("particle_pipe"),
+                layout: Some(&render_pl),
+                vertex: VertexState {
+                    module: &particle_shader,
+                    entry_point: "vs_main",
+                    buffers: &p_vbl,
+                },
+                primitive: PrimitiveState::default(),
+                depth_stencil: None,
+                multisample: MultisampleState::default(),
+                fragment: Some(FragmentState {
+                    module: &particle_shader,
+                    entry_point: "fs_main",
+                    targets: &particle_targets,
+                }),
+            })
+            .unwrap();
+
+        let hud_pl = device.create_pipeline_layout(&PipelineLayoutDescriptor {
+            label: Some("hud_pl"),
+            bind_group_layouts: &[&hud_bgl],
+        });
+        let alpha_blend = BlendState {
+            color: BlendComponent {
+                src_factor: BlendFactor::SrcAlpha,
+                dst_factor: BlendFactor::OneMinusSrcAlpha,
+                operation: BlendOperation::Add,
+            },
+            alpha: BlendComponent::OVER,
+        };
+        let hud_targets = [ColorTargetState {
+            format: target_format,
+            blend: Some(alpha_blend),
+            write_mask: ColorWrites::ALL,
+        }];
+        let h_attrs = [
+            VertexAttribute {
+                format: VertexFormat::Float32x4,
+                offset: 0,
+                shader_location: 0,
+            },
+            VertexAttribute {
+                format: VertexFormat::Float32x4,
+                offset: 16,
+                shader_location: 1,
+            },
+            VertexAttribute {
+                format: VertexFormat::Float32x4,
+                offset: 32,
+                shader_location: 2,
+            },
+        ];
+        let h_vbl = [VertexBufferLayout {
+            array_stride: 48,
+            step_mode: VertexStepMode::Instance,
+            attributes: &h_attrs,
+        }];
+        let hud_pipeline = device
+            .create_render_pipeline(&RenderPipelineDescriptor {
+                label: Some("hud_pipe"),
+                layout: Some(&hud_pl),
+                vertex: VertexState {
+                    module: &hud_shader,
+                    entry_point: "vs_main",
+                    buffers: &h_vbl,
+                },
+                primitive: PrimitiveState::default(),
+                depth_stencil: None,
+                multisample: MultisampleState::default(),
+                fragment: Some(FragmentState {
+                    module: &hud_shader,
+                    entry_point: "fs_main",
+                    targets: &hud_targets,
+                }),
+            })
+            .unwrap();
+
+        SingularityApp {
+            uniform_buf,
+            particle_buf,
+            hud_buf,
+            sim_bg,
+            render_bg,
+            hud_bg,
+            sim_pipeline,
+            backdrop_pipeline,
+            particle_pipeline,
+            hud_pipeline,
+        }
+    }
+
+    fn reset_particles(&self, queue: &Queue) {
+        let bytes = generate_initial_particles();
+        let _ = queue.write_buffer(&self.particle_buf, 0, &bytes);
+    }
+
+    fn step_and_render(
+        &self,
+        device: &Device,
+        queue: &Queue,
+        target: &TextureView,
+        uniform_bytes: &[u8],
+        hud: &HudView<'_>,
+    ) {
+        queue
+            .write_buffer(&self.uniform_buf, 0, uniform_bytes)
+            .unwrap();
+
+        let (hud_bytes, hud_count) = build_hud_instances(hud);
+        if hud_count > 0 {
+            queue.write_buffer(&self.hud_buf, 0, &hud_bytes).unwrap();
+        }
+
+        let mut enc = device.create_command_encoder(&CommandEncoderDescriptor::default());
+        {
+            let mut cpass = enc.begin_compute_pass();
+            cpass.set_pipeline(&self.sim_pipeline);
+            cpass.set_bind_group(0, &self.sim_bg);
+            cpass.dispatch_workgroups(PARTICLE_COUNT / WORKGROUP_SIZE, 1, 1);
+        }
+        {
+            let atts = [RenderPassColorAttachment {
+                view: target,
+                resolve_target: None,
+                load_op: LoadOp::Clear(Color::BLACK),
+                store_op: StoreOp::Store,
+            }];
+            let mut rpass = enc.begin_render_pass(&RenderPassDescriptor {
+                label: Some("singularity_frame"),
+                color_attachments: &atts,
+                depth_stencil_attachment: None,
+            });
+            // 1. Procedural gravitational-lensing black hole & cosmic nebula backdrop
+            rpass.set_pipeline(&self.backdrop_pipeline);
+            rpass.set_bind_group(0, &self.render_bg);
+            rpass.draw(3, 1, 0, 0);
+
+            // 2. 32,768 additive velocity-stretched HDR plasma comets in ONE draw call
+            rpass.set_pipeline(&self.particle_pipeline);
+            rpass.set_bind_group(0, &self.render_bg);
+            rpass.set_vertex_buffer(0, &self.particle_buf, 0);
+            rpass.draw(6, PARTICLE_COUNT, 0, 0);
+
+            // 3. Translucent frosted-glass top-right telemetry HUD overlay (toggle with H)
+            if hud_count > 0 {
+                rpass.set_pipeline(&self.hud_pipeline);
+                rpass.set_bind_group(0, &self.hud_bg);
+                rpass.set_vertex_buffer(0, &self.hud_buf, 0);
+                rpass.draw(6, hud_count, 0, 0);
+            }
+        }
+        queue.submit(vec![enc.finish()]).unwrap();
+    }
+}
+
+fn surface_target_from_window(handle: RawWindowHandle) -> SurfaceTarget {
+    match handle {
+        RawWindowHandle::AppKit { metal_layer, .. } => SurfaceTarget::MetalLayer(metal_layer),
+        RawWindowHandle::Win32 { hinstance, hwnd } => SurfaceTarget::Win32 { hinstance, hwnd },
+        RawWindowHandle::Xlib { display, window } => SurfaceTarget::Xlib { display, window },
+        RawWindowHandle::Wayland { display, surface } => {
+            SurfaceTarget::Wayland { display, surface }
+        }
+        RawWindowHandle::WebCanvas(canvas_id) => SurfaceTarget::WebCanvas(canvas_id),
+    }
+}
+
+fn mode_name(mode: usize) -> &'static str {
+    match mode {
+        0 => "Gargantua Accretion",
+        1 => "Binary Tidal Dance",
+        _ => "Harmonic Mandala",
+    }
+}
+
+fn run_headless_snapshot(out_path: &str, frames: u32, mode: u32) {
+    let instance = Instance::new(Backends::PRIMARY);
+    let adapter = instance
+        .request_adapter(&RequestAdapterOptions {
+            power_preference: PowerPreference::HighPerformance,
+        })
+        .unwrap();
+    let info = adapter.get_info();
+    let gpu_label = format!("{} ({:?})", info.name, info.backend);
+    println!(
+        "Rendering {} frames (mode {}) offscreen on {} -> {}",
+        frames, mode, gpu_label, out_path
+    );
+    let (device, queue) = adapter
+        .request_device(&DeviceDescriptor::default())
+        .unwrap();
+
+    let w = 1280u32;
+    let h = 800u32;
+    let aspect = (w as f32) / (h as f32);
+    let app = SingularityApp::new(&device, &queue, TextureFormat::Rgba8Unorm);
+
+    let tex = device
+        .create_texture(&TextureDescriptor {
+            label: Some("snapshot_rt"),
+            size: Extent3d::d2(w, h),
+            mip_level_count: 1,
+            sample_count: 1,
+            dimension: TextureDimension::D2,
+            format: TextureFormat::Rgba8Unorm,
+            usage: TextureUsages::RENDER_ATTACHMENT | TextureUsages::COPY_SRC,
+        })
+        .unwrap();
+    let view = tex.create_view(&TextureViewDescriptor::default()).unwrap();
+    let rb = device
+        .create_buffer(&BufferDescriptor {
+            label: Some("snapshot_rb"),
+            size: (w * h * 4) as u64,
+            usage: BufferUsages::COPY_DST | BufferUsages::MAP_READ,
+            mapped_at_creation: false,
+        })
+        .unwrap();
+
+    let dt = 1.0f32 / 60.0f32;
+    let m_idx = (mode as usize).min(2);
+    let hud_off = HudView {
+        viewport_w: w as f32,
+        viewport_h: h as f32,
+        fps: 120.0,
+        mode: m_idx,
+        mode_name: mode_name(m_idx),
+        gpu_name: &gpu_label,
+        visible: false,
+    };
+    let hud_on = HudView {
+        viewport_w: w as f32,
+        viewport_h: h as f32,
+        fps: 120.0,
+        mode: m_idx,
+        mode_name: mode_name(m_idx),
+        gpu_name: &gpu_label,
+        visible: true,
+    };
+    for f in 0..frames {
+        let t = (f as f32) * dt;
+        let ubytes = pack_uniforms(&SimParams {
+            time: t,
+            dt,
+            aspect,
+            mode: m_idx as f32,
+            mouse_x: 0.0,
+            mouse_y: 0.0,
+            mouse_force: 0.0,
+            pulse: 0.0,
+        });
+        let hud = if f + 1 == frames { &hud_on } else { &hud_off };
+        app.step_and_render(&device, &queue, &view, &ubytes, hud);
+    }
+
+    let mut enc = device.create_command_encoder(&CommandEncoderDescriptor::default());
+    enc.copy_texture_to_buffer(
+        TexelCopyTextureInfo {
+            texture: &tex,
+            mip_level: 0,
+            origin: Origin3d::ZERO,
+            aspect: TextureAspect::All,
+        },
+        TexelCopyBufferInfo {
+            buffer: &rb,
+            layout: TexelCopyBufferLayout {
+                offset: 0,
+                bytes_per_row: Some(w * 4),
+                rows_per_image: Some(h),
+            },
+        },
+        Extent3d::d2(w, h),
+    );
+    queue.submit(vec![enc.finish()]).unwrap();
+
+    let rgba = rb.read_blocking(&device, 0, (w * h * 4) as u64).unwrap();
+    let mut ppm = format!("P6\n{} {}\n255\n", w, h).into_bytes();
+    ppm.reserve((w * h * 3) as usize);
+    let mut i = 0usize;
+    while i + 3 < rgba.len() {
+        ppm.push(rgba[i]);
+        ppm.push(rgba[i + 1]);
+        ppm.push(rgba[i + 2]);
+        i += 4;
+    }
+    std::fs::write(out_path, &ppm).unwrap();
+    println!("Saved {}x{} snapshot to {}", w, h, out_path);
+}
+
+fn main() {
+    let args: Vec<String> = std::env::args().collect();
+    if args.len() >= 3 && args[1] == "--snapshot" {
+        let frames = args
+            .get(3)
+            .and_then(|s| s.parse::<u32>().ok())
+            .unwrap_or(180);
+        let mode = args.get(4).and_then(|s| s.parse::<u32>().ok()).unwrap_or(0);
+        run_headless_snapshot(&args[2], frames, mode);
+        return;
+    }
+
+    let mut win = Window::new(
+        WindowAttributes::default()
+            .with_title("Event Horizon — Fero GPU")
+            .with_inner_size(1280, 800)
+            .with_resizable(true),
+    )
+    .unwrap();
+
+    let instance = Instance::new(Backends::PRIMARY);
+    let mut surface = instance
+        .create_surface(surface_target_from_window(win.raw_handle()))
+        .unwrap();
+    let adapter = instance
+        .request_adapter(&RequestAdapterOptions {
+            power_preference: PowerPreference::HighPerformance,
+        })
+        .unwrap();
+    let info = adapter.get_info();
+    let gpu_label = format!("{} ({:?})", info.name, info.backend);
+    let (device, queue) = adapter
+        .request_device(&DeviceDescriptor::default())
+        .unwrap();
+
+    let caps = surface.get_capabilities(&adapter);
+    let format = caps
+        .formats
+        .first()
+        .copied()
+        .unwrap_or(TextureFormat::Bgra8UnormSrgb);
+
+    let (mut width, mut height) = win.inner_size();
+    width = width.max(1);
+    height = height.max(1);
+    surface
+        .configure(
+            &device,
+            &SurfaceConfiguration {
+                usage: TextureUsages::RENDER_ATTACHMENT,
+                format,
+                width,
+                height,
+                present_mode: PresentMode::Fifo,
+                alpha_mode: CompositeAlphaMode::Opaque,
+            },
+        )
+        .unwrap();
+
+    let app = SingularityApp::new(&device, &queue, format);
+
+    let start = Instant::now();
+    let mut last_frame = start;
+    let mut fps_timer = start;
+    let mut fps_frames = 0u32;
+    let mut displayed_fps = 60.0f32;
+
+    let mut mode: i32 = 0;
+    let mut pulse = 0.0f32;
+    let mut mouse_x = 0.0f32;
+    let mut mouse_y = 0.0f32;
+    let mut left_down = false;
+    let mut right_down = false;
+    let mut show_hud = true;
+    let mut running = true;
+
+    while running && !win.is_closed() {
+        for ev in win.poll_events() {
+            match ev {
+                Event::CloseRequested => running = false,
+                Event::Resized {
+                    width: nw,
+                    height: nh,
+                } => {
+                    if nw > 0 && nh > 0 {
+                        width = nw;
+                        height = nh;
+                        let _ = surface.configure(
+                            &device,
+                            &SurfaceConfiguration {
+                                usage: TextureUsages::RENDER_ATTACHMENT,
+                                format,
+                                width,
+                                height,
+                                present_mode: PresentMode::Fifo,
+                                alpha_mode: CompositeAlphaMode::Opaque,
+                            },
+                        );
+                    }
+                }
+                Event::CursorMoved { x, y } => {
+                    let (lw, lh) = win.logical_size();
+                    let lw_f = lw.max(1) as f32;
+                    let lh_f = lh.max(1) as f32;
+                    let aspect = lw_f / lh_f;
+                    mouse_x = ((x as f32) / lw_f * 2.0 - 1.0) * aspect;
+                    mouse_y = 1.0 - (y as f32) / lh_f * 2.0;
+                }
+                Event::MouseInput { button, state } => {
+                    let pressed = state == ElementState::Pressed;
+                    if button == MouseButton::Left {
+                        left_down = pressed;
+                    } else if button == MouseButton::Right {
+                        right_down = pressed;
+                    }
+                }
+                Event::MouseWheel { delta_y, .. } => {
+                    if delta_y > 0.2 {
+                        mode = (mode + 1) % 3;
+                    } else if delta_y < -0.2 {
+                        mode = (mode + 2) % 3;
+                    }
+                }
+                Event::KeyboardInput {
+                    key,
+                    state: ElementState::Pressed,
+                    ..
+                } => match key {
+                    KeyCode::Escape => running = false,
+                    KeyCode::Space => pulse = 1.0,
+                    KeyCode::Digit1 => mode = 0,
+                    KeyCode::Digit2 => mode = 1,
+                    KeyCode::Digit3 => mode = 2,
+                    KeyCode::KeyR => app.reset_particles(&queue),
+                    KeyCode::KeyH => show_hud = !show_hud,
+                    _ => {}
+                },
+                _ => {}
+            }
+        }
+
+        let now = Instant::now();
+        let dt = now
+            .duration_since(last_frame)
+            .as_secs_f32()
+            .clamp(0.001, 0.05);
+        last_frame = now;
+        let elapsed = now.duration_since(start).as_secs_f32();
+        pulse = (pulse - dt * 0.75).max(0.0);
+
+        let mouse_force = if left_down {
+            1.65f32
+        } else if right_down {
+            -2.10f32
+        } else {
+            0.0f32
+        };
+
+        let aspect = (width as f32) / (height.max(1) as f32);
+        let ubytes = pack_uniforms(&SimParams {
+            time: elapsed,
+            dt,
+            aspect,
+            mode: mode as f32,
+            mouse_x,
+            mouse_y,
+            mouse_force,
+            pulse,
+        });
+
+        let (lw, lh) = win.logical_size();
+        let m_idx = (mode as usize).min(2);
+        let hud = HudView {
+            viewport_w: lw.max(1) as f32,
+            viewport_h: lh.max(1) as f32,
+            fps: displayed_fps,
+            mode: m_idx,
+            mode_name: mode_name(m_idx),
+            gpu_name: &gpu_label,
+            visible: show_hud,
+        };
+
+        if let Ok(frame) = surface.get_current_texture() {
+            let view = frame.create_view();
+            app.step_and_render(&device, &queue, &view, &ubytes, &hud);
+            let _ = frame.present();
+        }
+
+        fps_frames += 1;
+        let fps_dt = now.duration_since(fps_timer).as_secs_f32();
+        if fps_dt >= 0.25 {
+            displayed_fps = (fps_frames as f32) / fps_dt;
+            fps_frames = 0;
+            fps_timer = now;
+        }
+    }
+}

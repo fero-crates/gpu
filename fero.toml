@@ -8,6 +8,9 @@ authors = ["Fero Contributors"]
 categories = ["graphics", "game-development"]
 keywords = ["gpu", "metal", "dx12", "vulkan", "wgsl"]
 
+[dev-dependencies]
+window = "0.1.2"
+
 [features]
 default = ["wgsl", "vulkan", "dx12", "metal", "webgpu"]
 wgsl = []

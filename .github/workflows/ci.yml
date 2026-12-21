@@ -58,6 +58,9 @@ jobs:
         if: runner.os == 'macOS'
         run: fero test --check -D warnings
 
+      - name: Check examples
+        run: fero check --examples -D warnings
+
       - name: Check benchmarks
         run: fero bench --no-run --check -D warnings
 

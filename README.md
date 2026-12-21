@@ -28,10 +28,41 @@ let adapter = instance
 let (device, queue) = adapter.request_device(&DeviceDescriptor::default()).unwrap();
 ```
 
-## License
+## Examples
 
-MIT
+### Event Horizon (`singularity`)
+
+An interactive real-time GPU compute & rendering showcase built with `gpu` + `window` in 100% pure WGSL (cross-compiled to Metal, DX12, and Vulkan):
+
+- **Compute Pass**: Simulates **32,768** relativistic plasma particles in a zero-copy `STORAGE | VERTEX` buffer.
+- **Backdrop Render Pass**: Procedural Kerr black hole with Schwarzschild event horizon shadow, gravitationally lensed Gargantua photon arches, Doppler-beamed accretion disk, Einstein-ring starfield, and cosmic nebula.
+- **Instanced Particle Pass**: Draws all 32,768 velocity-stretched additive HDR plasma filaments in a single instanced draw call.
+
+Run it live:
+
+```sh
+fero run --example singularity
+```
+
+Controls:
+- **Left Click (Hold)**: Spawn a gravity vortex around the cursor
+- **Right Click (Hold)**: Trigger a plasma shockwave repulsor
+- **Space**: Detonate a supernova relativistic shockwave pulse
+- **`1` / `2` / `3`** or **Mouse Wheel**: Switch cosmic regime (*Gargantua Accretion* / *Binary Tidal Dance* / *Harmonic Mandala*)
+- **`R`**: Reset particle galaxy
+- **`H`**: Show / hide the top-right telemetry HUD overlay (FPS, regime, GPU info, controls)
+- **`Esc`**: Quit
+
+Headless offscreen snapshot mode (renders to a 1280×800 PPM image without opening a window):
+
+```sh
+fero run --example singularity -- --snapshot frame.ppm 180 0
+```
 
 ## Feature Flags
 
 All backends and the WGSL compiler are enabled by default (`default = ["wgsl", "vulkan", "dx12", "metal", "webgpu"]`). Disable `wgsl` when shipping precompiled native shaders, or select a single backend on Windows (`dx12` vs `vulkan`).
+
+## License
+
+MIT
