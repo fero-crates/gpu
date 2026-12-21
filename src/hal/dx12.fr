@@ -1250,6 +1250,7 @@ struct Dx12PipelineInner {
     topology: u32,
     vertex_strides: Vec<u32>,
     group_roots: Vec<(Option<u32>, Option<u32>)>,
+    use_default_layout: bool,
 }
 
 #[derive(Clone)]
@@ -1591,7 +1592,7 @@ impl HalAdapter {
             };
             let rtv_heap = make_heap(2, 256, 0)?;
             let dsv_heap = make_heap(3, 64, 0)?;
-            let cbv_srv_uav_heap = make_heap(0, 1024, 1)?;
+            let cbv_srv_uav_heap = make_heap(0, 2048, 1)?;
             let sampler_heap = make_heap(1, 256, 1)?;
 
             let rtv_inc = get_inc(device.raw(), 2);
@@ -1599,14 +1600,14 @@ impl HalAdapter {
             let cbv_inc = get_inc(device.raw(), 0);
             let smp_inc = get_inc(device.raw(), 1);
 
-            // Command signatures for ExecuteIndirect
+            // Command signatures for ExecuteIndirect (ID3D12Device::CreateCommandSignature = 41)
             let create_csig: extern "C" fn(
                 ComRaw,
                 *const D3d12CommandSignatureDesc,
                 ComRaw,
                 *const Guid,
                 *mut ComRaw,
-            ) -> HResult = transmute(vtbl(device.raw(), 40));
+            ) -> HResult = transmute(vtbl(device.raw(), 41));
             let make_sig = |arg_ty: u32, stride: u32| -> Option<ComPtr> {
                 let arg = D3d12IndirectArgumentDesc {
                     ty: arg_ty,
@@ -2016,6 +2017,7 @@ impl HalDevice {
                 topology: 0,
                 vertex_strides: Vec::new(),
                 group_roots,
+                use_default_layout: desc.layout.is_none(),
             }),
         })
     }
@@ -2266,6 +2268,7 @@ impl HalDevice {
                 topology: to_d3d12_primitive_topology(desc.primitive.topology),
                 vertex_strides,
                 group_roots,
+                use_default_layout: desc.layout.is_none(),
             }),
         })
     }
@@ -2417,6 +2420,7 @@ impl HalDevice {
         &self,
         cmd_list: ComRaw,
         is_compute: bool,
+        use_default_layout: bool,
         root_slots: (Option<u32>, Option<u32>),
         entries: &[BoundEntry],
         dynamic_offsets: &[u32],
@@ -2444,6 +2448,10 @@ impl HalDevice {
 
         let cbv_start_slot = *cbv_cursor;
         let smp_start_slot = *smp_cursor;
+        if use_default_layout {
+            *cbv_cursor += 24;
+            *smp_cursor += 8;
+        }
         let mut wrote_cbv = false;
         let mut wrote_smp = false;
         let mut dyn_idx = 0usize;
@@ -2465,8 +2473,23 @@ impl HalDevice {
                     } else {
                         0
                     };
-                    let cpu_h = cbv_cpu_base + (*cbv_cursor as u64) * (self.inner.cbv_inc as u64);
-                    *cbv_cursor += 1;
+                    let slot = if use_default_layout {
+                        let base_off = match e.ty {
+                            BindingType::Buffer {
+                                ty: BufferBindingType::Uniform,
+                            } => 0u32,
+                            BindingType::Buffer {
+                                ty: BufferBindingType::Storage { read_only: true },
+                            } => 8u32,
+                            _ => 16u32,
+                        };
+                        cbv_start_slot + base_off + e.binding.min(7)
+                    } else {
+                        let s = *cbv_cursor;
+                        *cbv_cursor += 1;
+                        s
+                    };
+                    let cpu_h = cbv_cpu_base + (slot as u64) * (self.inner.cbv_inc as u64);
                     wrote_cbv = true;
                     let byte_size = size.unwrap_or(b.inner.size.saturating_sub(*offset + extra));
                     match e.ty {
@@ -2534,8 +2557,18 @@ impl HalDevice {
                     let crate::hal::HalTextureView::Dx12(v) = tv else {
                         continue;
                     };
-                    let cpu_h = cbv_cpu_base + (*cbv_cursor as u64) * (self.inner.cbv_inc as u64);
-                    *cbv_cursor += 1;
+                    let slot = if use_default_layout {
+                        let base_off = match e.ty {
+                            BindingType::StorageTexture { .. } => 16u32,
+                            _ => 8u32,
+                        };
+                        cbv_start_slot + base_off + e.binding.min(7)
+                    } else {
+                        let s = *cbv_cursor;
+                        *cbv_cursor += 1;
+                        s
+                    };
+                    let cpu_h = cbv_cpu_base + (slot as u64) * (self.inner.cbv_inc as u64);
                     wrote_cbv = true;
                     match e.ty {
                         BindingType::StorageTexture { .. } => {
@@ -2561,8 +2594,14 @@ impl HalDevice {
                     let crate::hal::HalSampler::Dx12(smp) = s else {
                         continue;
                     };
-                    let cpu_h = smp_cpu_base + (*smp_cursor as u64) * (self.inner.smp_inc as u64);
-                    *smp_cursor += 1;
+                    let slot = if use_default_layout {
+                        smp_start_slot + e.binding.min(7)
+                    } else {
+                        let sl = *smp_cursor;
+                        *smp_cursor += 1;
+                        sl
+                    };
+                    let cpu_h = smp_cpu_base + (slot as u64) * (self.inner.smp_inc as u64);
                     wrote_smp = true;
                     let linear = smp.desc.min_filter == FilterMode::Linear
                         || smp.desc.mag_filter == FilterMode::Linear;
@@ -3012,6 +3051,8 @@ impl HalDevice {
                         }
                         RecordedCommand::ComputePass { commands } => {
                             let mut cur_roots: Vec<(Option<u32>, Option<u32>)> = Vec::new();
+                            let mut cur_default_layout = false;
+                            let mut uav_written = false;
                             for c in commands.iter() {
                                 match c {
                                     ComputeCmd::SetPipeline(pipe) => {
@@ -3023,6 +3064,7 @@ impl HalDevice {
                                             set_rs(cl, p.inner.root_sig.raw());
                                             set_pso(cl, p.inner.pso.raw());
                                             cur_roots = p.inner.group_roots.clone();
+                                            cur_default_layout = p.inner.use_default_layout;
                                         }
                                     }
                                     ComputeCmd::SetBindGroup {
@@ -3037,12 +3079,14 @@ impl HalDevice {
                                         self.bind_dx12_group(
                                             cl,
                                             true,
+                                            cur_default_layout,
                                             slots,
                                             entries,
                                             dynamic_offsets,
                                             &mut cbv_cursor,
                                             &mut smp_cursor,
                                         );
+                                        uav_written = true;
                                     }
                                     ComputeCmd::DispatchWorkgroups { x, y, z } => {
                                         let disp: extern "C" fn(ComRaw, u32, u32, u32) =
@@ -3064,7 +3108,7 @@ impl HalDevice {
                                                 u64,
                                                 ComRaw,
                                                 u64,
-                                            ) = transmute(vtbl(cl, 58));
+                                            ) = transmute(vtbl(cl, 59));
                                             exec_ind(
                                                 cl,
                                                 sig.raw(),
@@ -3077,6 +3121,19 @@ impl HalDevice {
                                         }
                                     }
                                 }
+                            }
+                            if uav_written {
+                                let uav_b = D3d12ResourceBarrier {
+                                    ty: 2, // D3D12_RESOURCE_BARRIER_TYPE_UAV
+                                    flags: 0,
+                                    transition: D3d12ResourceTransitionBarrier {
+                                        p_resource: ptr::null_mut(),
+                                        subresource: 0,
+                                        state_before: 0,
+                                        state_after: 0,
+                                    },
+                                };
+                                barrier_fn(cl, 1, &uav_b as *const D3d12ResourceBarrier);
                             }
                         }
                         RecordedCommand::RenderPass {
@@ -3227,6 +3284,7 @@ impl HalDevice {
 
                             let mut cur_strides: Vec<u32> = Vec::new();
                             let mut cur_roots: Vec<(Option<u32>, Option<u32>)> = Vec::new();
+                            let mut cur_default_layout = false;
                             let mut active_occ_query: Option<(ComRaw, u32)> = None;
                             for rc in commands.iter() {
                                 match rc {
@@ -3243,6 +3301,7 @@ impl HalDevice {
                                             set_topo(cl, p.inner.topology);
                                             cur_strides = p.inner.vertex_strides.clone();
                                             cur_roots = p.inner.group_roots.clone();
+                                            cur_default_layout = p.inner.use_default_layout;
                                         }
                                     }
                                     RenderCmd::SetBindGroup {
@@ -3257,6 +3316,7 @@ impl HalDevice {
                                         self.bind_dx12_group(
                                             cl,
                                             false,
+                                            cur_default_layout,
                                             slots,
                                             entries,
                                             dynamic_offsets,
@@ -3368,8 +3428,9 @@ impl HalDevice {
                                         query_index,
                                     } => {
                                         if let crate::hal::HalQuerySet::Dx12(q) = query_set {
+                                            // ID3D12GraphicsCommandList::BeginQuery = 52
                                             let bq: extern "C" fn(ComRaw, ComRaw, u32, u32) =
-                                                transmute(vtbl(cl, 54));
+                                                transmute(vtbl(cl, 52));
                                             bq(cl, q.inner.heap.raw(), 0, *query_index);
                                             active_occ_query =
                                                 Some((q.inner.heap.raw(), *query_index));
@@ -3377,8 +3438,9 @@ impl HalDevice {
                                     }
                                     RenderCmd::EndOcclusionQuery => {
                                         if let Some((heap, idx)) = active_occ_query.take() {
+                                            // ID3D12GraphicsCommandList::EndQuery = 53
                                             let eq: extern "C" fn(ComRaw, ComRaw, u32, u32) =
-                                                transmute(vtbl(cl, 55));
+                                                transmute(vtbl(cl, 53));
                                             eq(cl, heap, 0, idx);
                                         }
                                     }
@@ -3423,6 +3485,7 @@ impl HalDevice {
                                         if let (Some(ref sig), crate::hal::HalBuffer::Dx12(ib)) =
                                             (&self.inner.draw_sig, indirect_buffer)
                                         {
+                                            // ID3D12GraphicsCommandList::ExecuteIndirect = 59
                                             let exec_ind: extern "C" fn(
                                                 ComRaw,
                                                 ComRaw,
@@ -3431,7 +3494,7 @@ impl HalDevice {
                                                 u64,
                                                 ComRaw,
                                                 u64,
-                                            ) = transmute(vtbl(cl, 58));
+                                            ) = transmute(vtbl(cl, 59));
                                             exec_ind(
                                                 cl,
                                                 sig.raw(),
@@ -3458,7 +3521,7 @@ impl HalDevice {
                                                 u64,
                                                 ComRaw,
                                                 u64,
-                                            ) = transmute(vtbl(cl, 58));
+                                            ) = transmute(vtbl(cl, 59));
                                             exec_ind(
                                                 cl,
                                                 sig.raw(),
@@ -3510,9 +3573,10 @@ impl HalDevice {
                             query_index,
                         } => {
                             if let crate::hal::HalQuerySet::Dx12(q) = query_set {
+                                // ID3D12GraphicsCommandList::EndQuery = 53,
                                 // D3D12_QUERY_TYPE_TIMESTAMP = 2
                                 let eq: extern "C" fn(ComRaw, ComRaw, u32, u32) =
-                                    transmute(vtbl(cl, 55));
+                                    transmute(vtbl(cl, 53));
                                 eq(cl, q.inner.heap.raw(), 2, *query_index);
                             }
                         }
@@ -3532,6 +3596,7 @@ impl HalDevice {
                                     QueryType::Occlusion => 0u32,
                                     QueryType::Timestamp => 2u32,
                                 };
+                                // ID3D12GraphicsCommandList::ResolveQueryData = 54
                                 let resolve: extern "C" fn(
                                     ComRaw,
                                     ComRaw,
@@ -3540,7 +3605,7 @@ impl HalDevice {
                                     u32,
                                     ComRaw,
                                     u64,
-                                ) = transmute(vtbl(cl, 56));
+                                ) = transmute(vtbl(cl, 54));
                                 resolve(
                                     cl,
                                     q.inner.heap.raw(),

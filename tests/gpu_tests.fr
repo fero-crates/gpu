@@ -2307,8 +2307,8 @@ fn fs_main(in: VertexOut) -> @location(0) vec4<f32> {
     assert!(r_hlsl.contains("nointerpolation uint id : TEXCOORD1;"));
     assert!(r_hlsl.contains("uint vid : SV_VertexID"));
     assert!(r_hlsl.contains("mul(u.mvp, float4(v.pos, 1.0))"));
-    assert!(r_hlsl.contains("tex.Sample(smp, in.uv)"));
-    assert!(r_hlsl.contains("lerp(s, u.tint, frac(in.uv.x))"));
+    assert!(r_hlsl.contains("tex.Sample(smp, _wgsl_in.uv)"));
+    assert!(r_hlsl.contains("lerp(s, u.tint, frac(_wgsl_in.uv.x))"));
     assert!(r_hlsl.contains(": SV_Target0"));
 
     assert!(matches!(
@@ -2341,10 +2341,10 @@ fn fs_shadow(in: FragIn) -> @location(0) vec4<f32> {
     let hlsl = wgsl_to_hlsl(wgsl).unwrap();
     assert!(hlsl.contains("Texture2D<float> shadow_map : register(t0, space0);"));
     assert!(hlsl.contains("SamplerComparisonState shadow_smp : register(s1, space0);"));
-    assert!(hlsl.contains("const float3 rgb = in.color.bgr;"));
+    assert!(hlsl.contains("const float3 rgb = _wgsl_in.color.bgr;"));
     assert!(hlsl.contains("const float3 shifted = (rgb + float3(0.1, 0.2, 0.3));"));
     assert!(hlsl.contains("const float2 xy = shifted.xy;"));
-    assert!(hlsl.contains("const float lit = shadow_map.SampleCmpLevelZero(shadow_smp, in.uv, 0.5);"));
+    assert!(hlsl.contains("const float lit = shadow_map.SampleCmpLevelZero(shadow_smp, _wgsl_in.uv, 0.5);"));
 
     // 2. MSL depth2d + sample_compare
     let msl = wgsl_to_msl(wgsl).unwrap();

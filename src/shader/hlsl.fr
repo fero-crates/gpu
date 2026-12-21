@@ -290,7 +290,7 @@ fn emit_func(out: &mut String, f: &FuncDecl, module: &Module) {
         }
         s.push_str(&hlsl_type(&p.ty));
         s.push(' ');
-        s.push_str(&p.name);
+        s.push_str(&hlsl_ident(&p.name));
         if let Some(b) = get_builtin(&p.attrs) {
             let _ = write!(s, " : {}", map_builtin_semantic(b));
         } else if (f.stage == ShaderStage::Vertex || f.stage == ShaderStage::Fragment)
@@ -378,7 +378,7 @@ fn emit_stmt(
                             out,
                             "{} {}[{}] = {{ {} }};",
                             elem_hlsl,
-                            name,
+                            hlsl_ident(name),
                             n,
                             rendered.join(", ")
                         );
@@ -396,7 +396,7 @@ fn emit_stmt(
             env.insert(name.clone(), ty_str.clone());
             out.push_str(&ty_str);
             out.push(' ');
-            out.push_str(name);
+            out.push_str(&hlsl_ident(name));
             if let Some(expr) = init {
                 out.push_str(" = ");
                 out.push_str(&emit_expr(expr, module));
@@ -558,9 +558,10 @@ fn emit_inline_stmt(stmt: &Stmt, module: &Module, env: &mut HashMap<String, Stri
                 None => infer_hlsl_type(init.as_ref(), module, env),
             };
             env.insert(name.clone(), t.clone());
+            let ename = hlsl_ident(name);
             match init {
-                Some(e) => format!("{} {} = {}", t, name, emit_expr(e, module)),
-                None => format!("{} {}", t, name),
+                Some(e) => format!("{} {} = {}", t, ename, emit_expr(e, module)),
+                None => format!("{} {}", t, ename),
             }
         }
         Stmt::Assign { target, op, value } => {
@@ -718,9 +719,18 @@ fn is_matrix_type(ty: &TypeExpr) -> bool {
     )
 }
 
+fn hlsl_ident(name: &str) -> String {
+    match name {
+        "in" | "out" | "inout" | "point" | "line" | "sample" | "linear" | "centroid"
+        | "noperspective" | "triangle" | "discard" | "inline" | "register" | "packoffset"
+        | "cbuffer" | "tbuffer" | "groupshared" => format!("_wgsl_{}", name),
+        _ => name.to_string(),
+    }
+}
+
 fn emit_expr(expr: &Expr, module: &Module) -> String {
     match expr {
-        Expr::Ident(s) => s.clone(),
+        Expr::Ident(s) => hlsl_ident(s),
         Expr::IntLit(s) => s
             .strip_suffix('i')
             .map_or_else(|| s.clone(), |v| v.to_string()),
