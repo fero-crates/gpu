@@ -1503,6 +1503,7 @@ struct VkImageInner {
     width: u32,
     height: u32,
     sample_count: u32,
+    layout: Mutex<u32>,
 }
 
 impl Drop for VkImageInner {
@@ -2738,6 +2739,7 @@ impl HalDevice {
                 width: desc.size.width,
                 height: desc.size.height,
                 sample_count: desc.sample_count.max(1),
+                layout: Mutex::new(0),
             }),
         })
     }
@@ -3950,14 +3952,17 @@ impl HalDevice {
                         let (Some(s), Some(d)) = (vk_buf(src), vk_tex(dst)) else {
                             continue;
                         };
+                        let prev_layout = *d.inner.layout.lock().unwrap();
                         if let Some(barrier) = self.inner.fns.cmd_pipeline_barrier {
+                            let src_access = if prev_layout == 5 { 0x0020 } else { 0 };
+                            let src_stage = if prev_layout == 5 { 0x0080 } else { 0x0001 };
                             let imb = VkImageMemoryBarrier {
                                 s_type: VK_STYPE_IMAGE_MEMORY_BARRIER,
                                 p_next: ptr::null(),
-                                src_access_mask: 0,
+                                src_access_mask: src_access,
                                 dst_access_mask: 0x1000, // TRANSFER_WRITE
-                                old_layout: 0,           // UNDEFINED
-                                new_layout: 7,           // TRANSFER_DST_OPTIMAL
+                                old_layout: prev_layout,
+                                new_layout: 7, // TRANSFER_DST_OPTIMAL
                                 src_queue_family_index: !0u32,
                                 dst_queue_family_index: !0u32,
                                 image: d.inner.image,
@@ -3971,7 +3976,7 @@ impl HalDevice {
                             };
                             barrier(
                                 cb,
-                                0x0001,
+                                src_stage,
                                 0x1000,
                                 0,
                                 0,
@@ -4044,6 +4049,7 @@ impl HalDevice {
                                 1,
                                 &imb as *const VkImageMemoryBarrier,
                             );
+                            *d.inner.layout.lock().unwrap() = 5;
                         }
                     }
                     RecordedCommand::CopyTextureToBuffer {

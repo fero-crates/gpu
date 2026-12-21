@@ -1183,6 +1183,7 @@ struct Dx12TextureInner {
     format: TextureFormat,
     width: u32,
     height: u32,
+    usage: TextureUsages,
     dev: Arc<Dx12DeviceInner>,
 }
 
@@ -1856,6 +1857,7 @@ impl HalDevice {
                 format: desc.format,
                 width: desc.size.width,
                 height: desc.size.height,
+                usage: desc.usage,
             }),
         })
     }
@@ -3717,34 +3719,36 @@ impl HalTexture {
         let mut rtv_cpu = 0u64;
         let mut dsv_cpu = 0u64;
         unsafe {
-            if fmt.is_depth_stencil() {
-                let mut cur = self.inner.dev.dsv_cursor.lock().unwrap();
-                let slot = *cur % 64;
-                *cur = cur.wrapping_add(1);
-                dsv_cpu = cpu_heap_start(self.inner.dev.dsv_heap.raw())
-                    + (slot as u64) * (self.inner.dev.dsv_inc as u64);
-                let create_dsv: extern "C" fn(ComRaw, ComRaw, *const u8, u64) =
-                    transmute(vtbl(self.inner.dev.device.raw(), 21));
-                create_dsv(
-                    self.inner.dev.device.raw(),
-                    self.inner.resource.raw(),
-                    ptr::null(),
-                    dsv_cpu,
-                );
-            } else {
-                let mut cur = self.inner.dev.rtv_cursor.lock().unwrap();
-                let slot = *cur % 256;
-                *cur = cur.wrapping_add(1);
-                rtv_cpu = cpu_heap_start(self.inner.dev.rtv_heap.raw())
-                    + (slot as u64) * (self.inner.dev.rtv_inc as u64);
-                let create_rtv: extern "C" fn(ComRaw, ComRaw, *const u8, u64) =
-                    transmute(vtbl(self.inner.dev.device.raw(), 20));
-                create_rtv(
-                    self.inner.dev.device.raw(),
-                    self.inner.resource.raw(),
-                    ptr::null(),
-                    rtv_cpu,
-                );
+            if self.inner.usage.contains(TextureUsages::RENDER_ATTACHMENT) {
+                if fmt.is_depth_stencil() {
+                    let mut cur = self.inner.dev.dsv_cursor.lock().unwrap();
+                    let slot = *cur % 64;
+                    *cur = cur.wrapping_add(1);
+                    dsv_cpu = cpu_heap_start(self.inner.dev.dsv_heap.raw())
+                        + (slot as u64) * (self.inner.dev.dsv_inc as u64);
+                    let create_dsv: extern "C" fn(ComRaw, ComRaw, *const u8, u64) =
+                        transmute(vtbl(self.inner.dev.device.raw(), 21));
+                    create_dsv(
+                        self.inner.dev.device.raw(),
+                        self.inner.resource.raw(),
+                        ptr::null(),
+                        dsv_cpu,
+                    );
+                } else {
+                    let mut cur = self.inner.dev.rtv_cursor.lock().unwrap();
+                    let slot = *cur % 256;
+                    *cur = cur.wrapping_add(1);
+                    rtv_cpu = cpu_heap_start(self.inner.dev.rtv_heap.raw())
+                        + (slot as u64) * (self.inner.dev.rtv_inc as u64);
+                    let create_rtv: extern "C" fn(ComRaw, ComRaw, *const u8, u64) =
+                        transmute(vtbl(self.inner.dev.device.raw(), 20));
+                    create_rtv(
+                        self.inner.dev.device.raw(),
+                        self.inner.resource.raw(),
+                        ptr::null(),
+                        rtv_cpu,
+                    );
+                }
             }
         }
         Ok(HalTextureView {
@@ -3887,6 +3891,7 @@ impl HalSurface {
                         format: config.format,
                         width: config.width,
                         height: config.height,
+                        usage: TextureUsages::RENDER_ATTACHMENT,
                     }));
                 }
             }

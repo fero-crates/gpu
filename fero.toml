@@ -1,6 +1,6 @@
 [package]
 name = "gpu"
-version = "0.1.0"
+version = "0.1.1"
 description = "Cross-platform safe GPU compute and rendering library for Fero (Metal, Direct3D 12, Vulkan, WebGPU)"
 license = "MIT"
 repository = "https://github.com/fero-crates/gpu"
