@@ -1670,6 +1670,13 @@ impl HalAdapter {
 // Device Resource Creation & Command Execution
 // ---------------------------------------------------------------------------
 
+struct Dx12BindTarget {
+    cmd_list: ComRaw,
+    is_compute: bool,
+    use_default_layout: bool,
+    root_slots: (Option<u32>, Option<u32>),
+}
+
 impl HalDevice {
     fn create_buffer_with_heap(
         &self,
@@ -2418,15 +2425,17 @@ impl HalDevice {
 
     unsafe fn bind_dx12_group(
         &self,
-        cmd_list: ComRaw,
-        is_compute: bool,
-        use_default_layout: bool,
-        root_slots: (Option<u32>, Option<u32>),
+        target: Dx12BindTarget,
         entries: &[BoundEntry],
         dynamic_offsets: &[u32],
-        cbv_cursor: &mut u32,
-        smp_cursor: &mut u32,
+        cursors: &mut (u32, u32),
     ) {
+        let cmd_list = target.cmd_list;
+        let is_compute = target.is_compute;
+        let use_default_layout = target.use_default_layout;
+        let root_slots = target.root_slots;
+        let cbv_cursor = &mut cursors.0;
+        let smp_cursor = &mut cursors.1;
         let cbv_cpu_base = cpu_heap_start(self.inner.cbv_srv_uav_heap.raw());
         let cbv_gpu_base = gpu_heap_start(self.inner.cbv_srv_uav_heap.raw());
         let smp_cpu_base = cpu_heap_start(self.inner.sampler_heap.raw());
@@ -2738,8 +2747,7 @@ impl HalDevice {
             ];
             set_heaps(cl, 2, heaps.as_ptr());
 
-            let mut cbv_cursor: u32 = 0;
-            let mut smp_cursor: u32 = 0;
+            let mut cursors: (u32, u32) = (0, 0);
             let mut temp_buffers: Vec<HalBuffer> = Vec::new();
             let barrier_fn: extern "C" fn(ComRaw, u32, *const D3d12ResourceBarrier) =
                 transmute(vtbl(cl, 26));
@@ -3077,14 +3085,15 @@ impl HalDevice {
                                             .copied()
                                             .unwrap_or((Some(*group), None));
                                         self.bind_dx12_group(
-                                            cl,
-                                            true,
-                                            cur_default_layout,
-                                            slots,
+                                            Dx12BindTarget {
+                                                cmd_list: cl,
+                                                is_compute: true,
+                                                use_default_layout: cur_default_layout,
+                                                root_slots: slots,
+                                            },
                                             entries,
                                             dynamic_offsets,
-                                            &mut cbv_cursor,
-                                            &mut smp_cursor,
+                                            &mut cursors,
                                         );
                                         uav_written = true;
                                     }
@@ -3285,7 +3294,14 @@ impl HalDevice {
                             let mut cur_strides: Vec<u32> = Vec::new();
                             let mut cur_roots: Vec<(Option<u32>, Option<u32>)> = Vec::new();
                             let mut cur_default_layout = false;
+                            let mut bound_vbs: Vec<Option<(ComRaw, u64, u64)>> = Vec::new();
                             let mut active_occ_query: Option<(ComRaw, u32)> = None;
+                            let set_vb: extern "C" fn(
+                                ComRaw,
+                                u32,
+                                u32,
+                                *const D3d12VertexBufferView,
+                            ) = transmute(vtbl(cl, 44));
                             for rc in commands.iter() {
                                 match rc {
                                     RenderCmd::SetPipeline(pipe) => {
@@ -3302,6 +3318,24 @@ impl HalDevice {
                                             cur_strides = p.inner.vertex_strides.clone();
                                             cur_roots = p.inner.group_roots.clone();
                                             cur_default_layout = p.inner.use_default_layout;
+                                            for (slot, entry) in bound_vbs.iter().enumerate() {
+                                                if let Some((res, sz, off)) = *entry {
+                                                    let stride =
+                                                        cur_strides.get(slot).copied().unwrap_or(0);
+                                                    let vbv = D3d12VertexBufferView {
+                                                        buffer_location: resource_gpu_va(res) + off,
+                                                        size_in_bytes: sz.saturating_sub(off)
+                                                            as u32,
+                                                        stride_in_bytes: stride,
+                                                    };
+                                                    set_vb(
+                                                        cl,
+                                                        slot as u32,
+                                                        1,
+                                                        &vbv as *const D3d12VertexBufferView,
+                                                    );
+                                                }
+                                            }
                                         }
                                     }
                                     RenderCmd::SetBindGroup {
@@ -3314,14 +3348,15 @@ impl HalDevice {
                                             .copied()
                                             .unwrap_or((Some(*group), None));
                                         self.bind_dx12_group(
-                                            cl,
-                                            false,
-                                            cur_default_layout,
-                                            slots,
+                                            Dx12BindTarget {
+                                                cmd_list: cl,
+                                                is_compute: false,
+                                                use_default_layout: cur_default_layout,
+                                                root_slots: slots,
+                                            },
                                             entries,
                                             dynamic_offsets,
-                                            &mut cbv_cursor,
-                                            &mut smp_cursor,
+                                            &mut cursors,
                                         );
                                     }
                                     RenderCmd::SetVertexBuffer {
@@ -3330,30 +3365,34 @@ impl HalDevice {
                                         offset,
                                     } => {
                                         if let crate::hal::HalBuffer::Dx12(b) = buffer {
-                                            let stride = cur_strides
-                                                .get(*slot as usize)
-                                                .copied()
-                                                .unwrap_or(0);
-                                            let vbv = D3d12VertexBufferView {
-                                                buffer_location: resource_gpu_va(
-                                                    b.inner.resource.raw(),
-                                                ) + *offset,
-                                                size_in_bytes: b.inner.size.saturating_sub(*offset)
-                                                    as u32,
-                                                stride_in_bytes: stride,
-                                            };
-                                            let set_vb: extern "C" fn(
-                                                ComRaw,
-                                                u32,
-                                                u32,
-                                                *const D3d12VertexBufferView,
-                                            ) = transmute(vtbl(cl, 44));
-                                            set_vb(
-                                                cl,
-                                                *slot,
-                                                1,
-                                                &vbv as *const D3d12VertexBufferView,
-                                            );
+                                            let s_idx = *slot as usize;
+                                            if bound_vbs.len() <= s_idx {
+                                                bound_vbs.resize(s_idx + 1, None);
+                                            }
+                                            bound_vbs[s_idx] = Some((
+                                                b.inner.resource.raw(),
+                                                b.inner.size,
+                                                *offset,
+                                            ));
+                                            if let Some(&stride) = cur_strides.get(s_idx) {
+                                                let vbv = D3d12VertexBufferView {
+                                                    buffer_location: resource_gpu_va(
+                                                        b.inner.resource.raw(),
+                                                    ) + *offset,
+                                                    size_in_bytes: b
+                                                        .inner
+                                                        .size
+                                                        .saturating_sub(*offset)
+                                                        as u32,
+                                                    stride_in_bytes: stride,
+                                                };
+                                                set_vb(
+                                                    cl,
+                                                    *slot,
+                                                    1,
+                                                    &vbv as *const D3d12VertexBufferView,
+                                                );
+                                            }
                                         }
                                     }
                                     RenderCmd::SetIndexBuffer {
