@@ -2,13 +2,12 @@ use std::bench::{Bencher, black_box};
 
 use gpu::{
     Backends, BufferDescriptor, BufferInitDescriptor, BufferUsages, CommandEncoderDescriptor,
-    DeviceDescriptor, Instance, RequestAdapterOptions,
+    DeviceDescriptor, Instance, RequestAdapterOptions, ShaderModuleDescriptor, ShaderSource,
 };
 #[cfg(target_os = "macos")]
 use gpu::{
     BindGroupDescriptor, BindGroupEntry, BindGroupLayoutDescriptor, BindGroupLayoutEntry,
-    BindingResource, BindingType, BufferBindingType, ComputePipelineDescriptor,
-    ShaderModuleDescriptor, ShaderSource, ShaderStages,
+    BindingResource, BindingType, BufferBindingType, ComputePipelineDescriptor, ShaderStages,
 };
 
 #[bench]
