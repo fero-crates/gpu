@@ -32,7 +32,6 @@ use crate::{
 extern "C" {
     fn LoadLibraryA(name: *const u8) -> *mut u8;
     fn GetProcAddress(module: *mut u8, name: *const u8) -> *mut u8;
-    fn FreeLibrary(module: *mut u8) -> i32;
     fn CreateEventA(
         attrs: *const u8,
         manual_reset: i32,
@@ -64,16 +63,6 @@ impl WinDll {
 
     unsafe fn sym(&self, name: &[u8]) -> *mut u8 {
         GetProcAddress(self.handle, name.as_ptr())
-    }
-}
-
-impl Drop for WinDll {
-    fn drop(&mut self) {
-        unsafe {
-            if !self.handle.is_null() {
-                let _ = FreeLibrary(self.handle);
-            }
-        }
     }
 }
 
@@ -827,36 +816,36 @@ type FnD3dCompile = extern "C" fn(
 ) -> HResult;
 
 struct Dx12Runtime {
-    _d3d12: WinDll,
-    _dxgi: WinDll,
-    _d3dcompiler: Option<WinDll>,
     factory: ComPtr,
     create_device: FnCreateDevice,
     serialize_root_sig: FnSerializeRootSig,
     d3d_compile: Option<FnD3dCompile>,
+    _d3dcompiler: Option<WinDll>,
+    _dxgi: WinDll,
+    _d3d12: WinDll,
 }
 
 struct Dx12DeviceInner {
-    rt: Arc<Dx12Runtime>,
-    device: ComPtr,
-    queue: ComPtr,
-    cmd_alloc: ComPtr,
+    dispatch_sig: Option<ComPtr>,
+    draw_indexed_sig: Option<ComPtr>,
+    draw_sig: Option<ComPtr>,
+    sampler_heap: ComPtr,
+    cbv_srv_uav_heap: ComPtr,
+    dsv_heap: ComPtr,
+    rtv_heap: ComPtr,
     fence: ComPtr,
+    cmd_alloc: ComPtr,
+    queue: ComPtr,
+    device: ComPtr,
     fence_event: *mut u8,
     fence_val: Mutex<u64>,
-    rtv_heap: ComPtr,
-    dsv_heap: ComPtr,
-    cbv_srv_uav_heap: ComPtr,
-    sampler_heap: ComPtr,
     rtv_inc: u32,
     dsv_inc: u32,
     cbv_inc: u32,
     smp_inc: u32,
     rtv_cursor: Mutex<u32>,
     dsv_cursor: Mutex<u32>,
-    draw_sig: Option<ComPtr>,
-    draw_indexed_sig: Option<ComPtr>,
-    dispatch_sig: Option<ComPtr>,
+    rt: Arc<Dx12Runtime>,
 }
 
 impl Dx12DeviceInner {
@@ -1167,9 +1156,9 @@ pub(crate) struct HalInstance {
 
 #[derive(Clone)]
 pub(crate) struct HalAdapter {
-    rt: Arc<Dx12Runtime>,
     adapter: Arc<ComPtr>,
     info: AdapterInfo,
+    rt: Arc<Dx12Runtime>,
 }
 
 #[derive(Clone)]
@@ -1178,10 +1167,10 @@ pub(crate) struct HalDevice {
 }
 
 struct Dx12BufferInner {
-    _dev: Arc<Dx12DeviceInner>,
     resource: ComPtr,
     size: u64,
     cpu_accessible: bool,
+    _dev: Arc<Dx12DeviceInner>,
 }
 
 #[derive(Clone)]
@@ -1190,11 +1179,11 @@ pub(crate) struct HalBuffer {
 }
 
 struct Dx12TextureInner {
-    dev: Arc<Dx12DeviceInner>,
     resource: ComPtr,
     format: TextureFormat,
     width: u32,
     height: u32,
+    dev: Arc<Dx12DeviceInner>,
 }
 
 #[derive(Clone)]
@@ -1203,11 +1192,11 @@ pub(crate) struct HalTexture {
 }
 
 struct Dx12TextureViewInner {
-    _dev: Arc<Dx12DeviceInner>,
     resource: Arc<Dx12TextureInner>,
     format: TextureFormat,
     rtv_cpu: u64,
     dsv_cpu: u64,
+    _dev: Arc<Dx12DeviceInner>,
 }
 
 #[derive(Clone)]
@@ -1221,10 +1210,10 @@ pub(crate) struct HalSampler {
 }
 
 struct Dx12QuerySetInner {
-    _dev: Arc<Dx12DeviceInner>,
     heap: ComPtr,
     ty: QueryType,
     _count: u32,
+    _dev: Arc<Dx12DeviceInner>,
 }
 
 #[derive(Clone)]
@@ -1244,13 +1233,13 @@ pub(crate) struct HalShaderModule {
 }
 
 struct Dx12PipelineInner {
-    _dev: Arc<Dx12DeviceInner>,
-    root_sig: ComPtr,
     pso: ComPtr,
+    root_sig: ComPtr,
     topology: u32,
     vertex_strides: Vec<u32>,
     group_roots: Vec<(Option<u32>, Option<u32>)>,
     use_default_layout: bool,
+    _dev: Arc<Dx12DeviceInner>,
 }
 
 #[derive(Clone)]
@@ -1264,22 +1253,22 @@ pub(crate) struct HalComputePipeline {
 }
 
 pub(crate) struct HalSurface {
-    rt: Arc<Dx12Runtime>,
-    hwnd: *mut u8,
-    dev: Option<Arc<Dx12DeviceInner>>,
-    swapchain: Option<ComPtr>,
     buffers: Vec<Arc<Dx12TextureInner>>,
+    swapchain: Option<ComPtr>,
+    dev: Option<Arc<Dx12DeviceInner>>,
+    hwnd: *mut u8,
     format: TextureFormat,
     width: u32,
     height: u32,
     sync_interval: u32,
+    rt: Arc<Dx12Runtime>,
 }
 
 pub(crate) struct HalSurfaceTexture {
-    dev: Arc<Dx12DeviceInner>,
-    swapchain: ComRaw,
     texture: Arc<Dx12TextureInner>,
+    swapchain: ComRaw,
     sync_interval: u32,
+    dev: Arc<Dx12DeviceInner>,
 }
 
 // ---------------------------------------------------------------------------
