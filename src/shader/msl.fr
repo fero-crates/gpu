@@ -1,0 +1,1047 @@
+//! WGSL AST -> Apple Metal Shading Language (MSL) backend.
+
+use std::{collections::HashMap, fmt::Write};
+
+use crate::{
+    error::GpuResult,
+    shader::parser::{
+        AddressSpace, Attr, Expr, FuncDecl, GlobalVar, Module, ShaderStage, Stmt, StructDecl,
+        TypeArg, TypeExpr, parse_u32_lit,
+    },
+};
+
+struct MslCtx<'a> {
+    structs: &'a [StructDecl],
+    helper_globals: &'a HashMap<String, Vec<String>>,
+}
+
+/// Result of translating WGSL into Apple MSL.
+pub(crate) struct MslTranslation {
+    pub source: String,
+    pub workgroup_sizes: HashMap<String, [u32; 3]>,
+}
+
+/// Translates a parsed WGSL [`Module`] into Apple Metal Shading Language (MSL).
+pub(crate) fn emit_msl(module: &Module) -> GpuResult<MslTranslation> {
+    let mut out = String::new();
+    out.push_str("#include <metal_stdlib>\nusing namespace metal;\n\n");
+
+    let helper_globals = compute_helper_globals(module);
+    let ctx = MslCtx {
+        structs: &module.structs,
+        helper_globals: &helper_globals,
+    };
+
+    // Determine which structs are used as vertex inputs (attributes) vs inter-stage.
+    let mut vertex_input_structs: Vec<String> = Vec::new();
+    for f in module.functions.iter() {
+        if f.stage == ShaderStage::Vertex {
+            for p in f.params.iter() {
+                if !has_builtin(&p.attrs) && !has_location(&p.attrs) {
+                    vertex_input_structs.push(p.ty.name.clone());
+                }
+            }
+        }
+    }
+
+    // Type aliases
+    for a in module.aliases.iter() {
+        out.push_str("using ");
+        out.push_str(&a.name);
+        out.push_str(" = ");
+        out.push_str(&msl_type(&a.ty));
+        out.push_str(";\n");
+    }
+    if !module.aliases.is_empty() {
+        out.push('\n');
+    }
+
+    // Struct definitions
+    for st in module.structs.iter() {
+        let is_vin = vertex_input_structs.iter().any(|n| n == &st.name);
+        emit_struct(&mut out, st, is_vin);
+        out.push('\n');
+    }
+
+    // Module-level constants
+    for c in module.consts.iter() {
+        out.push_str("constant ");
+        if let Some(ref ty) = c.ty {
+            out.push_str(&msl_type(ty));
+        } else {
+            out.push_str("auto");
+        }
+        out.push(' ');
+        out.push_str(&c.name);
+        out.push_str(" = ");
+        out.push_str(&emit_expr(&c.value, &ctx));
+        out.push_str(";\n");
+    }
+    if !module.consts.is_empty() {
+        out.push('\n');
+    }
+
+    // Functions & entry points
+    let mut workgroup_sizes = HashMap::new();
+    for f in module.functions.iter() {
+        if f.stage == ShaderStage::Compute {
+            workgroup_sizes.insert(f.name.clone(), f.workgroup_size);
+        }
+        emit_func(&mut out, f, module, &ctx);
+        out.push('\n');
+    }
+
+    Ok(MslTranslation {
+        source: out,
+        workgroup_sizes,
+    })
+}
+
+fn is_forwardable_global(g: &GlobalVar) -> bool {
+    g.space == AddressSpace::Workgroup || emit_global_param_inner(g, false).is_some()
+}
+
+fn compute_helper_globals(module: &Module) -> HashMap<String, Vec<String>> {
+    let forwardable: Vec<&GlobalVar> = module
+        .globals
+        .iter()
+        .filter(|g| is_forwardable_global(g))
+        .collect();
+    if forwardable.is_empty() {
+        return HashMap::new();
+    }
+
+    let helper_names: Vec<String> = module
+        .functions
+        .iter()
+        .filter(|f| f.stage == ShaderStage::Helper)
+        .map(|f| f.name.clone())
+        .collect();
+
+    let mut direct_globals: HashMap<String, Vec<String>> = HashMap::new();
+    let mut direct_calls: HashMap<String, Vec<String>> = HashMap::new();
+
+    for f in module.functions.iter() {
+        if f.stage != ShaderStage::Helper {
+            continue;
+        }
+        let mut bound: Vec<String> = f.params.iter().map(|p| p.name.clone()).collect();
+        let mut used_globals: Vec<String> = Vec::new();
+        let mut called_helpers: Vec<String> = Vec::new();
+        collect_stmt_refs(
+            &f.body,
+            &forwardable,
+            &helper_names,
+            &mut bound,
+            &mut used_globals,
+            &mut called_helpers,
+        );
+        direct_globals.insert(f.name.clone(), used_globals);
+        direct_calls.insert(f.name.clone(), called_helpers);
+    }
+
+    // Transitive closure across helper -> helper calls
+    let mut changed = true;
+    while changed {
+        changed = false;
+        for hname in helper_names.iter() {
+            let callees = direct_calls.get(hname).cloned().unwrap_or_default();
+            let mut cur = direct_globals.get(hname).cloned().unwrap_or_default();
+            for callee in callees.iter() {
+                if let Some(cg) = direct_globals.get(callee) {
+                    for gname in cg.iter() {
+                        if !cur.iter().any(|x| x == gname) {
+                            cur.push(gname.clone());
+                            changed = true;
+                        }
+                    }
+                }
+            }
+            direct_globals.insert(hname.clone(), cur);
+        }
+    }
+
+    // Order each helper's forwarded globals canonically by module declaration order
+    let mut ordered = HashMap::new();
+    for hname in helper_names.into_iter() {
+        let used = direct_globals.get(&hname).cloned().unwrap_or_default();
+        let mut list = Vec::new();
+        for g in forwardable.iter() {
+            if used.iter().any(|u| u == &g.name) {
+                list.push(g.name.clone());
+            }
+        }
+        if !list.is_empty() {
+            ordered.insert(hname, list);
+        }
+    }
+    ordered
+}
+
+fn collect_stmt_refs(
+    stmts: &[Stmt],
+    globals: &[&GlobalVar],
+    helpers: &[String],
+    bound: &mut Vec<String>,
+    used_globals: &mut Vec<String>,
+    called_helpers: &mut Vec<String>,
+) {
+    let saved_len = bound.len();
+    for s in stmts.iter() {
+        match s {
+            Stmt::Var { name, init, .. } => {
+                if let Some(e) = init {
+                    collect_expr_refs(e, globals, helpers, bound, used_globals, called_helpers);
+                }
+                bound.push(name.clone());
+            }
+            Stmt::Assign { target, value, .. } => {
+                collect_expr_refs(
+                    target,
+                    globals,
+                    helpers,
+                    bound,
+                    used_globals,
+                    called_helpers,
+                );
+                collect_expr_refs(value, globals, helpers, bound, used_globals, called_helpers);
+            }
+            Stmt::Return(Some(e)) | Stmt::Expr(e) => {
+                collect_expr_refs(e, globals, helpers, bound, used_globals, called_helpers);
+            }
+            Stmt::If {
+                cond,
+                then_body,
+                else_body,
+            } => {
+                collect_expr_refs(cond, globals, helpers, bound, used_globals, called_helpers);
+                collect_stmt_refs(
+                    then_body,
+                    globals,
+                    helpers,
+                    bound,
+                    used_globals,
+                    called_helpers,
+                );
+                if let Some(eb) = else_body {
+                    collect_stmt_refs(eb, globals, helpers, bound, used_globals, called_helpers);
+                }
+            }
+            Stmt::Switch { selector, cases } => {
+                collect_expr_refs(
+                    selector,
+                    globals,
+                    helpers,
+                    bound,
+                    used_globals,
+                    called_helpers,
+                );
+                for c in cases.iter() {
+                    for se in c.selectors.iter() {
+                        collect_expr_refs(
+                            se,
+                            globals,
+                            helpers,
+                            bound,
+                            used_globals,
+                            called_helpers,
+                        );
+                    }
+                    collect_stmt_refs(
+                        &c.body,
+                        globals,
+                        helpers,
+                        bound,
+                        used_globals,
+                        called_helpers,
+                    );
+                }
+            }
+            Stmt::Loop { body } => {
+                collect_stmt_refs(body, globals, helpers, bound, used_globals, called_helpers);
+            }
+            Stmt::While { cond, body } => {
+                collect_expr_refs(cond, globals, helpers, bound, used_globals, called_helpers);
+                collect_stmt_refs(body, globals, helpers, bound, used_globals, called_helpers);
+            }
+            Stmt::For {
+                init,
+                cond,
+                update,
+                body,
+            } => {
+                let for_saved = bound.len();
+                if let Some(i) = init {
+                    let one = [i.as_ref().clone()];
+                    collect_stmt_refs(&one, globals, helpers, bound, used_globals, called_helpers);
+                }
+                if let Some(c) = cond {
+                    collect_expr_refs(c, globals, helpers, bound, used_globals, called_helpers);
+                }
+                if let Some(u) = update {
+                    let one = [u.as_ref().clone()];
+                    collect_stmt_refs(&one, globals, helpers, bound, used_globals, called_helpers);
+                }
+                collect_stmt_refs(body, globals, helpers, bound, used_globals, called_helpers);
+                bound.truncate(for_saved);
+            }
+            Stmt::Return(None) | Stmt::Break | Stmt::Continue | Stmt::Discard => {}
+        }
+    }
+    bound.truncate(saved_len);
+}
+
+fn collect_expr_refs(
+    expr: &Expr,
+    globals: &[&GlobalVar],
+    helpers: &[String],
+    bound: &[String],
+    used_globals: &mut Vec<String>,
+    called_helpers: &mut Vec<String>,
+) {
+    match expr {
+        Expr::Ident(name) => {
+            if !bound.iter().any(|b| b == name)
+                && globals.iter().any(|g| &g.name == name)
+                && !used_globals.iter().any(|u| u == name)
+            {
+                used_globals.push(name.clone());
+            }
+        }
+        Expr::Unary { expr, .. } => {
+            collect_expr_refs(expr, globals, helpers, bound, used_globals, called_helpers);
+        }
+        Expr::Binary { lhs, rhs, .. } => {
+            collect_expr_refs(lhs, globals, helpers, bound, used_globals, called_helpers);
+            collect_expr_refs(rhs, globals, helpers, bound, used_globals, called_helpers);
+        }
+        Expr::Field { base, .. } => {
+            collect_expr_refs(base, globals, helpers, bound, used_globals, called_helpers);
+        }
+        Expr::Index { base, index } => {
+            collect_expr_refs(base, globals, helpers, bound, used_globals, called_helpers);
+            collect_expr_refs(index, globals, helpers, bound, used_globals, called_helpers);
+        }
+        Expr::Call { callee, args } => {
+            if helpers.iter().any(|h| h == &callee.name)
+                && !called_helpers.iter().any(|c| c == &callee.name)
+            {
+                called_helpers.push(callee.name.clone());
+            }
+            for a in args.iter() {
+                collect_expr_refs(a, globals, helpers, bound, used_globals, called_helpers);
+            }
+        }
+        Expr::IntLit(_) | Expr::FloatLit(_) | Expr::BoolLit(_) => {}
+    }
+}
+
+fn emit_struct(out: &mut String, st: &StructDecl, is_vertex_input: bool) {
+    out.push_str("struct ");
+    out.push_str(&st.name);
+    out.push_str(" {\n");
+    for field in st.fields.iter() {
+        out.push_str("    ");
+        out.push_str(&msl_type(&field.ty));
+        out.push(' ');
+        out.push_str(&field.name);
+        if let Some(b) = get_builtin(&field.attrs) {
+            out.push_str(" [[");
+            out.push_str(map_builtin_attr(b));
+            out.push_str("]]");
+        } else if let Some(loc) = get_location(&field.attrs) {
+            if is_vertex_input {
+                let _ = write!(out, " [[attribute({})]]", loc);
+            } else {
+                let _ = write!(out, " [[user(loc{})]]", loc);
+            }
+        }
+        if has_flat_interpolate(&field.attrs) {
+            out.push_str(" [[flat]]");
+        }
+        out.push_str(";\n");
+    }
+    out.push_str("};\n");
+}
+
+fn emit_func(out: &mut String, f: &FuncDecl, module: &Module, ctx: &MslCtx) {
+    // Metal requires [[attribute(N)]] / [[user(locN)]] inputs on vertex/fragment entry points to
+    // live inside a [[stage_in]] struct rather than bare function parameters.
+    let mut bare_loc_params: Vec<(String, String, u32, bool)> = Vec::new();
+    if f.stage == ShaderStage::Vertex || f.stage == ShaderStage::Fragment {
+        for p in f.params.iter() {
+            if !has_builtin(&p.attrs) && !is_struct_name(&p.ty.name, &module.structs) {
+                if let Some(loc) = get_location(&p.attrs) {
+                    bare_loc_params.push((
+                        p.name.clone(),
+                        msl_type(&p.ty),
+                        loc,
+                        has_flat_interpolate(&p.attrs),
+                    ));
+                }
+            }
+        }
+    }
+    if !bare_loc_params.is_empty() {
+        let _ = writeln!(out, "struct __stage_in_{} {{", f.name);
+        for (pname, pty, loc, is_flat) in bare_loc_params.iter() {
+            let attr = if f.stage == ShaderStage::Vertex {
+                format!("[[attribute({})]]", loc)
+            } else {
+                format!("[[user(loc{})]]", loc)
+            };
+            let flat = if *is_flat { " [[flat]]" } else { "" };
+            let _ = writeln!(out, "    {} {} {}{};", pty, pname, attr, flat);
+        }
+        out.push_str("};\n");
+    }
+
+    match f.stage {
+        ShaderStage::Vertex => out.push_str("vertex "),
+        ShaderStage::Fragment => out.push_str("fragment "),
+        ShaderStage::Compute => out.push_str("kernel "),
+        ShaderStage::Helper => {}
+    }
+
+    if let Some(ref rt) = f.ret_ty {
+        out.push_str(&msl_type(rt));
+    } else {
+        out.push_str("void");
+    }
+    out.push(' ');
+    out.push_str(&f.name);
+    out.push('(');
+
+    let mut params = Vec::new();
+    if !bare_loc_params.is_empty() {
+        params.push(format!("__stage_in_{} __stage_in [[stage_in]]", f.name));
+    }
+    for p in f.params.iter() {
+        if !bare_loc_params.is_empty()
+            && !has_builtin(&p.attrs)
+            && !is_struct_name(&p.ty.name, &module.structs)
+            && has_location(&p.attrs)
+        {
+            continue;
+        }
+        let mut s = String::new();
+        s.push_str(&msl_type(&p.ty));
+        s.push(' ');
+        s.push_str(&p.name);
+        if let Some(b) = get_builtin(&p.attrs) {
+            s.push_str(" [[");
+            s.push_str(map_builtin_attr(b));
+            s.push_str("]]");
+        } else if (f.stage == ShaderStage::Vertex || f.stage == ShaderStage::Fragment)
+            && is_struct_name(&p.ty.name, &module.structs)
+        {
+            s.push_str(" [[stage_in]]");
+        }
+        params.push(s);
+    }
+
+    // Inject @group/@binding module globals into entry-point parameter list,
+    // or forward referenced globals as untagged parameters into helper functions.
+    if f.stage != ShaderStage::Helper {
+        for g in module.globals.iter() {
+            if let Some(pstr) = emit_global_param_inner(g, true) {
+                params.push(pstr);
+            }
+        }
+    } else if let Some(fwd) = ctx.helper_globals.get(&f.name) {
+        for gname in fwd.iter() {
+            if let Some(g) = module.globals.iter().find(|x| &x.name == gname) {
+                if g.space == AddressSpace::Workgroup {
+                    params.push(format!("threadgroup {}& {}", msl_type(&g.ty), g.name));
+                } else if let Some(pstr) = emit_global_param_inner(g, false) {
+                    params.push(pstr);
+                }
+            }
+        }
+    }
+
+    out.push_str(&params.join(", "));
+    out.push_str(") {\n");
+    for (pname, pty, _, _) in bare_loc_params.iter() {
+        let _ = writeln!(out, "    const {} {} = __stage_in.{};", pty, pname, pname);
+    }
+    if f.stage == ShaderStage::Compute {
+        for g in module.globals.iter() {
+            if g.space == AddressSpace::Workgroup {
+                let _ = writeln!(out, "    threadgroup {} {};", msl_type(&g.ty), g.name);
+            }
+        }
+    }
+    for stmt in f.body.iter() {
+        emit_stmt(out, stmt, 1, ctx);
+    }
+    out.push_str("}\n");
+}
+
+fn emit_global_param_inner(g: &GlobalVar, with_attr: bool) -> Option<String> {
+    let group = get_attr_u32(&g.attrs, "group").unwrap_or(0);
+    let binding = get_attr_u32(&g.attrs, "binding")?;
+
+    // Match gpu::hal::metal slot convention:
+    // buffers: group*6 + binding, textures: group*8 + binding, samplers: group*4 + binding
+    if g.ty.name == "binding_array"
+        || (g.ty.name == "array"
+            && matches!(
+                g.ty.generics.first(),
+                Some(TypeArg::Type(t)) if t.name.starts_with("texture_")
+            ))
+    {
+        let idx = group * 8 + binding;
+        return Some(if with_attr {
+            format!("{} {} [[texture({})]]", msl_type(&g.ty), g.name, idx)
+        } else {
+            format!("{} {}", msl_type(&g.ty), g.name)
+        });
+    }
+    if g.ty.name == "acceleration_structure" {
+        let idx = group * 6 + binding;
+        return Some(if with_attr {
+            format!(
+                "metal::raytracing::instance_acceleration_structure {} [[buffer({})]]",
+                g.name, idx
+            )
+        } else {
+            format!(
+                "metal::raytracing::instance_acceleration_structure {}",
+                g.name
+            )
+        });
+    }
+    if g.ty.name == "texture_2d"
+        || g.ty.name == "texture_depth_2d"
+        || g.ty.name == "texture_storage_2d"
+        || g.ty.name == "texture_cube"
+        || g.ty.name == "texture_2d_array"
+    {
+        let idx = group * 8 + binding;
+        return Some(if with_attr {
+            format!("{} {} [[texture({})]]", msl_type(&g.ty), g.name, idx)
+        } else {
+            format!("{} {}", msl_type(&g.ty), g.name)
+        });
+    }
+    if g.ty.name == "sampler" || g.ty.name == "sampler_comparison" {
+        let idx = group * 4 + binding;
+        return Some(if with_attr {
+            format!("sampler {} [[sampler({})]]", g.name, idx)
+        } else {
+            format!("sampler {}", g.name)
+        });
+    }
+
+    let idx = group * 6 + binding;
+    let attr = if with_attr {
+        format!(" [[buffer({})]]", idx)
+    } else {
+        String::new()
+    };
+    match g.space {
+        AddressSpace::Uniform => Some(format!("constant {}& {}{}", msl_type(&g.ty), g.name, attr)),
+        AddressSpace::StorageRead => {
+            if g.ty.name == "array" && g.ty.generics.len() == 1 {
+                if let TypeArg::Type(ref elem) = g.ty.generics[0] {
+                    return Some(
+                        format!(
+                        "device const {}* {}{}",
+                        msl_type(elem),
+                        g.name,
+                        attr
+                    ),
+                    );
+                }
+            }
+            Some(
+                format!(
+                "device const {}& {}{}",
+                msl_type(&g.ty),
+                g.name,
+                attr
+            ),
+            )
+        }
+        AddressSpace::StorageReadWrite => {
+            if g.ty.name == "array" && g.ty.generics.len() == 1 {
+                if let TypeArg::Type(ref elem) = g.ty.generics[0] {
+                    return Some(format!("device {}* {}{}", msl_type(elem), g.name, attr));
+                }
+            }
+            Some(format!("device {}& {}{}", msl_type(&g.ty), g.name, attr))
+        }
+        _ => None,
+    }
+}
+
+fn emit_stmt(out: &mut String, stmt: &Stmt, indent: usize, ctx: &MslCtx) {
+    let pad = "    ".repeat(indent);
+    match stmt {
+        Stmt::Var {
+            is_let,
+            name,
+            ty,
+            init,
+        } => {
+            out.push_str(&pad);
+            if *is_let {
+                out.push_str("const ");
+            }
+            if let Some(t) = ty {
+                out.push_str(&msl_type(t));
+            } else {
+                out.push_str("auto");
+            }
+            out.push(' ');
+            out.push_str(name);
+            if let Some(expr) = init {
+                out.push_str(" = ");
+                out.push_str(&emit_expr(expr, ctx));
+            }
+            out.push_str(";\n");
+        }
+        Stmt::Assign { target, op, value } => {
+            out.push_str(&pad);
+            out.push_str(&emit_expr(target, ctx));
+            out.push(' ');
+            out.push_str(op);
+            out.push(' ');
+            out.push_str(&emit_expr(value, ctx));
+            out.push_str(";\n");
+        }
+        Stmt::Return(expr) => {
+            out.push_str(&pad);
+            if let Some(e) = expr {
+                out.push_str("return ");
+                out.push_str(&emit_expr(e, ctx));
+                out.push_str(";\n");
+            } else {
+                out.push_str("return;\n");
+            }
+        }
+        Stmt::If {
+            cond,
+            then_body,
+            else_body,
+        } => {
+            out.push_str(&pad);
+            out.push_str("if (");
+            out.push_str(&emit_expr(cond, ctx));
+            out.push_str(") {\n");
+            for s in then_body.iter() {
+                emit_stmt(out, s, indent + 1, ctx);
+            }
+            out.push_str(&pad);
+            out.push('}');
+            if let Some(eb) = else_body {
+                out.push_str(" else {\n");
+                for s in eb.iter() {
+                    emit_stmt(out, s, indent + 1, ctx);
+                }
+                out.push_str(&pad);
+                out.push('}');
+            }
+            out.push('\n');
+        }
+        Stmt::Switch { selector, cases } => {
+            out.push_str(&pad);
+            out.push_str("switch (");
+            out.push_str(&emit_expr(selector, ctx));
+            out.push_str(") {\n");
+            let cpad = "    ".repeat(indent + 1);
+            for c in cases.iter() {
+                for sel_e in c.selectors.iter() {
+                    out.push_str(&cpad);
+                    out.push_str("case ");
+                    out.push_str(&emit_expr(sel_e, ctx));
+                    out.push_str(":\n");
+                }
+                if c.is_default {
+                    out.push_str(&cpad);
+                    out.push_str("default:\n");
+                }
+                out.push_str(&cpad);
+                out.push_str("{\n");
+                for s in c.body.iter() {
+                    emit_stmt(out, s, indent + 2, ctx);
+                }
+                out.push_str(&cpad);
+                out.push_str("    break;\n");
+                out.push_str(&cpad);
+                out.push_str("}\n");
+            }
+            out.push_str(&pad);
+            out.push_str("}\n");
+        }
+        Stmt::Loop { body } => {
+            out.push_str(&pad);
+            out.push_str("while (true) {\n");
+            for s in body.iter() {
+                emit_stmt(out, s, indent + 1, ctx);
+            }
+            out.push_str(&pad);
+            out.push_str("}\n");
+        }
+        Stmt::While { cond, body } => {
+            out.push_str(&pad);
+            out.push_str("while (");
+            out.push_str(&emit_expr(cond, ctx));
+            out.push_str(") {\n");
+            for s in body.iter() {
+                emit_stmt(out, s, indent + 1, ctx);
+            }
+            out.push_str(&pad);
+            out.push_str("}\n");
+        }
+        Stmt::For {
+            init,
+            cond,
+            update,
+            body,
+        } => {
+            out.push_str(&pad);
+            out.push_str("for (");
+            if let Some(i) = init {
+                out.push_str(&emit_inline_stmt(i, ctx));
+            }
+            out.push_str("; ");
+            if let Some(c) = cond {
+                out.push_str(&emit_expr(c, ctx));
+            }
+            out.push_str("; ");
+            if let Some(u) = update {
+                out.push_str(&emit_inline_stmt(u, ctx));
+            }
+            out.push_str(") {\n");
+            for s in body.iter() {
+                emit_stmt(out, s, indent + 1, ctx);
+            }
+            out.push_str(&pad);
+            out.push_str("}\n");
+        }
+        Stmt::Break => {
+            out.push_str(&pad);
+            out.push_str("break;\n");
+        }
+        Stmt::Continue => {
+            out.push_str(&pad);
+            out.push_str("continue;\n");
+        }
+        Stmt::Discard => {
+            out.push_str(&pad);
+            out.push_str("discard_fragment();\n");
+        }
+        Stmt::Expr(e) => {
+            out.push_str(&pad);
+            out.push_str(&emit_expr(e, ctx));
+            out.push_str(";\n");
+        }
+    }
+}
+
+fn emit_inline_stmt(stmt: &Stmt, ctx: &MslCtx) -> String {
+    match stmt {
+        Stmt::Var { name, ty, init, .. } => {
+            let t = match ty {
+                Some(t) => msl_type(t),
+                None => "auto".to_string(),
+            };
+            match init {
+                Some(e) => format!("{} {} = {}", t, name, emit_expr(e, ctx)),
+                None => format!("{} {}", t, name),
+            }
+        }
+        Stmt::Assign { target, op, value } => {
+            format!("{} {} {}", emit_expr(target, ctx), op, emit_expr(value, ctx))
+        }
+        Stmt::Expr(e) => emit_expr(e, ctx),
+        _ => String::new(),
+    }
+}
+
+fn emit_expr(expr: &Expr, ctx: &MslCtx) -> String {
+    match expr {
+        Expr::Ident(s) => s.clone(),
+        Expr::IntLit(s) => s
+            .strip_suffix('i')
+            .map_or_else(|| s.clone(), |v| v.to_string()),
+        Expr::FloatLit(s) => s.clone(),
+        Expr::BoolLit(b) => if *b { "true" } else { "false" }.to_string(),
+        Expr::Unary { op, expr } => format!("({}{})", op, emit_expr(expr, ctx)),
+        Expr::Binary { op, lhs, rhs } => {
+            format!("({} {} {})", emit_expr(lhs, ctx), op, emit_expr(rhs, ctx))
+        }
+        Expr::Field { base, field } => format!("{}.{}", emit_expr(base, ctx), field),
+        Expr::Index { base, index } => {
+            format!("{}[{}]", emit_expr(base, ctx), emit_expr(index, ctx))
+        }
+        Expr::Call { callee, args } => {
+            let mut rendered_args: Vec<String> = args.iter().map(|a| emit_expr(a, ctx)).collect();
+            if callee.name == "workgroupBarrier" && rendered_args.is_empty() {
+                return "threadgroup_barrier(mem_flags::mem_threadgroup)".to_string();
+            }
+            if callee.name == "storageBarrier" && rendered_args.is_empty() {
+                return "threadgroup_barrier(mem_flags::mem_device)".to_string();
+            }
+            // WGSL subgroup operations -> Metal SIMD-group intrinsics
+            if callee.name == "subgroupAdd" && rendered_args.len() == 1 {
+                return format!("simd_sum({})", rendered_args[0]);
+            }
+            if callee.name == "subgroupMin" && rendered_args.len() == 1 {
+                return format!("simd_min({})", rendered_args[0]);
+            }
+            if callee.name == "subgroupMax" && rendered_args.len() == 1 {
+                return format!("simd_max({})", rendered_args[0]);
+            }
+            if callee.name == "subgroupExclusiveAdd" && rendered_args.len() == 1 {
+                return format!("simd_prefix_exclusive_sum({})", rendered_args[0]);
+            }
+            if callee.name == "subgroupInclusiveAdd" && rendered_args.len() == 1 {
+                return format!("simd_prefix_inclusive_sum({})", rendered_args[0]);
+            }
+            if callee.name == "subgroupBroadcast" && rendered_args.len() == 2 {
+                return format!("simd_broadcast({}, {})", rendered_args[0], rendered_args[1]);
+            }
+            if callee.name == "subgroupShuffle" && rendered_args.len() == 2 {
+                return format!("simd_shuffle({}, {})", rendered_args[0], rendered_args[1]);
+            }
+            if callee.name == "subgroupAll" && rendered_args.len() == 1 {
+                return format!("simd_all({})", rendered_args[0]);
+            }
+            if callee.name == "subgroupAny" && rendered_args.len() == 1 {
+                return format!("simd_any({})", rendered_args[0]);
+            }
+            if callee.name == "subgroupElect" && rendered_args.is_empty() {
+                return "simd_is_first()".to_string();
+            }
+            if callee.name == "subgroupBallot" && rendered_args.len() == 1 {
+                return format!(
+                    "uint4(uint(uint64_t(simd_ballot({})) & 0xffffffffu), uint(uint64_t(simd_ballot({})) >> 32u), 0u, 0u)",
+                    rendered_args[0], rendered_args[0]
+                );
+            }
+            if callee.name == "atomicAdd" && rendered_args.len() == 2 {
+                return format!(
+                    "atomic_fetch_add_explicit({}, {}, memory_order_relaxed)",
+                    rendered_args[0], rendered_args[1]
+                );
+            }
+            // Built-in WGSL texture operations
+            if callee.name == "textureSample" && rendered_args.len() == 3 {
+                return format!(
+                    "{}.sample({}, {})",
+                    rendered_args[0], rendered_args[1], rendered_args[2]
+                );
+            }
+            if callee.name == "textureSampleCompare" && rendered_args.len() == 4 {
+                return format!(
+                    "{}.sample_compare({}, {}, {})",
+                    rendered_args[0], rendered_args[1], rendered_args[2], rendered_args[3]
+                );
+            }
+            if callee.name == "textureStore" && rendered_args.len() == 3 {
+                return format!(
+                    "{}.write({}, uint2({}))",
+                    rendered_args[0], rendered_args[2], rendered_args[1]
+                );
+            }
+            if callee.name == "textureLoad" && rendered_args.len() >= 2 {
+                if rendered_args.len() >= 3 {
+                    return format!(
+                        "{}.read(uint2({}), {})",
+                        rendered_args[0], rendered_args[1], rendered_args[2]
+                    );
+                }
+                return format!("{}.read(uint2({}))", rendered_args[0], rendered_args[1]);
+            }
+            if callee.name == "textureDimensions" && rendered_args.len() == 1 {
+                return format!(
+                    "uint2({}.get_width(), {}.get_height())",
+                    rendered_args[0], rendered_args[0]
+                );
+            }
+            if callee.name == "select" && rendered_args.len() == 3 {
+                return format!(
+                    "(({}) ? ({}) : ({}))",
+                    rendered_args[2], rendered_args[1], rendered_args[0]
+                );
+            }
+            // WGSL fixed array constructor: array<vec2<f32>, 3>(a, b, c) -> array<float2, 3>{{a, b,
+            // c}}
+            if callee.name == "array" {
+                return format!("{} {{{{{}}}}}", msl_type(callee), rendered_args.join(", "));
+            }
+            // Struct constructor: MyStruct(a, b) -> MyStruct{a, b}
+            if is_struct_name(&callee.name, ctx.structs) {
+                return format!("{}{{{}}}", callee.name, rendered_args.join(", "));
+            }
+            if let Some(fwd) = ctx.helper_globals.get(&callee.name) {
+                for gname in fwd.iter() {
+                    rendered_args.push(gname.clone());
+                }
+            }
+            let cname = msl_callee_name(callee);
+            format!("{}({})", cname, rendered_args.join(", "))
+        }
+    }
+}
+
+fn msl_callee_name(ty: &TypeExpr) -> String {
+    match ty.name.as_str() {
+        "f32" | "i32" | "u32" | "bool" | "vec2" | "vec3" | "vec4" | "vec2f" | "vec3f" | "vec4f"
+        | "vec2u" | "vec3u" | "vec4u" | "vec2i" | "vec3i" | "vec4i" | "mat2x2" | "mat3x3"
+        | "mat4x4" | "mat2x2f" | "mat3x3f" | "mat4x4f" => msl_type(ty),
+        "inverseSqrt" => "rsqrt".to_string(),
+        _ => ty.name.clone(),
+    }
+}
+
+fn msl_type(ty: &TypeExpr) -> String {
+    match ty.name.as_str() {
+        "f32" => "float".to_string(),
+        "f16" => "half".to_string(),
+        "i32" => "int".to_string(),
+        "u32" => "uint".to_string(),
+        "bool" => "bool".to_string(),
+        "vec2f" => "float2".to_string(),
+        "vec3f" => "float3".to_string(),
+        "vec4f" => "float4".to_string(),
+        "vec2u" => "uint2".to_string(),
+        "vec3u" => "uint3".to_string(),
+        "vec4u" => "uint4".to_string(),
+        "vec2i" => "int2".to_string(),
+        "vec3i" => "int3".to_string(),
+        "vec4i" => "int4".to_string(),
+        "mat2x2f" => "float2x2".to_string(),
+        "mat3x3f" => "float3x3".to_string(),
+        "mat4x4f" => "float4x4".to_string(),
+        "vec2" | "vec3" | "vec4" => {
+            let n = &ty.name[3..];
+            let elem = match ty.generics.first() {
+                Some(TypeArg::Type(t)) => msl_type(t),
+                _ => "float".to_string(),
+            };
+            format!("{}{}", elem, n)
+        }
+        "mat2x2" => "float2x2".to_string(),
+        "mat3x3" => "float3x3".to_string(),
+        "mat4x4" => "float4x4".to_string(),
+        "array" | "binding_array" => {
+            let elem = match ty.generics.first() {
+                Some(TypeArg::Type(t)) => msl_type(t),
+                _ => "float".to_string(),
+            };
+            match ty.generics.get(1) {
+                Some(TypeArg::Int(n)) => format!("array<{}, {}>", elem, n),
+                _ => elem,
+            }
+        }
+        "texture_2d" => {
+            let elem = match ty.generics.first() {
+                Some(TypeArg::Type(t)) => msl_type(t),
+                _ => "float".to_string(),
+            };
+            format!("texture2d<{}>", elem)
+        }
+        "texture_cube" => {
+            let elem = match ty.generics.first() {
+                Some(TypeArg::Type(t)) => msl_type(t),
+                _ => "float".to_string(),
+            };
+            format!("texturecube<{}>", elem)
+        }
+        "texture_2d_array" => {
+            let elem = match ty.generics.first() {
+                Some(TypeArg::Type(t)) => msl_type(t),
+                _ => "float".to_string(),
+            };
+            format!("texture2d_array<{}>", elem)
+        }
+        "atomic" => match ty.generics.first() {
+            Some(TypeArg::Type(t)) if t.name == "i32" => "atomic_int".to_string(),
+            _ => "atomic_uint".to_string(),
+        },
+        "texture_storage_2d" => {
+            let access = match ty.generics.get(1) {
+                Some(TypeArg::Type(t)) => match t.name.as_str() {
+                    "read" => "access::read",
+                    "read_write" => "access::read_write",
+                    _ => "access::write",
+                },
+                _ => "access::write",
+            };
+            format!("texture2d<float, {}>", access)
+        }
+        "texture_depth_2d" => "depth2d<float>".to_string(),
+        "sampler" | "sampler_comparison" => "sampler".to_string(),
+        other => other.to_string(),
+    }
+}
+
+fn map_builtin_attr(name: &str) -> &str {
+    match name {
+        "position" => "position",
+        "vertex_index" => "vertex_id",
+        "instance_index" => "instance_id",
+        "front_facing" => "front_facing",
+        "frag_depth" => "depth(any)",
+        "global_invocation_id" => "thread_position_in_grid",
+        "local_invocation_id" => "thread_position_in_threadgroup",
+        "workgroup_id" => "threadgroup_position_in_grid",
+        "num_workgroups" => "threadgroups_per_grid",
+        "subgroup_invocation_id" => "thread_index_in_simdgroup",
+        "subgroup_size" => "threads_per_simdgroup",
+        other => other,
+    }
+}
+
+fn get_builtin(attrs: &[Attr]) -> Option<&str> {
+    for a in attrs.iter() {
+        if a.name == "builtin" {
+            return a.args.first().map(|s| s.as_str());
+        }
+    }
+    None
+}
+
+fn has_builtin(attrs: &[Attr]) -> bool {
+    get_builtin(attrs).is_some()
+}
+
+fn get_location(attrs: &[Attr]) -> Option<u32> {
+    get_attr_u32(attrs, "location")
+}
+
+fn has_location(attrs: &[Attr]) -> bool {
+    get_location(attrs).is_some()
+}
+
+fn get_attr_u32(attrs: &[Attr], name: &str) -> Option<u32> {
+    for a in attrs.iter() {
+        if a.name == name {
+            if let Some(arg) = a.args.first() {
+                return parse_u32_lit(arg);
+            }
+        }
+    }
+    None
+}
+
+fn is_struct_name(name: &str, structs: &[StructDecl]) -> bool {
+    structs.iter().any(|s| s.name == name)
+}
+
+fn has_flat_interpolate(attrs: &[Attr]) -> bool {
+    for a in attrs.iter() {
+        if a.name == "interpolate" {
+            if let Some(arg) = a.args.first() {
+                if arg == "flat" {
+                    return true;
+                }
+            }
+        }
+    }
+    false
+}

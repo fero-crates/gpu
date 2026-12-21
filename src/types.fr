@@ -1,0 +1,2006 @@
+//! WebGPU-inspired enums, bitflags, and descriptors shared across all backends.
+
+use std::ops::{BitAnd, BitOr, BitOrAssign};
+
+// ---------------------------------------------------------------------------
+// Bitflag types
+// ---------------------------------------------------------------------------
+
+/// Bitmask of enabled GPU backends.
+#[derive(Copy, Clone, Debug, Default, PartialEq, Eq, Hash)]
+pub struct Backends(u32);
+
+impl Backends {
+    /// No backends selected.
+    pub const NONE: Backends = Backends(0);
+    /// Apple Metal backend (macOS / iOS).
+    pub const METAL: Backends = Backends(1 << 0);
+    /// Vulkan backend (Linux / Windows / Android).
+    pub const VULKAN: Backends = Backends(1 << 1);
+    /// Browser WebGPU backend (`js-wasm32`).
+    pub const BROWSER_WEBGPU: Backends = Backends(1 << 2);
+    /// DirectX 12 backend (Windows).
+    pub const DX12: Backends = Backends(1 << 3);
+    /// All primary native and web backends.
+    pub const PRIMARY: Backends = Backends(0b1111);
+    /// All supported backends.
+    pub const ALL: Backends = Backends(0b1111);
+
+    /// Returns the raw bit representation.
+    #[inline]
+    pub const fn bits(self) -> u32 {
+        self.0
+    }
+
+    /// Returns `true` if all bits in `other` are set in `self`.
+    #[inline]
+    pub const fn contains(self, other: Backends) -> bool {
+        (self.0 & other.0) == other.0
+    }
+
+    /// Returns the union of `self` and `other`.
+    #[inline]
+    pub const fn union(self, other: Backends) -> Backends {
+        Backends(self.0 | other.0)
+    }
+}
+
+impl BitOr for Backends {
+    type Output = Backends;
+    #[inline]
+    fn bitor(self, rhs: Backends) -> Backends {
+        Backends(self.0 | rhs.0)
+    }
+}
+
+impl BitAnd for Backends {
+    type Output = Backends;
+    #[inline]
+    fn bitand(self, rhs: Backends) -> Backends {
+        Backends(self.0 & rhs.0)
+    }
+}
+
+impl BitOrAssign for Backends {
+    #[inline]
+    fn bitor_assign(&mut self, rhs: Backends) {
+        self.0 |= rhs.0;
+    }
+}
+
+/// Bitmask describing how a [`crate::Buffer`] may be used.
+#[derive(Copy, Clone, Debug, Default, PartialEq, Eq, Hash)]
+pub struct BufferUsages(u32);
+
+impl BufferUsages {
+    /// Empty usage mask.
+    pub const NONE: BufferUsages = BufferUsages(0);
+    /// Buffer can be mapped/read by the CPU.
+    pub const MAP_READ: BufferUsages = BufferUsages(1 << 0);
+    /// Buffer can be mapped/written by the CPU.
+    pub const MAP_WRITE: BufferUsages = BufferUsages(1 << 1);
+    /// Buffer can be used as the source of a copy command.
+    pub const COPY_SRC: BufferUsages = BufferUsages(1 << 2);
+    /// Buffer can be used as the destination of a copy or queue write.
+    pub const COPY_DST: BufferUsages = BufferUsages(1 << 3);
+    /// Buffer can be bound as an index buffer.
+    pub const INDEX: BufferUsages = BufferUsages(1 << 4);
+    /// Buffer can be bound as a vertex buffer.
+    pub const VERTEX: BufferUsages = BufferUsages(1 << 5);
+    /// Buffer can be bound as a uniform buffer.
+    pub const UNIFORM: BufferUsages = BufferUsages(1 << 6);
+    /// Buffer can be bound as a storage buffer.
+    pub const STORAGE: BufferUsages = BufferUsages(1 << 7);
+    /// Buffer can be used for indirect draw/dispatch commands.
+    pub const INDIRECT: BufferUsages = BufferUsages(1 << 8);
+
+    /// Returns the raw bit representation.
+    #[inline]
+    pub const fn bits(self) -> u32 {
+        self.0
+    }
+
+    /// Returns `true` if all bits in `other` are set in `self`.
+    #[inline]
+    pub const fn contains(self, other: BufferUsages) -> bool {
+        (self.0 & other.0) == other.0
+    }
+
+    /// Returns `true` if any bit in `other` is set in `self`.
+    #[inline]
+    pub const fn intersects(self, other: BufferUsages) -> bool {
+        (self.0 & other.0) != 0
+    }
+
+    /// Returns the union of `self` and `other`.
+    #[inline]
+    pub const fn union(self, other: BufferUsages) -> BufferUsages {
+        BufferUsages(self.0 | other.0)
+    }
+}
+
+impl BitOr for BufferUsages {
+    type Output = BufferUsages;
+    #[inline]
+    fn bitor(self, rhs: BufferUsages) -> BufferUsages {
+        BufferUsages(self.0 | rhs.0)
+    }
+}
+
+impl BitAnd for BufferUsages {
+    type Output = BufferUsages;
+    #[inline]
+    fn bitand(self, rhs: BufferUsages) -> BufferUsages {
+        BufferUsages(self.0 & rhs.0)
+    }
+}
+
+impl BitOrAssign for BufferUsages {
+    #[inline]
+    fn bitor_assign(&mut self, rhs: BufferUsages) {
+        self.0 |= rhs.0;
+    }
+}
+
+/// Bitmask describing how a [`crate::Texture`] may be used.
+#[derive(Copy, Clone, Debug, Default, PartialEq, Eq, Hash)]
+pub struct TextureUsages(u32);
+
+impl TextureUsages {
+    /// Empty usage mask.
+    pub const NONE: TextureUsages = TextureUsages(0);
+    /// Texture can be used as the source of a copy command.
+    pub const COPY_SRC: TextureUsages = TextureUsages(1 << 0);
+    /// Texture can be used as the destination of a copy or queue write.
+    pub const COPY_DST: TextureUsages = TextureUsages(1 << 1);
+    /// Texture can be sampled in shaders.
+    pub const TEXTURE_BINDING: TextureUsages = TextureUsages(1 << 2);
+    /// Texture can be bound as a storage texture in shaders.
+    pub const STORAGE_BINDING: TextureUsages = TextureUsages(1 << 3);
+    /// Texture can be used as a render pass color or depth-stencil attachment.
+    pub const RENDER_ATTACHMENT: TextureUsages = TextureUsages(1 << 4);
+
+    /// Returns the raw bit representation.
+    #[inline]
+    pub const fn bits(self) -> u32 {
+        self.0
+    }
+
+    /// Returns `true` if all bits in `other` are set in `self`.
+    #[inline]
+    pub const fn contains(self, other: TextureUsages) -> bool {
+        (self.0 & other.0) == other.0
+    }
+
+    /// Returns `true` if any bit in `other` is set in `self`.
+    #[inline]
+    pub const fn intersects(self, other: TextureUsages) -> bool {
+        (self.0 & other.0) != 0
+    }
+
+    /// Returns the union of `self` and `other`.
+    #[inline]
+    pub const fn union(self, other: TextureUsages) -> TextureUsages {
+        TextureUsages(self.0 | other.0)
+    }
+}
+
+impl BitOr for TextureUsages {
+    type Output = TextureUsages;
+    #[inline]
+    fn bitor(self, rhs: TextureUsages) -> TextureUsages {
+        TextureUsages(self.0 | rhs.0)
+    }
+}
+
+impl BitAnd for TextureUsages {
+    type Output = TextureUsages;
+    #[inline]
+    fn bitand(self, rhs: TextureUsages) -> TextureUsages {
+        TextureUsages(self.0 & rhs.0)
+    }
+}
+
+impl BitOrAssign for TextureUsages {
+    #[inline]
+    fn bitor_assign(&mut self, rhs: TextureUsages) {
+        self.0 |= rhs.0;
+    }
+}
+
+/// Bitmask of shader pipeline stages where a binding is visible.
+#[derive(Copy, Clone, Debug, Default, PartialEq, Eq, Hash)]
+pub struct ShaderStages(u32);
+
+impl ShaderStages {
+    /// Visible to no stages.
+    pub const NONE: ShaderStages = ShaderStages(0);
+    /// Visible to the vertex stage.
+    pub const VERTEX: ShaderStages = ShaderStages(1 << 0);
+    /// Visible to the fragment stage.
+    pub const FRAGMENT: ShaderStages = ShaderStages(1 << 1);
+    /// Visible to the compute stage.
+    pub const COMPUTE: ShaderStages = ShaderStages(1 << 2);
+    /// Visible to both vertex and fragment stages.
+    pub const VERTEX_FRAGMENT: ShaderStages = ShaderStages(0b011);
+    /// Visible to all shader stages.
+    pub const ALL: ShaderStages = ShaderStages(0b111);
+
+    /// Returns the raw bit representation.
+    #[inline]
+    pub const fn bits(self) -> u32 {
+        self.0
+    }
+
+    /// Returns `true` if all bits in `other` are set in `self`.
+    #[inline]
+    pub const fn contains(self, other: ShaderStages) -> bool {
+        (self.0 & other.0) == other.0
+    }
+
+    /// Returns `true` if any bit in `other` is set in `self`.
+    #[inline]
+    pub const fn intersects(self, other: ShaderStages) -> bool {
+        (self.0 & other.0) != 0
+    }
+}
+
+impl BitOr for ShaderStages {
+    type Output = ShaderStages;
+    #[inline]
+    fn bitor(self, rhs: ShaderStages) -> ShaderStages {
+        ShaderStages(self.0 | rhs.0)
+    }
+}
+
+impl BitAnd for ShaderStages {
+    type Output = ShaderStages;
+    #[inline]
+    fn bitand(self, rhs: ShaderStages) -> ShaderStages {
+        ShaderStages(self.0 & rhs.0)
+    }
+}
+
+impl BitOrAssign for ShaderStages {
+    #[inline]
+    fn bitor_assign(&mut self, rhs: ShaderStages) {
+        self.0 |= rhs.0;
+    }
+}
+
+/// Bitmask of optional GPU hardware features supported by an [`crate::Adapter`] or
+/// [`crate::Device`].
+#[derive(Copy, Clone, Debug, Default, PartialEq, Eq, Hash)]
+pub struct Features(u64);
+
+impl Features {
+    /// No optional features enabled.
+    pub const NONE: Features = Features(0);
+    /// GPU timestamp queries via [`crate::CommandEncoder::write_timestamp`].
+    pub const TIMESTAMP_QUERY: Features = Features(1 << 0);
+    /// BC1–BC7 block-compressed texture formats.
+    pub const TEXTURE_COMPRESSION_BC: Features = Features(1 << 1);
+    /// ETC2/EAC block-compressed texture formats.
+    pub const TEXTURE_COMPRESSION_ETC2: Features = Features(1 << 2);
+    /// ASTC block-compressed texture formats.
+    pub const TEXTURE_COMPRESSION_ASTC: Features = Features(1 << 3);
+    /// Compute shader subgroup / SIMD-group / wave intrinsics.
+    pub const SUBGROUPS: Features = Features(1 << 4);
+    /// Bindless texture and buffer binding arrays (`binding_array<...>`).
+    pub const TEXTURE_BINDING_ARRAY: Features = Features(1 << 5);
+    /// Hardware ray tracing acceleration structures (BLAS / TLAS).
+    pub const RAY_TRACING: Features = Features(1 << 6);
+    /// Inline ray queries in compute and fragment shaders.
+    pub const RAY_QUERY: Features = Features(1 << 7);
+
+    /// Returns the raw bit representation.
+    #[inline]
+    pub const fn bits(self) -> u64 {
+        self.0
+    }
+
+    /// Returns `true` if all bits in `other` are set in `self`.
+    #[inline]
+    pub const fn contains(self, other: Features) -> bool {
+        (self.0 & other.0) == other.0
+    }
+
+    /// Returns the union of `self` and `other`.
+    #[inline]
+    pub const fn union(self, other: Features) -> Features {
+        Features(self.0 | other.0)
+    }
+}
+
+impl BitOr for Features {
+    type Output = Features;
+    #[inline]
+    fn bitor(self, rhs: Features) -> Features {
+        Features(self.0 | rhs.0)
+    }
+}
+
+impl BitAnd for Features {
+    type Output = Features;
+    #[inline]
+    fn bitand(self, rhs: Features) -> Features {
+        Features(self.0 & rhs.0)
+    }
+}
+
+impl BitOrAssign for Features {
+    #[inline]
+    fn bitor_assign(&mut self, rhs: Features) {
+        self.0 |= rhs.0;
+    }
+}
+
+/// Bitmask controlling how a ray tracing acceleration structure ([`crate::Blas`] / [`crate::Tlas`])
+/// is built.
+#[derive(Copy, Clone, Debug, Default, PartialEq, Eq, Hash)]
+pub struct AccelerationStructureFlags(u32);
+
+impl AccelerationStructureFlags {
+    /// Default build flags.
+    pub const NONE: AccelerationStructureFlags = AccelerationStructureFlags(0);
+    /// Allow in-place refitting / updates after initial build.
+    pub const ALLOW_UPDATE: AccelerationStructureFlags = AccelerationStructureFlags(1 << 0);
+    /// Allow post-build compaction to save GPU memory.
+    pub const ALLOW_COMPACTION: AccelerationStructureFlags = AccelerationStructureFlags(1 << 1);
+    /// Prioritize ray traversal speed over build time.
+    pub const PREFER_FAST_TRACE: AccelerationStructureFlags = AccelerationStructureFlags(1 << 2);
+    /// Prioritize fast rebuild time over traversal speed.
+    pub const PREFER_FAST_BUILD: AccelerationStructureFlags = AccelerationStructureFlags(1 << 3);
+    /// Minimize memory footprint during build and storage.
+    pub const LOW_MEMORY: AccelerationStructureFlags = AccelerationStructureFlags(1 << 4);
+
+    /// Returns the raw bit representation.
+    #[inline]
+    pub const fn bits(self) -> u32 {
+        self.0
+    }
+
+    /// Returns `true` if all bits in `other` are set in `self`.
+    #[inline]
+    pub const fn contains(self, other: AccelerationStructureFlags) -> bool {
+        (self.0 & other.0) == other.0
+    }
+}
+
+impl BitOr for AccelerationStructureFlags {
+    type Output = AccelerationStructureFlags;
+    #[inline]
+    fn bitor(self, rhs: AccelerationStructureFlags) -> AccelerationStructureFlags {
+        AccelerationStructureFlags(self.0 | rhs.0)
+    }
+}
+
+/// Per-geometry flags for bottom-level acceleration structures ([`crate::Blas`]).
+#[derive(Copy, Clone, Debug, Default, PartialEq, Eq, Hash)]
+pub struct AccelerationStructureGeometryFlags(u32);
+
+impl AccelerationStructureGeometryFlags {
+    /// Default geometry flags.
+    pub const NONE: AccelerationStructureGeometryFlags = AccelerationStructureGeometryFlags(0);
+    /// Geometry is opaque and does not invoke any-hit shaders.
+    pub const OPAQUE: AccelerationStructureGeometryFlags =
+        AccelerationStructureGeometryFlags(1 << 0);
+    /// Guarantee any-hit shader is invoked at most once per primitive.
+    pub const NO_DUPLICATE_ANY_HIT_INVOCATION: AccelerationStructureGeometryFlags =
+        AccelerationStructureGeometryFlags(1 << 1);
+
+    /// Returns the raw bit representation.
+    #[inline]
+    pub const fn bits(self) -> u32 {
+        self.0
+    }
+
+    /// Returns `true` if all bits in `other` are set in `self`.
+    #[inline]
+    pub const fn contains(self, other: AccelerationStructureGeometryFlags) -> bool {
+        (self.0 & other.0) == other.0
+    }
+}
+
+impl BitOr for AccelerationStructureGeometryFlags {
+    type Output = AccelerationStructureGeometryFlags;
+    #[inline]
+    fn bitor(self, rhs: AccelerationStructureGeometryFlags) -> AccelerationStructureGeometryFlags {
+        AccelerationStructureGeometryFlags(self.0 | rhs.0)
+    }
+}
+
+/// Bitmask controlling which color channels are written by a fragment shader.
+#[derive(Copy, Clone, Debug, PartialEq, Eq, Hash)]
+pub struct ColorWrites(u32);
+
+impl ColorWrites {
+    /// Disable all color writes.
+    pub const NONE: ColorWrites = ColorWrites(0);
+    /// Enable writes to the red channel.
+    pub const RED: ColorWrites = ColorWrites(1 << 0);
+    /// Enable writes to the green channel.
+    pub const GREEN: ColorWrites = ColorWrites(1 << 1);
+    /// Enable writes to the blue channel.
+    pub const BLUE: ColorWrites = ColorWrites(1 << 2);
+    /// Enable writes to the alpha channel.
+    pub const ALPHA: ColorWrites = ColorWrites(1 << 3);
+    /// Enable writes to RGB channels only.
+    pub const COLOR: ColorWrites = ColorWrites(0b0111);
+    /// Enable writes to all four RGBA channels.
+    pub const ALL: ColorWrites = ColorWrites(0b1111);
+
+    /// Returns the raw bit representation.
+    #[inline]
+    pub const fn bits(self) -> u32 {
+        self.0
+    }
+
+    /// Returns `true` if all bits in `other` are set in `self`.
+    #[inline]
+    pub const fn contains(self, other: ColorWrites) -> bool {
+        (self.0 & other.0) == other.0
+    }
+}
+
+impl Default for ColorWrites {
+    fn default() -> ColorWrites {
+        ColorWrites::ALL
+    }
+}
+
+impl BitOr for ColorWrites {
+    type Output = ColorWrites;
+    #[inline]
+    fn bitor(self, rhs: ColorWrites) -> ColorWrites {
+        ColorWrites(self.0 | rhs.0)
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Core enums
+// ---------------------------------------------------------------------------
+
+/// Concrete graphics API backend powering an adapter or device.
+#[derive(Copy, Clone, Debug, PartialEq, Eq, Hash)]
+pub enum Backend {
+    /// Apple Metal.
+    Metal,
+    /// Khronos Vulkan.
+    Vulkan,
+    /// Browser WebGPU (`js-wasm32`).
+    BrowserWebGpu,
+    /// DirectX 12.
+    Dx12,
+}
+
+/// Hardware classification of a GPU adapter.
+#[derive(Copy, Clone, Debug, PartialEq, Eq, Hash)]
+pub enum DeviceType {
+    /// Integrated GPU sharing system memory.
+    IntegratedGpu,
+    /// Dedicated discrete GPU.
+    DiscreteGpu,
+    /// Virtualized GPU.
+    VirtualGpu,
+    /// Software CPU rasterizer.
+    Cpu,
+    /// Unknown or other device type.
+    Other,
+}
+
+/// Hint for choosing between power efficiency and maximum GPU performance.
+#[derive(Copy, Clone, Debug, Default, PartialEq, Eq, Hash)]
+pub enum PowerPreference {
+    /// No specific preference; choose the system default adapter.
+    #[default]
+    None,
+    /// Prefer lower power consumption (typically integrated GPU).
+    LowPower,
+    /// Prefer maximum performance (typically discrete GPU).
+    HighPerformance,
+}
+
+/// Texel storage format of a [`crate::Texture`] or [`crate::TextureView`].
+#[derive(Copy, Clone, Debug, PartialEq, Eq, Hash)]
+pub enum TextureFormat {
+    /// 8-bit unsigned normalized single channel (`R`).
+    R8Unorm,
+    /// 8-bit unsigned normalized two channels (`RG`).
+    Rg8Unorm,
+    /// 8-bit unsigned normalized four channels (`RGBA`).
+    Rgba8Unorm,
+    /// 8-bit sRGB four channels (`RGBA`).
+    Rgba8UnormSrgb,
+    /// 8-bit unsigned normalized four channels (`BGRA`).
+    Bgra8Unorm,
+    /// 8-bit sRGB four channels (`BGRA`).
+    Bgra8UnormSrgb,
+    /// 16-bit floating-point single channel (`R`).
+    R16Float,
+    /// 16-bit floating-point two channels (`RG`).
+    Rg16Float,
+    /// 16-bit floating-point four channels (`RGBA`).
+    Rgba16Float,
+    /// 32-bit unsigned integer single channel (`R`).
+    R32Uint,
+    /// 32-bit signed integer single channel (`R`).
+    R32Sint,
+    /// 32-bit floating-point single channel (`R`).
+    R32Float,
+    /// 32-bit floating-point two channels (`RG`).
+    Rg32Float,
+    /// 32-bit floating-point four channels (`RGBA`).
+    Rgba32Float,
+    /// 16-bit normalized depth format.
+    Depth16Unorm,
+    /// 32-bit floating-point depth format.
+    Depth32Float,
+    /// 24-bit depth + 8-bit stencil format.
+    Depth24PlusStencil8,
+    /// 32-bit floating-point depth + 8-bit stencil format.
+    Depth32FloatStencil8,
+    /// BC1 (DXT1) compressed 4x4 RGBA block format (8 bytes per 4x4 block).
+    Bc1RgbaUnorm,
+    /// BC1 (DXT1) compressed 4x4 sRGB RGBA block format (8 bytes per 4x4 block).
+    Bc1RgbaUnormSrgb,
+    /// BC3 (DXT5) compressed 4x4 RGBA block format (16 bytes per 4x4 block).
+    Bc3RgbaUnorm,
+    /// BC3 (DXT5) compressed 4x4 sRGB RGBA block format (16 bytes per 4x4 block).
+    Bc3RgbaUnormSrgb,
+    /// BC4 compressed 4x4 single-channel `R` block format (8 bytes per 4x4 block).
+    Bc4RUnorm,
+    /// BC5 compressed 4x4 two-channel `RG` block format (16 bytes per 4x4 block).
+    Bc5RgUnorm,
+    /// BC7 high-quality compressed 4x4 RGBA block format (16 bytes per 4x4 block).
+    Bc7RgbaUnorm,
+    /// BC7 high-quality compressed 4x4 sRGB RGBA block format (16 bytes per 4x4 block).
+    Bc7RgbaUnormSrgb,
+    /// ETC2 compressed 4x4 RGB block format (8 bytes per 4x4 block).
+    Etc2Rgb8Unorm,
+    /// ETC2/EAC compressed 4x4 RGBA block format (16 bytes per 4x4 block).
+    Etc2Rgba8Unorm,
+    /// ASTC 4x4 LDR compressed RGBA block format (16 bytes per 4x4 block).
+    Astc4x4Unorm,
+    /// ASTC 4x4 LDR compressed sRGB RGBA block format (16 bytes per 4x4 block).
+    Astc4x4UnormSrgb,
+}
+
+impl TextureFormat {
+    /// Returns the number of bytes occupied by one texel (or one compressed block for
+    /// block-compressed formats; see [`TextureFormat::block_copy_size`]).
+    #[inline]
+    pub const fn bytes_per_pixel(self) -> u32 {
+        self.block_copy_size()
+    }
+
+    /// Returns `true` if this format uses GPU block compression (BCn, ETC2, or ASTC).
+    #[inline]
+    pub const fn is_compressed(self) -> bool {
+        matches!(
+            self,
+            TextureFormat::Bc1RgbaUnorm
+                | TextureFormat::Bc1RgbaUnormSrgb
+                | TextureFormat::Bc3RgbaUnorm
+                | TextureFormat::Bc3RgbaUnormSrgb
+                | TextureFormat::Bc4RUnorm
+                | TextureFormat::Bc5RgUnorm
+                | TextureFormat::Bc7RgbaUnorm
+                | TextureFormat::Bc7RgbaUnormSrgb
+                | TextureFormat::Etc2Rgb8Unorm
+                | TextureFormat::Etc2Rgba8Unorm
+                | TextureFormat::Astc4x4Unorm
+                | TextureFormat::Astc4x4UnormSrgb
+        )
+    }
+
+    /// Returns the `(width, height)` in texels of a single texel block (`(1, 1)` for
+    /// uncompressed formats, `(4, 4)` for 4x4 block-compressed formats).
+    #[inline]
+    pub const fn block_dimensions(self) -> (u32, u32) {
+        if self.is_compressed() { (4, 4) } else { (1, 1) }
+    }
+
+    /// Returns the byte size of one texel (uncompressed) or one compressed block (BCn/ETC2/ASTC).
+    #[inline]
+    pub const fn block_copy_size(self) -> u32 {
+        match self {
+            TextureFormat::R8Unorm => 1,
+            TextureFormat::Rg8Unorm | TextureFormat::R16Float | TextureFormat::Depth16Unorm => 2,
+            TextureFormat::Rgba8Unorm
+            | TextureFormat::Rgba8UnormSrgb
+            | TextureFormat::Bgra8Unorm
+            | TextureFormat::Bgra8UnormSrgb
+            | TextureFormat::Rg16Float
+            | TextureFormat::R32Uint
+            | TextureFormat::R32Sint
+            | TextureFormat::R32Float
+            | TextureFormat::Depth32Float
+            | TextureFormat::Depth24PlusStencil8 => 4,
+            TextureFormat::Rgba16Float
+            | TextureFormat::Rg32Float
+            | TextureFormat::Depth32FloatStencil8
+            | TextureFormat::Bc1RgbaUnorm
+            | TextureFormat::Bc1RgbaUnormSrgb
+            | TextureFormat::Bc4RUnorm
+            | TextureFormat::Etc2Rgb8Unorm => 8,
+            TextureFormat::Rgba32Float
+            | TextureFormat::Bc3RgbaUnorm
+            | TextureFormat::Bc3RgbaUnormSrgb
+            | TextureFormat::Bc5RgUnorm
+            | TextureFormat::Bc7RgbaUnorm
+            | TextureFormat::Bc7RgbaUnormSrgb
+            | TextureFormat::Etc2Rgba8Unorm
+            | TextureFormat::Astc4x4Unorm
+            | TextureFormat::Astc4x4UnormSrgb => 16,
+        }
+    }
+
+    /// Returns `true` if this format is a depth or depth-stencil format.
+    #[inline]
+    pub const fn is_depth_stencil(self) -> bool {
+        matches!(
+            self,
+            TextureFormat::Depth16Unorm
+                | TextureFormat::Depth32Float
+                | TextureFormat::Depth24PlusStencil8
+                | TextureFormat::Depth32FloatStencil8
+        )
+    }
+
+    /// Returns `true` if this format includes a stencil aspect.
+    #[inline]
+    pub const fn has_stencil(self) -> bool {
+        matches!(
+            self,
+            TextureFormat::Depth24PlusStencil8 | TextureFormat::Depth32FloatStencil8
+        )
+    }
+}
+
+/// Dimensionality of a [`crate::Texture`].
+#[derive(Copy, Clone, Debug, Default, PartialEq, Eq, Hash)]
+pub enum TextureDimension {
+    /// 1D texture.
+    D1,
+    /// 2D texture (or 2D array / cube map).
+    #[default]
+    D2,
+    /// 3D volumetric texture.
+    D3,
+}
+
+/// Dimensionality of a [`crate::TextureView`].
+#[derive(Copy, Clone, Debug, Default, PartialEq, Eq, Hash)]
+pub enum TextureViewDimension {
+    /// 1D texture view.
+    D1,
+    /// 2D texture view.
+    #[default]
+    D2,
+    /// 2D array texture view.
+    D2Array,
+    /// Cube map texture view.
+    Cube,
+    /// Cube map array texture view.
+    CubeArray,
+    /// 3D texture view.
+    D3,
+}
+
+/// Texture aspect selection for views and copies.
+#[derive(Copy, Clone, Debug, Default, PartialEq, Eq, Hash)]
+pub enum TextureAspect {
+    /// All aspects (color, or depth+stencil).
+    #[default]
+    All,
+    /// Stencil aspect only.
+    StencilOnly,
+    /// Depth aspect only.
+    DepthOnly,
+}
+
+/// Edge wrapping behavior when sampling outside `[0, 1]` texture coordinates.
+#[derive(Copy, Clone, Debug, Default, PartialEq, Eq, Hash)]
+pub enum AddressMode {
+    /// Clamp coordinates to the edge texel.
+    #[default]
+    ClampToEdge,
+    /// Tile the texture repeatedly.
+    Repeat,
+    /// Tile the texture with mirroring on alternate repetitions.
+    MirrorRepeat,
+}
+
+/// Texel interpolation mode for magnification, minification, and mipmapping.
+#[derive(Copy, Clone, Debug, Default, PartialEq, Eq, Hash)]
+pub enum FilterMode {
+    /// Nearest-neighbor sampling.
+    #[default]
+    Nearest,
+    /// Linear interpolation.
+    Linear,
+}
+
+/// Comparison function used by depth tests, stencil tests, and comparison samplers.
+#[derive(Copy, Clone, Debug, PartialEq, Eq, Hash)]
+pub enum CompareFunction {
+    /// Comparison never passes.
+    Never,
+    /// Passes if new value `<` existing value.
+    Less,
+    /// Passes if new value `==` existing value.
+    Equal,
+    /// Passes if new value `<=` existing value.
+    LessEqual,
+    /// Passes if new value `>` existing value.
+    Greater,
+    /// Passes if new value `!=` existing value.
+    NotEqual,
+    /// Passes if new value `>=` existing value.
+    GreaterEqual,
+    /// Comparison always passes.
+    Always,
+}
+
+/// Data layout of a single vertex attribute.
+#[derive(Copy, Clone, Debug, PartialEq, Eq, Hash)]
+pub enum VertexFormat {
+    /// Single 32-bit float (`f32`).
+    Float32,
+    /// Two 32-bit floats (`[f32; 2]`).
+    Float32x2,
+    /// Three 32-bit floats (`[f32; 3]`).
+    Float32x3,
+    /// Four 32-bit floats (`[f32; 4]`).
+    Float32x4,
+    /// Single 32-bit unsigned integer (`u32`).
+    Uint32,
+    /// Two 32-bit unsigned integers (`[u32; 2]`).
+    Uint32x2,
+    /// Three 32-bit unsigned integers (`[u32; 3]`).
+    Uint32x3,
+    /// Four 32-bit unsigned integers (`[u32; 4]`).
+    Uint32x4,
+    /// Single 32-bit signed integer (`i32`).
+    Sint32,
+    /// Two 32-bit signed integers (`[i32; 2]`).
+    Sint32x2,
+    /// Three 32-bit signed integers (`[i32; 3]`).
+    Sint32x3,
+    /// Four 32-bit signed integers (`[i32; 4]`).
+    Sint32x4,
+    /// Four normalized unsigned bytes (`[u8; 4]` mapped to `[0.0, 1.0]`).
+    Unorm8x4,
+}
+
+/// Frequency at which a vertex buffer advances.
+#[derive(Copy, Clone, Debug, Default, PartialEq, Eq, Hash)]
+pub enum VertexStepMode {
+    /// Advance once per vertex.
+    #[default]
+    Vertex,
+    /// Advance once per instance.
+    Instance,
+}
+
+/// Primitive assembly topology for draw calls.
+#[derive(Copy, Clone, Debug, Default, PartialEq, Eq, Hash)]
+pub enum PrimitiveTopology {
+    /// Individual points.
+    PointList,
+    /// Independent line segments (2 vertices each).
+    LineList,
+    /// Connected strip of line segments.
+    LineStrip,
+    /// Independent triangles (3 vertices each).
+    #[default]
+    TriangleList,
+    /// Connected strip of triangles.
+    TriangleStrip,
+}
+
+/// Winding order considered front-facing.
+#[derive(Copy, Clone, Debug, Default, PartialEq, Eq, Hash)]
+pub enum FrontFace {
+    /// Counter-clockwise vertices are front-facing.
+    #[default]
+    Ccw,
+    /// Clockwise vertices are front-facing.
+    Cw,
+}
+
+/// Triangle face for culling.
+#[derive(Copy, Clone, Debug, PartialEq, Eq, Hash)]
+pub enum Face {
+    /// Front-facing triangles.
+    Front,
+    /// Back-facing triangles.
+    Back,
+}
+
+/// Element format of an index buffer.
+#[derive(Copy, Clone, Debug, PartialEq, Eq, Hash)]
+pub enum IndexFormat {
+    /// 16-bit unsigned integer indices (`u16`).
+    Uint16,
+    /// 32-bit unsigned integer indices (`u32`).
+    Uint32,
+}
+
+/// Blending factor applied to source or destination color/alpha.
+#[derive(Copy, Clone, Debug, PartialEq, Eq, Hash)]
+pub enum BlendFactor {
+    /// `0`
+    Zero,
+    /// `1`
+    One,
+    /// Source color `Rs, Gs, Bs`.
+    Src,
+    /// `1 - Src`.
+    OneMinusSrc,
+    /// Source alpha `As`.
+    SrcAlpha,
+    /// `1 - As`.
+    OneMinusSrcAlpha,
+    /// Destination color `Rd, Gd, Bd`.
+    Dst,
+    /// `1 - Dst`.
+    OneMinusDst,
+    /// Destination alpha `Ad`.
+    DstAlpha,
+    /// `1 - Ad`.
+    OneMinusDstAlpha,
+    /// Constant blend color set via [`crate::RenderPass::set_blend_constant`].
+    Constant,
+    /// `1 - Constant`.
+    OneMinusConstant,
+}
+
+/// Operation performed on the stencil buffer value during stencil testing.
+#[derive(Copy, Clone, Debug, Default, PartialEq, Eq, Hash)]
+pub enum StencilOperation {
+    /// Keep the current stencil value.
+    #[default]
+    Keep,
+    /// Set the stencil value to `0`.
+    Zero,
+    /// Replace the stencil value with the reference value.
+    Replace,
+    /// Bitwise-invert the current stencil value.
+    Invert,
+    /// Increment the stencil value, clamping at `255`.
+    IncrementClamp,
+    /// Decrement the stencil value, clamping at `0`.
+    DecrementClamp,
+    /// Increment the stencil value, wrapping from `255` to `0`.
+    IncrementWrap,
+    /// Decrement the stencil value, wrapping from `0` to `255`.
+    DecrementWrap,
+}
+
+/// Per-face (front or back) stencil comparison and update state.
+#[derive(Copy, Clone, Debug, PartialEq, Eq, Hash)]
+pub struct StencilFaceState {
+    /// Comparison function against the stencil reference value.
+    pub compare: CompareFunction,
+    /// Operation when the stencil test fails.
+    pub fail_op: StencilOperation,
+    /// Operation when the stencil test passes but the depth test fails.
+    pub depth_fail_op: StencilOperation,
+    /// Operation when both stencil and depth tests pass.
+    pub pass_op: StencilOperation,
+}
+
+impl StencilFaceState {
+    /// No-op stencil state that always passes and leaves the stencil buffer untouched.
+    pub const IGNORE: StencilFaceState = StencilFaceState {
+        compare: CompareFunction::Always,
+        fail_op: StencilOperation::Keep,
+        depth_fail_op: StencilOperation::Keep,
+        pass_op: StencilOperation::Keep,
+    };
+}
+
+impl Default for StencilFaceState {
+    fn default() -> StencilFaceState {
+        StencilFaceState::IGNORE
+    }
+}
+
+/// Front/back stencil test configuration for [`DepthStencilState`].
+#[derive(Copy, Clone, Debug, PartialEq, Eq, Hash)]
+pub struct StencilState {
+    /// Stencil operations for front-facing triangles.
+    pub front: StencilFaceState,
+    /// Stencil operations for back-facing triangles.
+    pub back: StencilFaceState,
+    /// Bitmask ANDed with both reference and stored stencil values before comparison.
+    pub read_mask: u32,
+    /// Bitmask controlling which bits of the stencil buffer may be modified.
+    pub write_mask: u32,
+}
+
+impl StencilState {
+    /// Returns `true` if either front or back face performs non-trivial stencil testing or writes.
+    #[inline]
+    pub fn is_enabled(&self) -> bool {
+        self.front != StencilFaceState::IGNORE || self.back != StencilFaceState::IGNORE
+    }
+}
+
+impl Default for StencilState {
+    fn default() -> StencilState {
+        StencilState {
+            front: StencilFaceState::IGNORE,
+            back: StencilFaceState::IGNORE,
+            read_mask: 0xff,
+            write_mask: 0xff,
+        }
+    }
+}
+
+/// Arithmetic operation combining source and destination blend terms.
+#[derive(Copy, Clone, Debug, Default, PartialEq, Eq, Hash)]
+pub enum BlendOperation {
+    /// `src + dst`.
+    #[default]
+    Add,
+    /// `src - dst`.
+    Subtract,
+    /// `dst - src`.
+    ReverseSubtract,
+    /// `min(src, dst)`.
+    Min,
+    /// `max(src, dst)`.
+    Max,
+}
+
+/// Action performed on an attachment at the start of a render pass.
+#[derive(Copy, Clone, Debug, PartialEq)]
+pub enum LoadOp<V> {
+    /// Clear the attachment to the given value.
+    Clear(V),
+    /// Preserve the existing contents of the attachment.
+    Load,
+}
+
+/// Action performed on an attachment at the end of a render pass.
+#[derive(Copy, Clone, Debug, Default, PartialEq, Eq, Hash)]
+pub enum StoreOp {
+    /// Write rendered results back to memory.
+    #[default]
+    Store,
+    /// Discard rendered contents after the pass finishes.
+    Discard,
+}
+
+/// Sub-type of a buffer binding in a bind group layout.
+#[derive(Copy, Clone, Debug, Default, PartialEq, Eq, Hash)]
+pub enum BufferBindingType {
+    /// Uniform buffer (`constant` / `uniform`).
+    #[default]
+    Uniform,
+    /// Storage buffer (`device` / `storage`).
+    Storage {
+        /// Whether the shader only reads from this buffer.
+        read_only: bool,
+    },
+}
+
+/// Sampled value type of a texture binding.
+#[derive(Copy, Clone, Debug, PartialEq, Eq, Hash)]
+pub enum TextureSampleType {
+    /// Floating-point texture sampling.
+    Float {
+        /// Whether linear filtering is allowed.
+        filterable: bool,
+    },
+    /// Depth texture sampling.
+    Depth,
+    /// Signed integer texture sampling.
+    Sint,
+    /// Unsigned integer texture sampling.
+    Uint,
+}
+
+impl Default for TextureSampleType {
+    fn default() -> TextureSampleType {
+        TextureSampleType::Float { filterable: true }
+    }
+}
+
+/// Access mode for a storage texture binding.
+#[derive(Copy, Clone, Debug, Default, PartialEq, Eq, Hash)]
+pub enum StorageTextureAccess {
+    /// Write-only storage texture.
+    #[default]
+    WriteOnly,
+    /// Read-only storage texture.
+    ReadOnly,
+    /// Read-write storage texture.
+    ReadWrite,
+}
+
+/// Kind of sampler binding in a bind group layout.
+#[derive(Copy, Clone, Debug, Default, PartialEq, Eq, Hash)]
+pub enum SamplerBindingType {
+    /// Standard filtering sampler.
+    #[default]
+    Filtering,
+    /// Non-filtering nearest sampler.
+    NonFiltering,
+    /// Comparison sampler for shadow maps.
+    Comparison,
+}
+
+/// Resource type expected at a bind group layout slot.
+#[derive(Copy, Clone, Debug, PartialEq, Eq, Hash)]
+pub enum BindingType {
+    /// Uniform or storage buffer.
+    Buffer {
+        /// Buffer binding kind.
+        ty: BufferBindingType,
+    },
+    /// Sampler binding.
+    Sampler(SamplerBindingType),
+    /// Sampled texture binding.
+    Texture {
+        /// Sample type.
+        sample_type: TextureSampleType,
+        /// Expected view dimension.
+        view_dimension: TextureViewDimension,
+    },
+    /// Storage texture binding.
+    StorageTexture {
+        /// Read/write access mode.
+        access: StorageTextureAccess,
+        /// Texel format.
+        format: TextureFormat,
+        /// Expected view dimension.
+        view_dimension: TextureViewDimension,
+    },
+    /// Bindless array of sampled textures (`binding_array<texture_2d<...>, count>`).
+    TextureArray {
+        /// Sample type of each texture in the array.
+        sample_type: TextureSampleType,
+        /// Expected view dimension of each texture.
+        view_dimension: TextureViewDimension,
+        /// Number of texture descriptors in the array.
+        count: u32,
+    },
+    /// Bindless array of uniform or storage buffers.
+    BufferArray {
+        /// Buffer binding kind for each entry.
+        ty: BufferBindingType,
+        /// Number of buffer descriptors in the array.
+        count: u32,
+    },
+    /// Top-level ray tracing acceleration structure ([`crate::Tlas`]).
+    AccelerationStructure,
+}
+
+/// Presentation synchronization mode for a [`crate::Surface`].
+#[derive(Copy, Clone, Debug, Default, PartialEq, Eq, Hash)]
+pub enum PresentMode {
+    /// V-Sync FIFO queue (always supported, tear-free).
+    #[default]
+    Fifo,
+    /// Low-latency triple-buffered mailbox presentation.
+    Mailbox,
+    /// Immediate presentation without waiting for v-blank (may tear).
+    Immediate,
+}
+
+/// Alpha compositing behavior between a surface and the OS window manager.
+#[derive(Copy, Clone, Debug, Default, PartialEq, Eq, Hash)]
+pub enum CompositeAlphaMode {
+    /// Backend chooses the default mode (typically opaque).
+    #[default]
+    Auto,
+    /// Surface alpha is ignored and treated as opaque.
+    Opaque,
+    /// Surface RGB channels are premultiplied by alpha.
+    PreMultiplied,
+    /// Surface RGB channels are un-premultiplied.
+    PostMultiplied,
+}
+
+/// Source code or bytecode supplied when creating a [`crate::ShaderModule`].
+#[derive(Clone, Debug)]
+pub enum ShaderSource<'a> {
+    /// WebGPU Shading Language (WGSL) source string.
+    Wgsl(&'a str),
+    /// Apple Metal Shading Language (MSL) source string.
+    Msl(&'a str),
+    /// Khronos SPIR-V binary words.
+    SpirV(&'a [u32]),
+    /// Microsoft HLSL (Shader Model 5.1+) source string for Direct3D 12.
+    Hlsl(&'a str),
+}
+
+// ---------------------------------------------------------------------------
+// Geometry & Color primitives
+// ---------------------------------------------------------------------------
+
+/// Double-precision RGBA clear/blend color matching the WebGPU specification.
+#[repr(C)]
+#[derive(Copy, Clone, Debug, Default, PartialEq)]
+pub struct Color {
+    /// Red channel.
+    pub r: f64,
+    /// Green channel.
+    pub g: f64,
+    /// Blue channel.
+    pub b: f64,
+    /// Alpha channel.
+    pub a: f64,
+}
+
+impl Color {
+    /// Transparent black `(0, 0, 0, 0)`.
+    pub const TRANSPARENT: Color = Color {
+        r: 0.0,
+        g: 0.0,
+        b: 0.0,
+        a: 0.0,
+    };
+    /// Opaque black `(0, 0, 0, 1)`.
+    pub const BLACK: Color = Color {
+        r: 0.0,
+        g: 0.0,
+        b: 0.0,
+        a: 1.0,
+    };
+    /// Opaque white `(1, 1, 1, 1)`.
+    pub const WHITE: Color = Color {
+        r: 1.0,
+        g: 1.0,
+        b: 1.0,
+        a: 1.0,
+    };
+    /// Opaque red `(1, 0, 0, 1)`.
+    pub const RED: Color = Color {
+        r: 1.0,
+        g: 0.0,
+        b: 0.0,
+        a: 1.0,
+    };
+    /// Opaque green `(0, 1, 0, 1)`.
+    pub const GREEN: Color = Color {
+        r: 0.0,
+        g: 1.0,
+        b: 0.0,
+        a: 1.0,
+    };
+    /// Opaque blue `(0, 0, 1, 1)`.
+    pub const BLUE: Color = Color {
+        r: 0.0,
+        g: 0.0,
+        b: 1.0,
+        a: 1.0,
+    };
+
+    /// Creates a new RGBA color.
+    #[inline]
+    pub const fn new(r: f64, g: f64, b: f64, a: f64) -> Color {
+        Color { r, g, b, a }
+    }
+}
+
+/// 3D texel coordinate used in texture copies.
+#[derive(Copy, Clone, Debug, Default, PartialEq, Eq, Hash)]
+pub struct Origin3d {
+    /// X coordinate in texels.
+    pub x: u32,
+    /// Y coordinate in texels.
+    pub y: u32,
+    /// Z coordinate or array layer index.
+    pub z: u32,
+}
+
+impl Origin3d {
+    /// Origin at `(0, 0, 0)`.
+    pub const ZERO: Origin3d = Origin3d { x: 0, y: 0, z: 0 };
+}
+
+/// 3D size in texels used for textures and copy regions.
+#[derive(Copy, Clone, Debug, PartialEq, Eq, Hash)]
+pub struct Extent3d {
+    /// Width in texels.
+    pub width: u32,
+    /// Height in texels.
+    pub height: u32,
+    /// Depth (for 3D textures) or array layer count (for 2D arrays / cube maps).
+    pub depth_or_array_layers: u32,
+}
+
+impl Extent3d {
+    /// Creates a 2D extent with `depth_or_array_layers = 1`.
+    #[inline]
+    pub const fn d2(width: u32, height: u32) -> Extent3d {
+        Extent3d {
+            width,
+            height,
+            depth_or_array_layers: 1,
+        }
+    }
+}
+
+impl Default for Extent3d {
+    fn default() -> Extent3d {
+        Extent3d {
+            width: 1,
+            height: 1,
+            depth_or_array_layers: 1,
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Adapter / Device / Resource Descriptors
+// ---------------------------------------------------------------------------
+
+/// Metadata identifying a physical GPU adapter.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct AdapterInfo {
+    /// Human-readable GPU name (e.g. `"Apple M3 Pro"`).
+    pub name: String,
+    /// PCI vendor ID (or `0` if unavailable).
+    pub vendor: u32,
+    /// PCI device ID (or `0` if unavailable).
+    pub device: u32,
+    /// Hardware device classification.
+    pub device_type: DeviceType,
+    /// Active graphics backend.
+    pub backend: Backend,
+}
+
+/// Maximum resource limits supported by an adapter or device.
+#[derive(Copy, Clone, Debug, PartialEq, Eq)]
+pub struct Limits {
+    /// Maximum 2D texture width or height.
+    pub max_texture_dimension_2d: u32,
+    /// Maximum 3D texture extent along any axis.
+    pub max_texture_dimension_3d: u32,
+    /// Maximum number of bind groups per pipeline.
+    pub max_bind_groups: u32,
+    /// Maximum byte size of a single buffer.
+    pub max_buffer_size: u64,
+    /// Maximum vertex buffer slots per render pipeline.
+    pub max_vertex_buffers: u32,
+    /// Maximum compute workgroup size along X.
+    pub max_compute_workgroup_size_x: u32,
+    /// Maximum compute workgroup size along Y.
+    pub max_compute_workgroup_size_y: u32,
+    /// Maximum compute workgroup size along Z.
+    pub max_compute_workgroup_size_z: u32,
+}
+
+impl Default for Limits {
+    fn default() -> Limits {
+        Limits {
+            max_texture_dimension_2d: 8192,
+            max_texture_dimension_3d: 2048,
+            max_bind_groups: 4,
+            max_buffer_size: 256 * 1024 * 1024,
+            max_vertex_buffers: 7,
+            max_compute_workgroup_size_x: 256,
+            max_compute_workgroup_size_y: 256,
+            max_compute_workgroup_size_z: 64,
+        }
+    }
+}
+
+/// Options passed to [`crate::Instance::request_adapter`].
+#[derive(Clone, Debug, Default)]
+pub struct RequestAdapterOptions {
+    /// Power/performance preference when multiple GPUs are present.
+    pub power_preference: PowerPreference,
+}
+
+/// Descriptor passed to [`crate::Adapter::request_device`].
+#[derive(Clone, Debug, Default)]
+pub struct DeviceDescriptor<'a> {
+    /// Optional debug label for the logical device.
+    pub label: Option<&'a str>,
+    /// Required device limits.
+    pub required_limits: Limits,
+}
+
+/// Descriptor for creating an uninitialized [`crate::Buffer`].
+#[derive(Clone, Debug)]
+pub struct BufferDescriptor<'a> {
+    /// Optional debug label.
+    pub label: Option<&'a str>,
+    /// Size of the buffer in bytes.
+    pub size: u64,
+    /// Allowed usages for this buffer.
+    pub usage: BufferUsages,
+    /// Whether the buffer should be CPU-mappable at creation.
+    pub mapped_at_creation: bool,
+}
+
+/// Descriptor for creating a [`crate::Buffer`] initialized with `contents`.
+#[derive(Clone, Debug)]
+pub struct BufferInitDescriptor<'a> {
+    /// Optional debug label.
+    pub label: Option<&'a str>,
+    /// Initial byte contents copied into the buffer.
+    pub contents: &'a [u8],
+    /// Allowed usages for this buffer.
+    pub usage: BufferUsages,
+}
+
+/// Descriptor for creating a [`crate::Texture`].
+#[derive(Clone, Debug)]
+pub struct TextureDescriptor<'a> {
+    /// Optional debug label.
+    pub label: Option<&'a str>,
+    /// Texture dimensions in texels.
+    pub size: Extent3d,
+    /// Number of mipmap levels (must be `>= 1`).
+    pub mip_level_count: u32,
+    /// Multisample count (`1` for non-MSAA textures).
+    pub sample_count: u32,
+    /// Texture dimensionality (`D1`, `D2`, or `D3`).
+    pub dimension: TextureDimension,
+    /// Texel storage format.
+    pub format: TextureFormat,
+    /// Allowed usages for this texture.
+    pub usage: TextureUsages,
+}
+
+/// Descriptor for creating a [`crate::TextureView`].
+#[derive(Clone, Debug, Default)]
+pub struct TextureViewDescriptor<'a> {
+    /// Optional debug label.
+    pub label: Option<&'a str>,
+    /// Optional format override (defaults to the texture's format).
+    pub format: Option<TextureFormat>,
+    /// Optional view dimension override.
+    pub dimension: Option<TextureViewDimension>,
+    /// Texture aspect to view.
+    pub aspect: TextureAspect,
+    /// First mip level included in the view.
+    pub base_mip_level: u32,
+    /// Number of mip levels included (`None` for all remaining).
+    pub mip_level_count: Option<u32>,
+    /// First array layer included in the view.
+    pub base_array_layer: u32,
+    /// Number of array layers included (`None` for all remaining).
+    pub array_layer_count: Option<u32>,
+}
+
+/// Descriptor for creating a [`crate::Sampler`].
+#[derive(Clone, Debug)]
+pub struct SamplerDescriptor<'a> {
+    /// Optional debug label.
+    pub label: Option<&'a str>,
+    /// Addressing mode along U (horizontal).
+    pub address_mode_u: AddressMode,
+    /// Addressing mode along V (vertical).
+    pub address_mode_v: AddressMode,
+    /// Addressing mode along W (depth).
+    pub address_mode_w: AddressMode,
+    /// Magnification filter.
+    pub mag_filter: FilterMode,
+    /// Minification filter.
+    pub min_filter: FilterMode,
+    /// Mipmap filter.
+    pub mipmap_filter: FilterMode,
+    /// Minimum mip LOD clamp.
+    pub lod_min_clamp: f32,
+    /// Maximum mip LOD clamp.
+    pub lod_max_clamp: f32,
+    /// Optional comparison function for shadow sampling.
+    pub compare: Option<CompareFunction>,
+    /// Maximum anisotropic filtering ratio (`1` disables anisotropy).
+    pub anisotropy_clamp: u16,
+}
+
+impl<'a> Default for SamplerDescriptor<'a> {
+    fn default() -> SamplerDescriptor<'a> {
+        SamplerDescriptor {
+            label: None,
+            address_mode_u: AddressMode::ClampToEdge,
+            address_mode_v: AddressMode::ClampToEdge,
+            address_mode_w: AddressMode::ClampToEdge,
+            mag_filter: FilterMode::Nearest,
+            min_filter: FilterMode::Nearest,
+            mipmap_filter: FilterMode::Nearest,
+            lod_min_clamp: 0.0,
+            lod_max_clamp: 32.0,
+            compare: None,
+            anisotropy_clamp: 1,
+        }
+    }
+}
+
+/// Single slot entry in a [`BindGroupLayoutDescriptor`].
+#[derive(Copy, Clone, Debug, PartialEq, Eq)]
+pub struct BindGroupLayoutEntry {
+    /// Binding slot index within the bind group.
+    pub binding: u32,
+    /// Shader stages that may access this binding.
+    pub visibility: ShaderStages,
+    /// Resource kind expected at this slot.
+    pub ty: BindingType,
+}
+
+/// Descriptor for creating a [`crate::BindGroupLayout`].
+#[derive(Clone, Debug)]
+pub struct BindGroupLayoutDescriptor<'a> {
+    /// Optional debug label.
+    pub label: Option<&'a str>,
+    /// Layout entries for each binding slot.
+    pub entries: &'a [BindGroupLayoutEntry],
+}
+
+/// Descriptor for creating a [`crate::PipelineLayout`].
+#[derive(Clone)]
+pub struct PipelineLayoutDescriptor<'a> {
+    /// Optional debug label.
+    pub label: Option<&'a str>,
+    /// Bind group layouts in group index order (`0..N`).
+    pub bind_group_layouts: &'a [&'a crate::BindGroupLayout],
+}
+
+/// Descriptor for creating a [`crate::ShaderModule`].
+#[derive(Clone, Debug)]
+pub struct ShaderModuleDescriptor<'a> {
+    /// Optional debug label.
+    pub label: Option<&'a str>,
+    /// Shader source code or SPIR-V bytecode.
+    pub source: ShaderSource<'a>,
+}
+
+// ---------------------------------------------------------------------------
+// Pipeline Descriptors
+// ---------------------------------------------------------------------------
+
+/// Single attribute inside a [`VertexBufferLayout`].
+#[derive(Copy, Clone, Debug, PartialEq, Eq)]
+pub struct VertexAttribute {
+    /// Attribute data format.
+    pub format: VertexFormat,
+    /// Byte offset from the start of the vertex element.
+    pub offset: u64,
+    /// Shader input attribute location (`[[attribute(N)]]` / `@location(N)`).
+    pub shader_location: u32,
+}
+
+/// Memory layout of one vertex buffer slot.
+#[derive(Clone, Debug)]
+pub struct VertexBufferLayout<'a> {
+    /// Byte stride between consecutive elements.
+    pub array_stride: u64,
+    /// Whether the buffer steps per vertex or per instance.
+    pub step_mode: VertexStepMode,
+    /// Vertex attributes read from this buffer.
+    pub attributes: &'a [VertexAttribute],
+}
+
+/// Vertex stage configuration of a [`RenderPipelineDescriptor`].
+#[derive(Clone)]
+pub struct VertexState<'a> {
+    /// Shader module containing the vertex function.
+    pub module: &'a crate::ShaderModule,
+    /// Name of the vertex entry-point function.
+    pub entry_point: &'a str,
+    /// Layouts of bound vertex buffers (`0..N`).
+    pub buffers: &'a [VertexBufferLayout<'a>],
+}
+
+/// Primitive assembly and rasterization state.
+#[derive(Copy, Clone, Debug, Default, PartialEq, Eq)]
+pub struct PrimitiveState {
+    /// Primitive topology.
+    pub topology: PrimitiveTopology,
+    /// Front-facing winding order.
+    pub front_face: FrontFace,
+    /// Optional face to cull.
+    pub cull_mode: Option<Face>,
+}
+
+/// Depth and stencil testing state for a render pipeline.
+#[derive(Copy, Clone, Debug, PartialEq, Eq)]
+pub struct DepthStencilState {
+    /// Format of the depth-stencil attachment.
+    pub format: TextureFormat,
+    /// Whether fragments update the depth buffer.
+    pub depth_write_enabled: bool,
+    /// Depth comparison function.
+    pub depth_compare: CompareFunction,
+    /// Front and back stencil testing state.
+    pub stencil: StencilState,
+}
+
+/// Blending equation for either RGB or Alpha channels.
+#[derive(Copy, Clone, Debug, PartialEq, Eq)]
+pub struct BlendComponent {
+    /// Factor applied to source value.
+    pub src_factor: BlendFactor,
+    /// Factor applied to destination value.
+    pub dst_factor: BlendFactor,
+    /// Arithmetic blend operation.
+    pub operation: BlendOperation,
+}
+
+impl BlendComponent {
+    /// Replaces destination completely (`src * 1 + dst * 0`).
+    pub const REPLACE: BlendComponent = BlendComponent {
+        src_factor: BlendFactor::One,
+        dst_factor: BlendFactor::Zero,
+        operation: BlendOperation::Add,
+    };
+
+    /// Standard alpha-over blending (`src * src_alpha + dst * (1 - src_alpha)`).
+    pub const OVER: BlendComponent = BlendComponent {
+        src_factor: BlendFactor::SrcAlpha,
+        dst_factor: BlendFactor::OneMinusSrcAlpha,
+        operation: BlendOperation::Add,
+    };
+}
+
+/// Color and alpha blending state for a color target.
+#[derive(Copy, Clone, Debug, PartialEq, Eq)]
+pub struct BlendState {
+    /// RGB channel blend equation.
+    pub color: BlendComponent,
+    /// Alpha channel blend equation.
+    pub alpha: BlendComponent,
+}
+
+impl BlendState {
+    /// Standard non-premultiplied alpha blending.
+    pub const ALPHA_BLENDING: BlendState = BlendState {
+        color: BlendComponent::OVER,
+        alpha: BlendComponent {
+            src_factor: BlendFactor::One,
+            dst_factor: BlendFactor::OneMinusSrcAlpha,
+            operation: BlendOperation::Add,
+        },
+    };
+
+    /// Premultiplied alpha blending.
+    pub const PREMULTIPLIED_ALPHA_BLENDING: BlendState = BlendState {
+        color: BlendComponent {
+            src_factor: BlendFactor::One,
+            dst_factor: BlendFactor::OneMinusSrcAlpha,
+            operation: BlendOperation::Add,
+        },
+        alpha: BlendComponent {
+            src_factor: BlendFactor::One,
+            dst_factor: BlendFactor::OneMinusSrcAlpha,
+            operation: BlendOperation::Add,
+        },
+    };
+}
+
+/// Color attachment configuration in a [`FragmentState`].
+#[derive(Copy, Clone, Debug, PartialEq, Eq)]
+pub struct ColorTargetState {
+    /// Attachment pixel format.
+    pub format: TextureFormat,
+    /// Optional blending state (`None` disables blending).
+    pub blend: Option<BlendState>,
+    /// Channel write mask.
+    pub write_mask: ColorWrites,
+}
+
+impl ColorTargetState {
+    /// Creates an opaque color target with all channels enabled.
+    #[inline]
+    pub const fn opaque(format: TextureFormat) -> ColorTargetState {
+        ColorTargetState {
+            format,
+            blend: None,
+            write_mask: ColorWrites::ALL,
+        }
+    }
+}
+
+/// Fragment stage configuration of a [`RenderPipelineDescriptor`].
+#[derive(Clone)]
+pub struct FragmentState<'a> {
+    /// Shader module containing the fragment function.
+    pub module: &'a crate::ShaderModule,
+    /// Name of the fragment entry-point function.
+    pub entry_point: &'a str,
+    /// Output color target descriptions.
+    pub targets: &'a [ColorTargetState],
+}
+
+/// Multisampling configuration for a render pipeline.
+#[derive(Copy, Clone, Debug, PartialEq, Eq)]
+pub struct MultisampleState {
+    /// Number of MSAA samples per pixel (`1` disables MSAA).
+    pub count: u32,
+    /// Sample bitmask.
+    pub mask: u64,
+    /// Enable alpha-to-coverage.
+    pub alpha_to_coverage_enabled: bool,
+}
+
+impl Default for MultisampleState {
+    fn default() -> MultisampleState {
+        MultisampleState {
+            count: 1,
+            mask: !0u64,
+            alpha_to_coverage_enabled: false,
+        }
+    }
+}
+
+/// Descriptor for creating a [`crate::RenderPipeline`].
+#[derive(Clone)]
+pub struct RenderPipelineDescriptor<'a> {
+    /// Optional debug label.
+    pub label: Option<&'a str>,
+    /// Optional explicit pipeline layout.
+    pub layout: Option<&'a crate::PipelineLayout>,
+    /// Vertex stage state.
+    pub vertex: VertexState<'a>,
+    /// Primitive rasterization state.
+    pub primitive: PrimitiveState,
+    /// Optional depth-stencil state.
+    pub depth_stencil: Option<DepthStencilState>,
+    /// Multisampling state.
+    pub multisample: MultisampleState,
+    /// Optional fragment stage state.
+    pub fragment: Option<FragmentState<'a>>,
+}
+
+/// Descriptor for creating a [`crate::ComputePipeline`].
+#[derive(Clone)]
+pub struct ComputePipelineDescriptor<'a> {
+    /// Optional debug label.
+    pub label: Option<&'a str>,
+    /// Optional explicit pipeline layout.
+    pub layout: Option<&'a crate::PipelineLayout>,
+    /// Shader module containing the compute kernel.
+    pub module: &'a crate::ShaderModule,
+    /// Name of the compute entry-point function.
+    pub entry_point: &'a str,
+    /// Threads per workgroup `(x, y, z)` used when dispatching (defaults to `(64, 1, 1)` if all
+    /// zero).
+    pub workgroup_size: [u32; 3],
+}
+
+// ---------------------------------------------------------------------------
+// Command / Pass / Copy Descriptors
+// ---------------------------------------------------------------------------
+
+/// Descriptor for creating a [`crate::CommandEncoder`].
+#[derive(Clone, Debug, Default)]
+pub struct CommandEncoderDescriptor<'a> {
+    /// Optional debug label.
+    pub label: Option<&'a str>,
+}
+
+/// Color attachment target for a [`crate::RenderPass`].
+#[derive(Clone)]
+pub struct RenderPassColorAttachment<'a> {
+    /// Texture view rendered into.
+    pub view: &'a crate::TextureView,
+    /// Optional single-sample texture view receiving the MSAA resolve output.
+    pub resolve_target: Option<&'a crate::TextureView>,
+    /// Action at the start of the pass.
+    pub load_op: LoadOp<Color>,
+    /// Action at the end of the pass.
+    pub store_op: StoreOp,
+}
+
+/// Depth/stencil attachment target for a [`crate::RenderPass`].
+#[derive(Clone)]
+pub struct RenderPassDepthStencilAttachment<'a> {
+    /// Depth-stencil texture view.
+    pub view: &'a crate::TextureView,
+    /// Depth load action (`Clear(depth)` or `Load`).
+    pub depth_load_op: Option<LoadOp<f32>>,
+    /// Depth store action.
+    pub depth_store_op: Option<StoreOp>,
+    /// Stencil load action (`Clear(value)` or `Load`).
+    pub stencil_load_op: Option<LoadOp<u32>>,
+    /// Stencil store action.
+    pub stencil_store_op: Option<StoreOp>,
+}
+
+/// Descriptor for beginning a [`crate::RenderPass`].
+#[derive(Clone)]
+pub struct RenderPassDescriptor<'a> {
+    /// Optional debug label.
+    pub label: Option<&'a str>,
+    /// Color attachments (`0..N`).
+    pub color_attachments: &'a [RenderPassColorAttachment<'a>],
+    /// Optional depth-stencil attachment.
+    pub depth_stencil_attachment: Option<RenderPassDepthStencilAttachment<'a>>,
+}
+
+/// Kind of GPU query stored in a [`crate::QuerySet`].
+#[derive(Copy, Clone, Debug, PartialEq, Eq, Hash)]
+pub enum QueryType {
+    /// Occlusion query counting samples that pass depth and stencil tests.
+    Occlusion,
+    /// GPU timestamp query recorded via [`crate::CommandEncoder::write_timestamp`].
+    Timestamp,
+}
+
+/// Descriptor for creating a [`crate::QuerySet`].
+#[derive(Clone, Debug)]
+pub struct QuerySetDescriptor<'a> {
+    /// Optional debug label.
+    pub label: Option<&'a str>,
+    /// Type of queries contained in this set.
+    pub ty: QueryType,
+    /// Number of query slots (must be `>= 1`).
+    pub count: u32,
+}
+
+/// Descriptor for creating a [`crate::RenderBundleEncoder`].
+#[derive(Clone, Debug)]
+pub struct RenderBundleEncoderDescriptor<'a> {
+    /// Optional debug label.
+    pub label: Option<&'a str>,
+    /// Color attachment pixel formats matching the target render pass.
+    pub color_formats: &'a [Option<TextureFormat>],
+    /// Optional depth-stencil attachment pixel format.
+    pub depth_stencil_format: Option<TextureFormat>,
+    /// Multisample count (`1` for non-MSAA passes).
+    pub sample_count: u32,
+}
+
+/// Descriptor for finalizing a [`crate::RenderBundle`].
+#[derive(Clone, Debug, Default)]
+pub struct RenderBundleDescriptor<'a> {
+    /// Optional debug label.
+    pub label: Option<&'a str>,
+}
+
+/// Sizing description of one triangle geometry in a [`BlasDescriptor`].
+#[derive(Copy, Clone, Debug, PartialEq, Eq)]
+pub struct BlasTriangleGeometrySizeDescriptor {
+    /// Format of vertex positions (typically [`VertexFormat::Float32x3`]).
+    pub vertex_format: VertexFormat,
+    /// Maximum number of vertices in this geometry.
+    pub vertex_count: u32,
+    /// Optional index buffer element format (`None` for non-indexed triangles).
+    pub index_format: Option<IndexFormat>,
+    /// Optional maximum index count (`None` for non-indexed triangles).
+    pub index_count: Option<u32>,
+    /// Per-geometry ray tracing flags.
+    pub flags: AccelerationStructureGeometryFlags,
+}
+
+/// Descriptor for creating a bottom-level acceleration structure ([`crate::Blas`]).
+#[derive(Clone, Debug)]
+pub struct BlasDescriptor<'a> {
+    /// Optional debug label.
+    pub label: Option<&'a str>,
+    /// Build flags controlling speed/memory/updateability.
+    pub flags: AccelerationStructureFlags,
+    /// Triangle geometry size descriptors used to pre-allocate GPU storage.
+    pub geometries: &'a [BlasTriangleGeometrySizeDescriptor],
+}
+
+/// Concrete triangle vertex/index buffers supplied when building a [`crate::Blas`].
+#[derive(Clone)]
+pub struct BlasTriangleGeometry<'a> {
+    /// Vertex buffer containing triangle positions.
+    pub vertex_buffer: &'a crate::Buffer,
+    /// Byte offset into `vertex_buffer`.
+    pub vertex_offset: u64,
+    /// Byte stride between consecutive vertices (at least 12 bytes for `Float32x3`).
+    pub vertex_stride: u64,
+    /// Vertex position attribute format.
+    pub vertex_format: VertexFormat,
+    /// Number of vertices.
+    pub vertex_count: u32,
+    /// Optional index buffer.
+    pub index_buffer: Option<&'a crate::Buffer>,
+    /// Byte offset into `index_buffer`.
+    pub index_offset: u64,
+    /// Index element format (`Uint16` or `Uint32`).
+    pub index_format: Option<IndexFormat>,
+    /// Number of indices (must be a multiple of 3 when indexed).
+    pub index_count: Option<u32>,
+    /// Per-geometry ray tracing flags.
+    pub flags: AccelerationStructureGeometryFlags,
+}
+
+/// Descriptor for creating a top-level acceleration structure ([`crate::Tlas`]).
+#[derive(Clone, Debug)]
+pub struct TlasDescriptor<'a> {
+    /// Optional debug label.
+    pub label: Option<&'a str>,
+    /// Maximum number of BLAS instances this TLAS can hold.
+    pub max_instances: u32,
+    /// Build flags controlling speed/memory/updateability.
+    pub flags: AccelerationStructureFlags,
+}
+
+/// Single BLAS instance placed inside a top-level acceleration structure ([`crate::Tlas`]).
+#[derive(Clone)]
+pub struct TlasInstance<'a> {
+    /// Bottom-level acceleration structure referenced by this instance.
+    pub blas: &'a crate::Blas,
+    /// 3×4 row-major affine transform (`[r0c0, r0c1, r0c2, tx, r1c0, r1c1, r1c2, ty, r2c0, r2c1,
+    /// r2c2, tz]`).
+    pub transform: [f32; 12],
+    /// 24-bit user-defined instance ID accessible in shaders.
+    pub custom_index: u32,
+    /// 8-bit ray visibility mask (`0xff` matches all rays).
+    pub mask: u8,
+    /// Whether this instance is forced opaque.
+    pub opaque: bool,
+}
+
+impl<'a> TlasInstance<'a> {
+    /// Identity 3×4 row-major affine transform matrix.
+    pub const IDENTITY_TRANSFORM: [f32; 12] = [
+        1.0, 0.0, 0.0, 0.0, // row 0
+        0.0, 1.0, 0.0, 0.0, // row 1
+        0.0, 0.0, 1.0, 0.0, // row 2
+    ];
+
+    /// Creates an opaque, all-mask (`0xff`) instance of `blas` with `transform`.
+    pub fn new(blas: &'a crate::Blas, transform: [f32; 12]) -> TlasInstance<'a> {
+        TlasInstance {
+            blas,
+            transform,
+            custom_index: 0,
+            mask: 0xff,
+            opaque: true,
+        }
+    }
+}
+
+/// Data layout inside a linear buffer when copying to or from a texture.
+#[derive(Copy, Clone, Debug, Default, PartialEq, Eq)]
+pub struct TexelCopyBufferLayout {
+    /// Byte offset from the beginning of the buffer.
+    pub offset: u64,
+    /// Bytes per row of texels (`None` for single-row copies).
+    pub bytes_per_row: Option<u32>,
+    /// Number of rows per 2D image slice (`None` for single-slice copies).
+    pub rows_per_image: Option<u32>,
+}
+
+/// Source or destination texture subresource for copy commands.
+#[derive(Clone)]
+pub struct TexelCopyTextureInfo<'a> {
+    /// Target texture.
+    pub texture: &'a crate::Texture,
+    /// Mip level index.
+    pub mip_level: u32,
+    /// Texel origin offset.
+    pub origin: Origin3d,
+    /// Texture aspect.
+    pub aspect: TextureAspect,
+}
+
+/// Source or destination buffer for texture-buffer copy commands.
+#[derive(Clone)]
+pub struct TexelCopyBufferInfo<'a> {
+    /// Target buffer.
+    pub buffer: &'a crate::Buffer,
+    /// Byte layout of rows and slices inside `buffer`.
+    pub layout: TexelCopyBufferLayout,
+}
+
+// ---------------------------------------------------------------------------
+// Surface Types (window-agnostic raw handles)
+// ---------------------------------------------------------------------------
+
+/// Platform-native raw window/layer handle used to create a [`crate::Surface`].
+///
+/// Decouples `gpu` from any specific windowing library (`window` or custom hosts).
+#[derive(Copy, Clone, Debug)]
+pub enum SurfaceTarget {
+    /// macOS / iOS `CAMetalLayer*` pointer.
+    MetalLayer(*mut u8),
+    /// macOS `NSWindow*` and `NSView*` pointers (will attach/query a `CAMetalLayer`).
+    AppKit {
+        /// Pointer to `NSWindow`.
+        ns_window: *mut u8,
+        /// Pointer to `NSView`.
+        ns_view: *mut u8,
+    },
+    /// Linux Wayland `wl_display*` and `wl_surface*`.
+    Wayland {
+        /// Pointer to `wl_display`.
+        display: *mut u8,
+        /// Pointer to `wl_surface`.
+        surface: *mut u8,
+    },
+    /// Linux X11 `Display*` and `Window` XID.
+    Xlib {
+        /// Pointer to X11 `Display`.
+        display: *mut u8,
+        /// X11 `Window` ID.
+        window: u64,
+    },
+    /// Windows `HINSTANCE` and `HWND`.
+    Win32 {
+        /// Module instance handle.
+        hinstance: *mut u8,
+        /// Window handle (`HWND`).
+        hwnd: *mut u8,
+    },
+    /// Browser HTML `<canvas>` handle ID (`js-wasm32`).
+    WebCanvas(u32),
+}
+
+/// Configuration for presenting frames to a [`crate::Surface`].
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct SurfaceConfiguration {
+    /// Allowed usages for acquired surface textures (typically
+    /// `TextureUsages::RENDER_ATTACHMENT`).
+    pub usage: TextureUsages,
+    /// Pixel format of the swapchain textures.
+    pub format: TextureFormat,
+    /// Drawable width in physical pixels.
+    pub width: u32,
+    /// Drawable height in physical pixels.
+    pub height: u32,
+    /// Presentation synchronization mode.
+    pub present_mode: PresentMode,
+    /// Window manager alpha compositing mode.
+    pub alpha_mode: CompositeAlphaMode,
+}
+
+/// Capabilities reported by a [`crate::Surface`] for a given [`crate::Adapter`].
+#[derive(Clone, Debug)]
+pub struct SurfaceCapabilities {
+    /// Supported swapchain pixel formats (first entry is preferred).
+    pub formats: Vec<TextureFormat>,
+    /// Supported presentation modes.
+    pub present_modes: Vec<PresentMode>,
+    /// Supported alpha compositing modes.
+    pub alpha_modes: Vec<CompositeAlphaMode>,
+}
+
+/// Resource bound into a [`crate::BindGroup`] slot.
+#[derive(Clone)]
+pub enum BindingResource<'a> {
+    /// Buffer binding with byte offset and optional size (`None` = to end of buffer).
+    Buffer {
+        /// Bound buffer.
+        buffer: &'a crate::Buffer,
+        /// Starting byte offset.
+        offset: u64,
+        /// Optional byte size (`None` binds the remainder of the buffer).
+        size: Option<u64>,
+    },
+    /// Sampled or storage texture view binding.
+    TextureView(&'a crate::TextureView),
+    /// Sampler binding.
+    Sampler(&'a crate::Sampler),
+    /// Bindless array of texture views.
+    TextureViewArray(&'a [&'a crate::TextureView]),
+    /// Bindless array of buffers.
+    BufferArray(&'a [&'a crate::Buffer]),
+    /// Top-level ray tracing acceleration structure ([`crate::Tlas`]).
+    AccelerationStructure(&'a crate::Tlas),
+}
+
+/// Single resource binding entry in a [`BindGroupDescriptor`].
+#[derive(Clone)]
+pub struct BindGroupEntry<'a> {
+    /// Binding slot index matching [`BindGroupLayoutEntry::binding`].
+    pub binding: u32,
+    /// Concrete GPU resource bound at this slot.
+    pub resource: BindingResource<'a>,
+}
+
+/// Descriptor for creating a [`crate::BindGroup`].
+#[derive(Clone)]
+pub struct BindGroupDescriptor<'a> {
+    /// Optional debug label.
+    pub label: Option<&'a str>,
+    /// Layout that this bind group conforms to.
+    pub layout: &'a crate::BindGroupLayout,
+    /// Bound resource entries.
+    pub entries: &'a [BindGroupEntry<'a>],
+}

@@ -1,0 +1,938 @@
+//! WGSL AST -> Microsoft HLSL (Shader Model 5.1) backend for Direct3D 12.
+
+use std::{collections::HashMap, fmt::Write};
+
+use crate::{
+    error::GpuResult,
+    shader::parser::{
+        AddressSpace, Attr, Expr, FuncDecl, GlobalVar, Module, ShaderStage, Stmt, StructDecl,
+        TypeArg, TypeExpr, parse_u32_lit,
+    },
+};
+
+/// Translates a parsed WGSL [`Module`] into Microsoft HLSL (Shader Model 5.1).
+pub(crate) fn emit_hlsl(module: &Module) -> GpuResult<String> {
+    let mut out = String::new();
+    out.push_str("// Generated from WGSL by fero-gpu (HLSL SM 5.1)\n\n");
+
+    // Identify vertex input structs (uses TEXCOORD<N> semantic) vs fragment output structs
+    // (uses SV_Target<N> semantic).
+    let mut frag_out_structs: Vec<String> = Vec::new();
+    for f in module.functions.iter() {
+        if f.stage == ShaderStage::Fragment {
+            if let Some(ref rt) = f.ret_ty {
+                if is_struct_name(&rt.name, &module.structs) {
+                    frag_out_structs.push(rt.name.clone());
+                }
+            }
+        }
+    }
+
+    // Type aliases
+    for a in module.aliases.iter() {
+        let _ = writeln!(out, "typedef {} {};", hlsl_type(&a.ty), a.name);
+    }
+    if !module.aliases.is_empty() {
+        out.push('\n');
+    }
+
+    // Struct definitions
+    for st in module.structs.iter() {
+        let is_fout = frag_out_structs.iter().any(|n| n == &st.name);
+        emit_struct(&mut out, st, is_fout);
+        out.push('\n');
+    }
+
+    // Module-level constants
+    for c in module.consts.iter() {
+        out.push_str("static const ");
+        if let Some(ref ty) = c.ty {
+            out.push_str(&hlsl_type(ty));
+        } else {
+            out.push_str("float");
+        }
+        out.push(' ');
+        out.push_str(&c.name);
+        out.push_str(" = ");
+        out.push_str(&emit_expr(&c.value, module));
+        out.push_str(";\n");
+    }
+    if !module.consts.is_empty() {
+        out.push('\n');
+    }
+
+    // Module-level resources & workgroup shared memory
+    for g in module.globals.iter() {
+        emit_global(&mut out, g);
+    }
+    if !module.globals.is_empty() {
+        out.push('\n');
+    }
+
+    // Helper functions & shader entry points
+    for f in module.functions.iter() {
+        emit_func(&mut out, f, module);
+        out.push('\n');
+    }
+
+    Ok(out)
+}
+
+fn emit_struct(out: &mut String, st: &StructDecl, is_frag_output: bool) {
+    let _ = writeln!(out, "struct {} {{", st.name);
+    for field in st.fields.iter() {
+        out.push_str("    ");
+        if has_flat_interpolate(&field.attrs) {
+            out.push_str("nointerpolation ");
+        }
+        out.push_str(&hlsl_type(&field.ty));
+        out.push(' ');
+        out.push_str(&field.name);
+        if let Some(b) = get_builtin(&field.attrs) {
+            let _ = write!(out, " : {}", map_builtin_semantic(b));
+        } else if let Some(loc) = get_location(&field.attrs) {
+            if is_frag_output {
+                let _ = write!(out, " : SV_Target{}", loc);
+            } else {
+                let _ = write!(out, " : TEXCOORD{}", loc);
+            }
+        }
+        out.push_str(";\n");
+    }
+    out.push_str("};\n");
+}
+
+fn emit_global(out: &mut String, g: &GlobalVar) {
+    if g.space == AddressSpace::Workgroup {
+        if g.ty.name == "array" && g.ty.generics.len() == 2 {
+            if let (TypeArg::Type(ref elem), TypeArg::Int(n)) =
+                (&g.ty.generics[0], &g.ty.generics[1])
+            {
+                let _ = writeln!(out, "groupshared {} {}[{}];", hlsl_type(elem), g.name, n);
+                return;
+            }
+        }
+        let _ = writeln!(out, "groupshared {} {};", hlsl_type(&g.ty), g.name);
+        return;
+    }
+
+    let group = get_attr_u32(&g.attrs, "group").unwrap_or(0);
+    let Some(binding) = get_attr_u32(&g.attrs, "binding") else {
+        return;
+    };
+
+    if g.ty.name == "binding_array"
+        || (g.ty.name == "array"
+            && matches!(
+                g.ty.generics.first(),
+                Some(TypeArg::Type(t)) if t.name.starts_with("texture_")
+            ))
+    {
+        let count_str = match g.ty.generics.get(1) {
+            Some(TypeArg::Int(n)) => format!("[{}]", n),
+            _ => "[]".to_string(),
+        };
+        let _ = writeln!(
+            out,
+            "Texture2D<float4> {}{} : register(t{}, space{});",
+            g.name, count_str, binding, group
+        );
+        return;
+    }
+    if g.ty.name == "acceleration_structure" {
+        let _ = writeln!(
+            out,
+            "RaytracingAccelerationStructure {} : register(t{}, space{});",
+            g.name, binding, group
+        );
+        return;
+    }
+    if g.ty.name == "texture_2d" {
+        let elem = match g.ty.generics.first() {
+            Some(TypeArg::Type(t)) => hlsl_type(t),
+            _ => "float".to_string(),
+        };
+        let _ = writeln!(
+            out,
+            "Texture2D<{}4> {} : register(t{}, space{});",
+            elem, g.name, binding, group
+        );
+        return;
+    }
+    if g.ty.name == "texture_cube" {
+        let elem = match g.ty.generics.first() {
+            Some(TypeArg::Type(t)) => hlsl_type(t),
+            _ => "float".to_string(),
+        };
+        let _ = writeln!(
+            out,
+            "TextureCube<{}4> {} : register(t{}, space{});",
+            elem, g.name, binding, group
+        );
+        return;
+    }
+    if g.ty.name == "texture_2d_array" {
+        let elem = match g.ty.generics.first() {
+            Some(TypeArg::Type(t)) => hlsl_type(t),
+            _ => "float".to_string(),
+        };
+        let _ = writeln!(
+            out,
+            "Texture2DArray<{}4> {} : register(t{}, space{});",
+            elem, g.name, binding, group
+        );
+        return;
+    }
+    if g.ty.name == "texture_storage_2d" {
+        let _ = writeln!(
+            out,
+            "RWTexture2D<float4> {} : register(u{}, space{});",
+            g.name, binding, group
+        );
+        return;
+    }
+    if g.ty.name == "texture_depth_2d" {
+        let _ = writeln!(
+            out,
+            "Texture2D<float> {} : register(t{}, space{});",
+            g.name, binding, group
+        );
+        return;
+    }
+    if g.ty.name == "sampler_comparison" {
+        let _ = writeln!(
+            out,
+            "SamplerComparisonState {} : register(s{}, space{});",
+            g.name, binding, group
+        );
+        return;
+    }
+    if g.ty.name == "sampler" {
+        let _ = writeln!(
+            out,
+            "SamplerState {} : register(s{}, space{});",
+            g.name, binding, group
+        );
+        return;
+    }
+
+    match g.space {
+        AddressSpace::Uniform => {
+            let _ = writeln!(
+                out,
+                "cbuffer __cb_{} : register(b{}, space{}) {{\n    {} {};\n}};",
+                g.name,
+                binding,
+                group,
+                hlsl_type(&g.ty),
+                g.name
+            );
+        }
+        AddressSpace::StorageRead => {
+            let elem = if g.ty.name == "array" {
+                match g.ty.generics.first() {
+                    Some(TypeArg::Type(t)) => hlsl_type(t),
+                    _ => "float".to_string(),
+                }
+            } else {
+                hlsl_type(&g.ty)
+            };
+            let _ = writeln!(
+                out,
+                "StructuredBuffer<{}> {} : register(t{}, space{});",
+                elem, g.name, binding, group
+            );
+        }
+        AddressSpace::StorageReadWrite => {
+            let elem = if g.ty.name == "array" {
+                match g.ty.generics.first() {
+                    Some(TypeArg::Type(t)) => hlsl_type(t),
+                    _ => "float".to_string(),
+                }
+            } else {
+                hlsl_type(&g.ty)
+            };
+            let _ = writeln!(
+                out,
+                "RWStructuredBuffer<{}> {} : register(u{}, space{});",
+                elem, g.name, binding, group
+            );
+        }
+        _ => {}
+    }
+}
+
+fn emit_func(out: &mut String, f: &FuncDecl, module: &Module) {
+    if f.stage == ShaderStage::Compute {
+        let _ = writeln!(
+            out,
+            "[numthreads({}, {}, {})]",
+            f.workgroup_size[0].max(1),
+            f.workgroup_size[1].max(1),
+            f.workgroup_size[2].max(1)
+        );
+    }
+
+    if let Some(ref rt) = f.ret_ty {
+        out.push_str(&hlsl_type(rt));
+    } else {
+        out.push_str("void");
+    }
+    out.push(' ');
+    out.push_str(&f.name);
+    out.push('(');
+
+    let mut params = Vec::new();
+    for p in f.params.iter() {
+        let mut s = String::new();
+        if has_flat_interpolate(&p.attrs) {
+            s.push_str("nointerpolation ");
+        }
+        s.push_str(&hlsl_type(&p.ty));
+        s.push(' ');
+        s.push_str(&p.name);
+        if let Some(b) = get_builtin(&p.attrs) {
+            let _ = write!(s, " : {}", map_builtin_semantic(b));
+        } else if (f.stage == ShaderStage::Vertex || f.stage == ShaderStage::Fragment)
+            && !is_struct_name(&p.ty.name, &module.structs)
+        {
+            if let Some(loc) = get_location(&p.attrs) {
+                let _ = write!(s, " : TEXCOORD{}", loc);
+            }
+        }
+        params.push(s);
+    }
+    out.push_str(&params.join(", "));
+    out.push(')');
+
+    if let Some(b) = get_builtin(&f.ret_attrs) {
+        let _ = write!(out, " : {}", map_builtin_semantic(b));
+    } else if f.stage == ShaderStage::Fragment {
+        if let Some(ref rt) = f.ret_ty {
+            if !is_struct_name(&rt.name, &module.structs) {
+                let loc = get_location(&f.ret_attrs).unwrap_or(0);
+                let _ = write!(out, " : SV_Target{}", loc);
+            }
+        }
+    }
+
+    out.push_str(" {\n");
+    let mut env: HashMap<String, String> = HashMap::new();
+    for c in module.consts.iter() {
+        let t = match c.ty {
+            Some(ref ty) => hlsl_type(ty),
+            None => infer_hlsl_type(Some(&c.value), module, &env),
+        };
+        env.insert(c.name.clone(), t);
+    }
+    for g in module.globals.iter() {
+        if g.ty.name == "array" {
+            let elem = match g.ty.generics.first() {
+                Some(TypeArg::Type(t)) => hlsl_type(t),
+                _ => "float".to_string(),
+            };
+            env.insert(g.name.clone(), format!("array:{}", elem));
+        } else {
+            env.insert(g.name.clone(), hlsl_type(&g.ty));
+        }
+    }
+    for p in f.params.iter() {
+        env.insert(p.name.clone(), hlsl_type(&p.ty));
+    }
+    for stmt in f.body.iter() {
+        emit_stmt(out, stmt, 1, module, &mut env);
+    }
+    out.push_str("}\n");
+}
+
+fn emit_stmt(
+    out: &mut String,
+    stmt: &Stmt,
+    indent: usize,
+    module: &Module,
+    env: &mut HashMap<String, String>,
+) {
+    let pad = "    ".repeat(indent);
+    match stmt {
+        Stmt::Var {
+            is_let,
+            name,
+            ty,
+            init,
+        } => {
+            out.push_str(&pad);
+            // Special case: local fixed array declaration `let arr = array<vec2<f32>, 3>(...)`
+            if let Some(Expr::Call { callee, args }) = init {
+                if callee.name == "array" && callee.generics.len() == 2 {
+                    if let (TypeArg::Type(ref elem), TypeArg::Int(n)) =
+                        (&callee.generics[0], &callee.generics[1])
+                    {
+                        if *is_let {
+                            out.push_str("const ");
+                        }
+                        let elem_hlsl = hlsl_type(elem);
+                        env.insert(name.clone(), format!("array:{}", elem_hlsl));
+                        let rendered: Vec<String> =
+                            args.iter().map(|a| emit_expr(a, module)).collect();
+                        let _ = writeln!(
+                            out,
+                            "{} {}[{}] = {{ {} }};",
+                            elem_hlsl,
+                            name,
+                            n,
+                            rendered.join(", ")
+                        );
+                        return;
+                    }
+                }
+            }
+            if *is_let {
+                out.push_str("const ");
+            }
+            let ty_str = match ty {
+                Some(t) => hlsl_type(t),
+                None => infer_hlsl_type(init.as_ref(), module, env),
+            };
+            env.insert(name.clone(), ty_str.clone());
+            out.push_str(&ty_str);
+            out.push(' ');
+            out.push_str(name);
+            if let Some(expr) = init {
+                out.push_str(" = ");
+                out.push_str(&emit_expr(expr, module));
+            } else {
+                let _ = write!(out, " = ({})0", ty_str);
+            }
+            out.push_str(";\n");
+        }
+        Stmt::Assign { target, op, value } => {
+            out.push_str(&pad);
+            out.push_str(&emit_expr(target, module));
+            out.push(' ');
+            out.push_str(op);
+            out.push(' ');
+            out.push_str(&emit_expr(value, module));
+            out.push_str(";\n");
+        }
+        Stmt::Return(expr) => {
+            out.push_str(&pad);
+            if let Some(e) = expr {
+                out.push_str("return ");
+                out.push_str(&emit_expr(e, module));
+                out.push_str(";\n");
+            } else {
+                out.push_str("return;\n");
+            }
+        }
+        Stmt::If {
+            cond,
+            then_body,
+            else_body,
+        } => {
+            out.push_str(&pad);
+            out.push_str("if (");
+            out.push_str(&emit_expr(cond, module));
+            out.push_str(") {\n");
+            let mut then_env = env.clone();
+            for s in then_body.iter() {
+                emit_stmt(out, s, indent + 1, module, &mut then_env);
+            }
+            out.push_str(&pad);
+            out.push('}');
+            if let Some(eb) = else_body {
+                out.push_str(" else {\n");
+                let mut else_env = env.clone();
+                for s in eb.iter() {
+                    emit_stmt(out, s, indent + 1, module, &mut else_env);
+                }
+                out.push_str(&pad);
+                out.push('}');
+            }
+            out.push('\n');
+        }
+        Stmt::Switch { selector, cases } => {
+            out.push_str(&pad);
+            out.push_str("switch (");
+            out.push_str(&emit_expr(selector, module));
+            out.push_str(") {\n");
+            let cpad = "    ".repeat(indent + 1);
+            for c in cases.iter() {
+                for sel_e in c.selectors.iter() {
+                    out.push_str(&cpad);
+                    out.push_str("case ");
+                    out.push_str(&emit_expr(sel_e, module));
+                    out.push_str(":\n");
+                }
+                if c.is_default {
+                    out.push_str(&cpad);
+                    out.push_str("default:\n");
+                }
+                out.push_str(&cpad);
+                out.push_str("{\n");
+                let mut case_env = env.clone();
+                for s in c.body.iter() {
+                    emit_stmt(out, s, indent + 2, module, &mut case_env);
+                }
+                out.push_str(&cpad);
+                out.push_str("    break;\n");
+                out.push_str(&cpad);
+                out.push_str("}\n");
+            }
+            out.push_str(&pad);
+            out.push_str("}\n");
+        }
+        Stmt::Loop { body } => {
+            out.push_str(&pad);
+            out.push_str("while (true) {\n");
+            let mut loop_env = env.clone();
+            for s in body.iter() {
+                emit_stmt(out, s, indent + 1, module, &mut loop_env);
+            }
+            out.push_str(&pad);
+            out.push_str("}\n");
+        }
+        Stmt::While { cond, body } => {
+            out.push_str(&pad);
+            out.push_str("while (");
+            out.push_str(&emit_expr(cond, module));
+            out.push_str(") {\n");
+            let mut loop_env = env.clone();
+            for s in body.iter() {
+                emit_stmt(out, s, indent + 1, module, &mut loop_env);
+            }
+            out.push_str(&pad);
+            out.push_str("}\n");
+        }
+        Stmt::For {
+            init,
+            cond,
+            update,
+            body,
+        } => {
+            out.push_str(&pad);
+            out.push_str("for (");
+            let mut for_env = env.clone();
+            if let Some(i) = init {
+                out.push_str(&emit_inline_stmt(i, module, &mut for_env));
+            }
+            out.push_str("; ");
+            if let Some(c) = cond {
+                out.push_str(&emit_expr(c, module));
+            }
+            out.push_str("; ");
+            if let Some(u) = update {
+                out.push_str(&emit_inline_stmt(u, module, &mut for_env));
+            }
+            out.push_str(") {\n");
+            for s in body.iter() {
+                emit_stmt(out, s, indent + 1, module, &mut for_env);
+            }
+            out.push_str(&pad);
+            out.push_str("}\n");
+        }
+        Stmt::Break => {
+            out.push_str(&pad);
+            out.push_str("break;\n");
+        }
+        Stmt::Continue => {
+            out.push_str(&pad);
+            out.push_str("continue;\n");
+        }
+        Stmt::Discard => {
+            out.push_str(&pad);
+            out.push_str("discard;\n");
+        }
+        Stmt::Expr(e) => {
+            out.push_str(&pad);
+            out.push_str(&emit_expr(e, module));
+            out.push_str(";\n");
+        }
+    }
+}
+
+fn emit_inline_stmt(stmt: &Stmt, module: &Module, env: &mut HashMap<String, String>) -> String {
+    match stmt {
+        Stmt::Var { name, ty, init, .. } => {
+            let t = match ty {
+                Some(t) => hlsl_type(t),
+                None => infer_hlsl_type(init.as_ref(), module, env),
+            };
+            env.insert(name.clone(), t.clone());
+            match init {
+                Some(e) => format!("{} {} = {}", t, name, emit_expr(e, module)),
+                None => format!("{} {}", t, name),
+            }
+        }
+        Stmt::Assign { target, op, value } => {
+            format!(
+                "{} {} {}",
+                emit_expr(target, module),
+                op,
+                emit_expr(value, module)
+            )
+        }
+        Stmt::Expr(e) => emit_expr(e, module),
+        _ => String::new(),
+    }
+}
+
+fn hlsl_vec_scalar(ty: &str) -> &str {
+    if ty.starts_with("uint") {
+        "uint"
+    } else if ty.starts_with("int") {
+        "int"
+    } else if ty.starts_with("half") {
+        "half"
+    } else if ty.starts_with("bool") {
+        "bool"
+    } else {
+        "float"
+    }
+}
+
+fn hlsl_is_scalar(ty: &str) -> bool {
+    matches!(ty, "float" | "half" | "int" | "uint" | "bool")
+}
+
+fn infer_hlsl_type(expr: Option<&Expr>, module: &Module, env: &HashMap<String, String>) -> String {
+    let Some(e) = expr else {
+        return "float".to_string();
+    };
+    match e {
+        Expr::Ident(name) => env
+            .get(name)
+            .cloned()
+            .unwrap_or_else(|| "float".to_string()),
+        Expr::IntLit(s) => {
+            if s.ends_with('u') {
+                "uint".to_string()
+            } else {
+                "int".to_string()
+            }
+        }
+        Expr::FloatLit(_) => "float".to_string(),
+        Expr::BoolLit(_) => "bool".to_string(),
+        Expr::Unary { op, expr } => {
+            if op == "!" {
+                "bool".to_string()
+            } else {
+                infer_hlsl_type(Some(expr.as_ref()), module, env)
+            }
+        }
+        Expr::Index { base, .. } => {
+            let bty = infer_hlsl_type(Some(base.as_ref()), module, env);
+            if let Some(elem) = bty.strip_prefix("array:") {
+                elem.to_string()
+            } else {
+                hlsl_vec_scalar(&bty).to_string()
+            }
+        }
+        Expr::Field { base, field } => {
+            let bty = infer_hlsl_type(Some(base.as_ref()), module, env);
+            if let Some(st) = module.structs.iter().find(|s| s.name == bty) {
+                if let Some(f) = st.fields.iter().find(|f| &f.name == field) {
+                    return hlsl_type(&f.ty);
+                }
+            }
+            let scalar = hlsl_vec_scalar(&bty);
+            match field.len() {
+                1 => scalar.to_string(),
+                2..=4 => format!("{}{}", scalar, field.len()),
+                _ => "float".to_string(),
+            }
+        }
+        Expr::Call { callee, args } => {
+            if callee.name == "textureSample" || callee.name == "textureLoad" {
+                "float4".to_string()
+            } else if callee.name == "textureSampleCompare"
+                || callee.name == "dot"
+                || callee.name == "length"
+            {
+                "float".to_string()
+            } else if callee.name == "textureDimensions" {
+                "uint2".to_string()
+            } else if callee.name == "select" && args.len() == 3 {
+                infer_hlsl_type(args.first(), module, env)
+            } else if matches!(
+                callee.name.as_str(),
+                "sin" | "cos" | "sqrt" | "abs" | "min" | "max" | "clamp" | "mix" | "fract"
+                    | "normalize" | "inverseSqrt" | "floor" | "ceil" | "round" | "pow"
+            ) {
+                infer_hlsl_type(args.first(), module, env)
+            } else if is_struct_name(&callee.name, &module.structs) {
+                callee.name.clone()
+            } else if let Some(f) = module.functions.iter().find(|f| f.name == callee.name) {
+                match f.ret_ty {
+                    Some(ref rt) => hlsl_type(rt),
+                    None => "float".to_string(),
+                }
+            } else {
+                hlsl_type(callee)
+            }
+        }
+        Expr::Binary { lhs, rhs, op } => {
+            if matches!(op.as_str(), "==" | "!=" | "<" | "<=" | ">" | ">=" | "&&" | "||") {
+                "bool".to_string()
+            } else {
+                let lt = infer_hlsl_type(Some(lhs.as_ref()), module, env);
+                let rt = infer_hlsl_type(Some(rhs.as_ref()), module, env);
+                if op == "*" && lt.contains('x') {
+                    rt
+                } else if hlsl_is_scalar(&lt) && !hlsl_is_scalar(&rt) {
+                    rt
+                } else {
+                    lt
+                }
+            }
+        }
+    }
+}
+
+fn expr_is_matrix(expr: &Expr, module: &Module) -> bool {
+    match expr {
+        Expr::Ident(name) => module
+            .globals
+            .iter()
+            .any(|g| &g.name == name && is_matrix_type(&g.ty)),
+        Expr::Field { base, field } => {
+            if let Expr::Ident(ref gname) = **base {
+                if let Some(g) = module.globals.iter().find(|x| &x.name == gname) {
+                    if let Some(st) = module.structs.iter().find(|s| s.name == g.ty.name) {
+                        return st
+                            .fields
+                            .iter()
+                            .any(|f| &f.name == field && is_matrix_type(&f.ty));
+                    }
+                }
+            }
+            false
+        }
+        _ => false,
+    }
+}
+
+fn is_matrix_type(ty: &TypeExpr) -> bool {
+    matches!(
+        ty.name.as_str(),
+        "mat2x2" | "mat2x2f" | "mat3x3" | "mat3x3f" | "mat4x4" | "mat4x4f"
+    )
+}
+
+fn emit_expr(expr: &Expr, module: &Module) -> String {
+    match expr {
+        Expr::Ident(s) => s.clone(),
+        Expr::IntLit(s) => s
+            .strip_suffix('i')
+            .map_or_else(|| s.clone(), |v| v.to_string()),
+        Expr::FloatLit(s) => s.clone(),
+        Expr::BoolLit(b) => if *b { "true" } else { "false" }.to_string(),
+        Expr::Unary { op, expr } => format!("({}{})", op, emit_expr(expr, module)),
+        Expr::Binary { op, lhs, rhs } => {
+            if op == "*" && expr_is_matrix(lhs, module) {
+                return format!("mul({}, {})", emit_expr(lhs, module), emit_expr(rhs, module));
+            }
+            format!(
+                "({} {} {})",
+                emit_expr(lhs, module),
+                op,
+                emit_expr(rhs, module)
+            )
+        }
+        Expr::Field { base, field } => format!("{}.{}", emit_expr(base, module), field),
+        Expr::Index { base, index } => {
+            format!("{}[{}]", emit_expr(base, module), emit_expr(index, module))
+        }
+        Expr::Call { callee, args } => {
+            let rendered_args: Vec<String> = args.iter().map(|a| emit_expr(a, module)).collect();
+            if callee.name == "workgroupBarrier" && rendered_args.is_empty() {
+                return "GroupMemoryBarrierWithGroupSync()".to_string();
+            }
+            if callee.name == "storageBarrier" && rendered_args.is_empty() {
+                return "AllMemoryBarrierWithGroupSync()".to_string();
+            }
+            // WGSL subgroup operations -> HLSL SM 6.0 Wave Intrinsics
+            if callee.name == "subgroupAdd" && rendered_args.len() == 1 {
+                return format!("WaveActiveSum({})", rendered_args[0]);
+            }
+            if callee.name == "subgroupMin" && rendered_args.len() == 1 {
+                return format!("WaveActiveMin({})", rendered_args[0]);
+            }
+            if callee.name == "subgroupMax" && rendered_args.len() == 1 {
+                return format!("WaveActiveMax({})", rendered_args[0]);
+            }
+            if callee.name == "subgroupExclusiveAdd" && rendered_args.len() == 1 {
+                return format!("WavePrefixSum({})", rendered_args[0]);
+            }
+            if callee.name == "subgroupInclusiveAdd" && rendered_args.len() == 1 {
+                return format!(
+                    "(WavePrefixSum({}) + ({}))",
+                    rendered_args[0], rendered_args[0]
+                );
+            }
+            if (callee.name == "subgroupBroadcast" || callee.name == "subgroupShuffle")
+                && rendered_args.len() == 2
+            {
+                return format!("WaveReadLaneAt({}, {})", rendered_args[0], rendered_args[1]);
+            }
+            if callee.name == "subgroupAll" && rendered_args.len() == 1 {
+                return format!("WaveActiveAllTrue({})", rendered_args[0]);
+            }
+            if callee.name == "subgroupAny" && rendered_args.len() == 1 {
+                return format!("WaveActiveAnyTrue({})", rendered_args[0]);
+            }
+            if callee.name == "subgroupElect" && rendered_args.is_empty() {
+                return "WaveIsFirstLane()".to_string();
+            }
+            if callee.name == "subgroupBallot" && rendered_args.len() == 1 {
+                return format!("WaveActiveBallot({})", rendered_args[0]);
+            }
+            if callee.name == "atomicAdd" && rendered_args.len() == 2 {
+                return format!(
+                    "InterlockedAdd({}, {})",
+                    rendered_args[0], rendered_args[1]
+                );
+            }
+            if callee.name == "textureSample" && rendered_args.len() == 3 {
+                return format!(
+                    "{}.Sample({}, {})",
+                    rendered_args[0], rendered_args[1], rendered_args[2]
+                );
+            }
+            if callee.name == "textureSampleCompare" && rendered_args.len() == 4 {
+                return format!(
+                    "{}.SampleCmpLevelZero({}, {}, {})",
+                    rendered_args[0], rendered_args[1], rendered_args[2], rendered_args[3]
+                );
+            }
+            if callee.name == "textureStore" && rendered_args.len() == 3 {
+                return format!(
+                    "{}[uint2({})] = {}",
+                    rendered_args[0], rendered_args[1], rendered_args[2]
+                );
+            }
+            if callee.name == "textureLoad" && rendered_args.len() >= 2 {
+                let lod = if rendered_args.len() >= 3 {
+                    rendered_args[2].as_str()
+                } else {
+                    "0"
+                };
+                return format!(
+                    "{}.Load(int3(int2({}), {}))",
+                    rendered_args[0], rendered_args[1], lod
+                );
+            }
+            if callee.name == "select" && rendered_args.len() == 3 {
+                return format!(
+                    "(({}) ? ({}) : ({}))",
+                    rendered_args[2], rendered_args[1], rendered_args[0]
+                );
+            }
+            if is_struct_name(&callee.name, &module.structs) {
+                return format!("({}){{ {} }}", callee.name, rendered_args.join(", "));
+            }
+            let cname = hlsl_callee_name(callee);
+            format!("{}({})", cname, rendered_args.join(", "))
+        }
+    }
+}
+
+fn hlsl_callee_name(ty: &TypeExpr) -> String {
+    match ty.name.as_str() {
+        "f32" | "i32" | "u32" | "bool" | "vec2" | "vec3" | "vec4" | "vec2f" | "vec3f" | "vec4f"
+        | "vec2u" | "vec3u" | "vec4u" | "vec2i" | "vec3i" | "vec4i" | "mat2x2" | "mat3x3"
+        | "mat4x4" | "mat2x2f" | "mat3x3f" | "mat4x4f" => hlsl_type(ty),
+        "mix" => "lerp".to_string(),
+        "fract" => "frac".to_string(),
+        "inverseSqrt" => "rsqrt".to_string(),
+        _ => ty.name.clone(),
+    }
+}
+
+fn hlsl_type(ty: &TypeExpr) -> String {
+    match ty.name.as_str() {
+        "f32" => "float".to_string(),
+        "f16" => "half".to_string(),
+        "i32" => "int".to_string(),
+        "u32" => "uint".to_string(),
+        "bool" => "bool".to_string(),
+        "vec2f" => "float2".to_string(),
+        "vec3f" => "float3".to_string(),
+        "vec4f" => "float4".to_string(),
+        "vec2u" => "uint2".to_string(),
+        "vec3u" => "uint3".to_string(),
+        "vec4u" => "uint4".to_string(),
+        "vec2i" => "int2".to_string(),
+        "vec3i" => "int3".to_string(),
+        "vec4i" => "int4".to_string(),
+        "mat2x2f" => "float2x2".to_string(),
+        "mat3x3f" => "float3x3".to_string(),
+        "mat4x4f" => "float4x4".to_string(),
+        "vec2" | "vec3" | "vec4" => {
+            let n = &ty.name[3..];
+            let elem = match ty.generics.first() {
+                Some(TypeArg::Type(t)) => hlsl_type(t),
+                _ => "float".to_string(),
+            };
+            format!("{}{}", elem, n)
+        }
+        "mat2x2" => "float2x2".to_string(),
+        "mat3x3" => "float3x3".to_string(),
+        "mat4x4" => "float4x4".to_string(),
+        other => other.to_string(),
+    }
+}
+
+fn map_builtin_semantic(name: &str) -> &str {
+    match name {
+        "position" => "SV_Position",
+        "vertex_index" => "SV_VertexID",
+        "instance_index" => "SV_InstanceID",
+        "front_facing" => "SV_IsFrontFace",
+        "frag_depth" => "SV_Depth",
+        "global_invocation_id" => "SV_DispatchThreadID",
+        "local_invocation_id" => "SV_GroupThreadID",
+        "workgroup_id" => "SV_GroupID",
+        other => other,
+    }
+}
+
+fn get_builtin(attrs: &[Attr]) -> Option<&str> {
+    for a in attrs.iter() {
+        if a.name == "builtin" {
+            return a.args.first().map(|s| s.as_str());
+        }
+    }
+    None
+}
+
+fn get_location(attrs: &[Attr]) -> Option<u32> {
+    get_attr_u32(attrs, "location")
+}
+
+fn get_attr_u32(attrs: &[Attr], name: &str) -> Option<u32> {
+    for a in attrs.iter() {
+        if a.name == name {
+            if let Some(arg) = a.args.first() {
+                return parse_u32_lit(arg);
+            }
+        }
+    }
+    None
+}
+
+fn is_struct_name(name: &str, structs: &[StructDecl]) -> bool {
+    structs.iter().any(|s| s.name == name)
+}
+
+fn has_flat_interpolate(attrs: &[Attr]) -> bool {
+    for a in attrs.iter() {
+        if a.name == "interpolate" {
+            if let Some(arg) = a.args.first() {
+                if arg == "flat" {
+                    return true;
+                }
+            }
+        }
+    }
+    false
+}

@@ -1,0 +1,2832 @@
+//! Native Apple Metal backend using `Metal.framework`, `QuartzCore.framework`, and `libobjc`.
+
+use std::{
+    collections::HashMap,
+    ffi::{CStr, CString},
+    mem::transmute,
+    ptr,
+    sync::{Arc, Mutex},
+};
+
+use crate::{
+    error::{GpuError, GpuResult},
+    hal::{BoundResource, ComputeCmd, RecordedCommand, RenderCmd, VERTEX_BUFFER_SLOT_BASE},
+    types::{
+        AdapterInfo, AddressMode, Backend, Backends, BlasDescriptor, BlendFactor, BlendOperation,
+        BufferDescriptor, BufferUsages, Color, ColorWrites, CompareFunction, CompositeAlphaMode,
+        ComputePipelineDescriptor, DeviceDescriptor, DeviceType, Extent3d, Face, Features,
+        FilterMode, FrontFace, IndexFormat, Limits, LoadOp, Origin3d, PresentMode,
+        PrimitiveTopology, QuerySetDescriptor, QueryType, RenderPipelineDescriptor,
+        RequestAdapterOptions, SamplerDescriptor, ShaderSource, ShaderStages, StencilOperation,
+        StoreOp, SurfaceCapabilities, SurfaceConfiguration, SurfaceTarget, TexelCopyBufferLayout,
+        TextureDescriptor, TextureDimension, TextureFormat, TextureUsages, TextureViewDescriptor,
+        TlasDescriptor, VertexFormat, VertexStepMode,
+    },
+};
+
+// ---------------------------------------------------------------------------
+// Objective-C & Metal FFI declarations
+// ---------------------------------------------------------------------------
+
+type ObjcId = *mut u8;
+type ObjcClass = *mut u8;
+type ObjcSel = *mut u8;
+
+#[link(name = "Metal", kind = "framework")]
+extern "C" {
+    fn MTLCreateSystemDefaultDevice() -> ObjcId;
+}
+
+#[link(name = "QuartzCore", kind = "framework")]
+extern "C" {
+    fn CACurrentMediaTime() -> f64;
+}
+
+#[link(name = "Foundation", kind = "framework")]
+extern "C" {}
+
+#[link(name = "objc")]
+extern "C" {
+    fn objc_getClass(name: *const u8) -> ObjcClass;
+    fn sel_registerName(name: *const u8) -> ObjcSel;
+    fn objc_msgSend();
+}
+
+// ---------------------------------------------------------------------------
+// Metal C structs passed by value
+// ---------------------------------------------------------------------------
+
+#[repr(C)]
+#[derive(Copy, Clone)]
+struct CGSize {
+    width: f64,
+    height: f64,
+}
+
+#[repr(C)]
+#[derive(Copy, Clone)]
+struct MTLAccelerationStructureSizes {
+    acceleration_structure_size: usize,
+    build_scratch_buffer_size: usize,
+    refit_scratch_buffer_size: usize,
+}
+
+#[repr(C)]
+#[derive(Copy, Clone)]
+struct MTLAccelerationStructureInstanceDescriptor {
+    transform: [f32; 12],
+    options: u32,
+    mask: u32,
+    intersection_function_table_offset: u32,
+    acceleration_structure_index: u32,
+}
+
+#[repr(C)]
+#[derive(Copy, Clone)]
+struct MTLClearColor {
+    red: f64,
+    green: f64,
+    blue: f64,
+    alpha: f64,
+}
+
+#[repr(C)]
+#[derive(Copy, Clone)]
+struct MTLOrigin {
+    x: usize,
+    y: usize,
+    z: usize,
+}
+
+#[repr(C)]
+#[derive(Copy, Clone)]
+struct MTLSize {
+    width: usize,
+    height: usize,
+    depth: usize,
+}
+
+#[repr(C)]
+#[derive(Copy, Clone)]
+struct MTLViewport {
+    origin_x: f64,
+    origin_y: f64,
+    width: f64,
+    height: f64,
+    znear: f64,
+    zfar: f64,
+}
+
+#[repr(C)]
+#[derive(Copy, Clone)]
+struct MTLScissorRect {
+    x: usize,
+    y: usize,
+    width: usize,
+    height: usize,
+}
+
+// ---------------------------------------------------------------------------
+// Objective-C messaging helpers
+// ---------------------------------------------------------------------------
+
+#[inline]
+unsafe fn cls(name: &[u8]) -> ObjcClass {
+    objc_getClass(name.as_ptr())
+}
+
+#[inline]
+unsafe fn sel(name: &[u8]) -> ObjcSel {
+    sel_registerName(name.as_ptr())
+}
+
+#[inline]
+unsafe fn msg0_id(obj: ObjcId, s: ObjcSel) -> ObjcId {
+    let f: extern "C" fn(ObjcId, ObjcSel) -> ObjcId = transmute(objc_msgSend as *const u8);
+    f(obj, s)
+}
+
+#[inline]
+unsafe fn msg0_void(obj: ObjcId, s: ObjcSel) {
+    let f: extern "C" fn(ObjcId, ObjcSel) = transmute(objc_msgSend as *const u8);
+    f(obj, s);
+}
+
+#[inline]
+unsafe fn msg0_bool(obj: ObjcId, s: ObjcSel) -> bool {
+    let f: extern "C" fn(ObjcId, ObjcSel) -> u8 = transmute(objc_msgSend as *const u8);
+    f(obj, s) != 0
+}
+
+#[inline]
+unsafe fn msg0_usize(obj: ObjcId, s: ObjcSel) -> usize {
+    let f: extern "C" fn(ObjcId, ObjcSel) -> usize = transmute(objc_msgSend as *const u8);
+    f(obj, s)
+}
+
+#[inline]
+unsafe fn msg0_ptr(obj: ObjcId, s: ObjcSel) -> *mut u8 {
+    let f: extern "C" fn(ObjcId, ObjcSel) -> *mut u8 = transmute(objc_msgSend as *const u8);
+    f(obj, s)
+}
+
+#[inline]
+unsafe fn msg1_id_id(obj: ObjcId, s: ObjcSel, a: ObjcId) -> ObjcId {
+    let f: extern "C" fn(ObjcId, ObjcSel, ObjcId) -> ObjcId = transmute(objc_msgSend as *const u8);
+    f(obj, s, a)
+}
+
+#[inline]
+unsafe fn msg1_id_usize(obj: ObjcId, s: ObjcSel, a: usize) -> ObjcId {
+    let f: extern "C" fn(ObjcId, ObjcSel, usize) -> ObjcId = transmute(objc_msgSend as *const u8);
+    f(obj, s, a)
+}
+
+#[inline]
+unsafe fn msg1_void_id(obj: ObjcId, s: ObjcSel, a: ObjcId) {
+    let f: extern "C" fn(ObjcId, ObjcSel, ObjcId) = transmute(objc_msgSend as *const u8);
+    f(obj, s, a);
+}
+
+#[inline]
+unsafe fn msg1_void_usize(obj: ObjcId, s: ObjcSel, a: usize) {
+    let f: extern "C" fn(ObjcId, ObjcSel, usize) = transmute(objc_msgSend as *const u8);
+    f(obj, s, a);
+}
+
+#[inline]
+unsafe fn msg1_void_bool(obj: ObjcId, s: ObjcSel, a: bool) {
+    let f: extern "C" fn(ObjcId, ObjcSel, u8) = transmute(objc_msgSend as *const u8);
+    f(obj, s, if a { 1 } else { 0 });
+}
+
+#[inline]
+unsafe fn msg1_void_f32(obj: ObjcId, s: ObjcSel, a: f32) {
+    let f: extern "C" fn(ObjcId, ObjcSel, f32) = transmute(objc_msgSend as *const u8);
+    f(obj, s, a);
+}
+
+#[inline]
+unsafe fn msg1_void_f64(obj: ObjcId, s: ObjcSel, a: f64) {
+    let f: extern "C" fn(ObjcId, ObjcSel, f64) = transmute(objc_msgSend as *const u8);
+    f(obj, s, a);
+}
+
+#[inline]
+unsafe fn objc_retain(obj: ObjcId) -> ObjcId {
+    if !obj.is_null() {
+        msg0_id(obj, sel(b"retain\0"))
+    } else {
+        ptr::null_mut()
+    }
+}
+
+#[inline]
+unsafe fn objc_release(obj: ObjcId) {
+    if !obj.is_null() {
+        msg0_void(obj, sel(b"release\0"));
+    }
+}
+
+/// RAII Objective-C `NSAutoreleasePool` guard.
+struct AutoreleasePool {
+    pool: ObjcId,
+}
+
+impl AutoreleasePool {
+    unsafe fn new() -> AutoreleasePool {
+        let p = msg0_id(cls(b"NSAutoreleasePool\0"), sel(b"new\0"));
+        AutoreleasePool { pool: p }
+    }
+}
+
+impl Drop for AutoreleasePool {
+    fn drop(&mut self) {
+        unsafe {
+            if !self.pool.is_null() {
+                msg0_void(self.pool, sel(b"drain\0"));
+            }
+        }
+    }
+}
+
+/// Owned Objective-C reference-counted pointer (automatically releases on drop).
+struct ObjcHandle {
+    ptr: ObjcId,
+}
+
+impl ObjcHandle {
+    /// Takes ownership of an already-retained (`new`/`alloc`/`copy`/`MTLCreate*`) ObjC object.
+    #[inline]
+    fn from_owned(ptr: ObjcId) -> ObjcHandle {
+        ObjcHandle { ptr }
+    }
+
+    /// Retains an autoreleased/borrowed ObjC object.
+    #[inline]
+    unsafe fn retain(ptr: ObjcId) -> ObjcHandle {
+        ObjcHandle {
+            ptr: objc_retain(ptr),
+        }
+    }
+
+    #[inline]
+    fn raw(&self) -> ObjcId {
+        self.ptr
+    }
+}
+
+impl Drop for ObjcHandle {
+    fn drop(&mut self) {
+        unsafe {
+            objc_release(self.ptr);
+        }
+    }
+}
+
+/// Creates an autoreleased `NSString*` from a Fero `&str`.
+unsafe fn ns_string(s: &str) -> ObjcId {
+    let cstr = CString::new(s).unwrap_or_else(|_| CString::new("").unwrap());
+    let f: extern "C" fn(ObjcId, ObjcSel, *const u8) -> ObjcId =
+        transmute(objc_msgSend as *const u8);
+    f(
+        cls(b"NSString\0"),
+        sel(b"stringWithUTF8String:\0"),
+        cstr.as_ptr(),
+    )
+}
+
+/// Converts an `NSString*` to a Fero `String`.
+unsafe fn from_ns_string(ns: ObjcId) -> String {
+    if ns.is_null() {
+        return String::new();
+    }
+    let f: extern "C" fn(ObjcId, ObjcSel) -> *const u8 = transmute(objc_msgSend as *const u8);
+    let cptr = f(ns, sel(b"UTF8String\0"));
+    if cptr.is_null() {
+        return String::new();
+    }
+    CStr::from_ptr(cptr).to_string_lossy().into_owned()
+}
+
+/// Extracts `localizedDescription` from an `NSError*`.
+unsafe fn ns_error_string(err: ObjcId) -> String {
+    if err.is_null() {
+        return "unknown Metal error".to_string();
+    }
+    let desc = msg0_id(err, sel(b"localizedDescription\0"));
+    from_ns_string(desc)
+}
+
+// ---------------------------------------------------------------------------
+// Enum conversions (verified against macOS Metal SDK headers)
+// ---------------------------------------------------------------------------
+
+fn to_mtl_pixel_format(fmt: TextureFormat) -> usize {
+    match fmt {
+        TextureFormat::R8Unorm => 10,
+        TextureFormat::Rg8Unorm => 30,
+        TextureFormat::Rgba8Unorm => 70,
+        TextureFormat::Rgba8UnormSrgb => 71,
+        TextureFormat::Bgra8Unorm => 80,
+        TextureFormat::Bgra8UnormSrgb => 81,
+        TextureFormat::R16Float => 25,
+        TextureFormat::Rg16Float => 65,
+        TextureFormat::Rgba16Float => 115,
+        TextureFormat::R32Uint => 53,
+        TextureFormat::R32Sint => 54,
+        TextureFormat::R32Float => 55,
+        TextureFormat::Rg32Float => 105,
+        TextureFormat::Rgba32Float => 125,
+        TextureFormat::Depth16Unorm => 250,
+        TextureFormat::Depth32Float => 252,
+        TextureFormat::Depth24PlusStencil8 => 255,
+        TextureFormat::Depth32FloatStencil8 => 260,
+        TextureFormat::Bc1RgbaUnorm => 130,
+        TextureFormat::Bc1RgbaUnormSrgb => 131,
+        TextureFormat::Bc3RgbaUnorm => 134,
+        TextureFormat::Bc3RgbaUnormSrgb => 135,
+        TextureFormat::Bc4RUnorm => 140,
+        TextureFormat::Bc5RgUnorm => 142,
+        TextureFormat::Bc7RgbaUnorm => 152,
+        TextureFormat::Bc7RgbaUnormSrgb => 153,
+        TextureFormat::Etc2Rgb8Unorm => 180,
+        TextureFormat::Etc2Rgba8Unorm => 178,
+        TextureFormat::Astc4x4Unorm => 204,
+        TextureFormat::Astc4x4UnormSrgb => 186,
+    }
+}
+
+fn to_mtl_texture_type(dim: TextureDimension, depth_or_layers: u32, sample_count: u32) -> usize {
+    match dim {
+        TextureDimension::D1 => 0, // MTLTextureType1D
+        TextureDimension::D2 => {
+            if sample_count > 1 {
+                4 // MTLTextureType2DMultisample
+            } else if depth_or_layers > 1 {
+                3 // MTLTextureType2DArray
+            } else {
+                2 // MTLTextureType2D
+            }
+        }
+        TextureDimension::D3 => 7, // MTLTextureType3D
+    }
+}
+
+fn to_mtl_texture_usage(usage: TextureUsages) -> usize {
+    let mut u = 0usize;
+    if usage.contains(TextureUsages::TEXTURE_BINDING) {
+        u |= 0x0001; // MTLTextureUsageShaderRead
+    }
+    if usage.contains(TextureUsages::STORAGE_BINDING) {
+        u |= 0x0002; // MTLTextureUsageShaderWrite
+    }
+    if usage.contains(TextureUsages::RENDER_ATTACHMENT) {
+        u |= 0x0004; // MTLTextureUsageRenderTarget
+    }
+    u
+}
+
+fn to_mtl_vertex_format(fmt: VertexFormat) -> usize {
+    match fmt {
+        VertexFormat::Float32 => 28,
+        VertexFormat::Float32x2 => 29,
+        VertexFormat::Float32x3 => 30,
+        VertexFormat::Float32x4 => 31,
+        VertexFormat::Sint32 => 32,
+        VertexFormat::Sint32x2 => 33,
+        VertexFormat::Sint32x3 => 34,
+        VertexFormat::Sint32x4 => 35,
+        VertexFormat::Uint32 => 36,
+        VertexFormat::Uint32x2 => 37,
+        VertexFormat::Uint32x3 => 38,
+        VertexFormat::Uint32x4 => 39,
+        VertexFormat::Unorm8x4 => 9,
+    }
+}
+
+fn to_mtl_step_function(mode: VertexStepMode) -> usize {
+    match mode {
+        VertexStepMode::Vertex => 1,
+        VertexStepMode::Instance => 2,
+    }
+}
+
+fn to_mtl_primitive(topo: PrimitiveTopology) -> usize {
+    match topo {
+        PrimitiveTopology::PointList => 0,
+        PrimitiveTopology::LineList => 1,
+        PrimitiveTopology::LineStrip => 2,
+        PrimitiveTopology::TriangleList => 3,
+        PrimitiveTopology::TriangleStrip => 4,
+    }
+}
+
+fn to_mtl_winding(ff: FrontFace) -> usize {
+    match ff {
+        FrontFace::Cw => 0,
+        FrontFace::Ccw => 1,
+    }
+}
+
+fn to_mtl_cull_mode(cull: Option<Face>) -> usize {
+    match cull {
+        None => 0,
+        Some(Face::Front) => 1,
+        Some(Face::Back) => 2,
+    }
+}
+
+fn to_mtl_compare(c: CompareFunction) -> usize {
+    match c {
+        CompareFunction::Never => 0,
+        CompareFunction::Less => 1,
+        CompareFunction::Equal => 2,
+        CompareFunction::LessEqual => 3,
+        CompareFunction::Greater => 4,
+        CompareFunction::NotEqual => 5,
+        CompareFunction::GreaterEqual => 6,
+        CompareFunction::Always => 7,
+    }
+}
+
+fn to_mtl_blend_factor(f: BlendFactor) -> usize {
+    match f {
+        BlendFactor::Zero => 0,
+        BlendFactor::One => 1,
+        BlendFactor::Src => 2,
+        BlendFactor::OneMinusSrc => 3,
+        BlendFactor::SrcAlpha => 4,
+        BlendFactor::OneMinusSrcAlpha => 5,
+        BlendFactor::Dst => 6,
+        BlendFactor::OneMinusDst => 7,
+        BlendFactor::DstAlpha => 8,
+        BlendFactor::OneMinusDstAlpha => 9,
+        BlendFactor::Constant => 11,
+        BlendFactor::OneMinusConstant => 12,
+    }
+}
+
+fn to_mtl_stencil_op(op: StencilOperation) -> usize {
+    match op {
+        StencilOperation::Keep => 0,
+        StencilOperation::Zero => 1,
+        StencilOperation::Replace => 2,
+        StencilOperation::IncrementClamp => 3,
+        StencilOperation::DecrementClamp => 4,
+        StencilOperation::Invert => 5,
+        StencilOperation::IncrementWrap => 6,
+        StencilOperation::DecrementWrap => 7,
+    }
+}
+
+fn to_mtl_blend_op(op: BlendOperation) -> usize {
+    match op {
+        BlendOperation::Add => 0,
+        BlendOperation::Subtract => 1,
+        BlendOperation::ReverseSubtract => 2,
+        BlendOperation::Min => 3,
+        BlendOperation::Max => 4,
+    }
+}
+
+fn to_mtl_color_write_mask(mask: ColorWrites) -> usize {
+    let mut out = 0usize;
+    if mask.contains(ColorWrites::RED) {
+        out |= 1 << 3;
+    }
+    if mask.contains(ColorWrites::GREEN) {
+        out |= 1 << 2;
+    }
+    if mask.contains(ColorWrites::BLUE) {
+        out |= 1 << 1;
+    }
+    if mask.contains(ColorWrites::ALPHA) {
+        out |= 1 << 0;
+    }
+    out
+}
+
+fn to_mtl_filter(f: FilterMode) -> usize {
+    match f {
+        FilterMode::Nearest => 0,
+        FilterMode::Linear => 1,
+    }
+}
+
+fn to_mtl_mip_filter(f: FilterMode) -> usize {
+    match f {
+        FilterMode::Nearest => 1,
+        FilterMode::Linear => 2,
+    }
+}
+
+fn to_mtl_address_mode(m: AddressMode) -> usize {
+    match m {
+        AddressMode::ClampToEdge => 0,
+        AddressMode::Repeat => 2,
+        AddressMode::MirrorRepeat => 3,
+    }
+}
+
+fn to_mtl_index_type(fmt: IndexFormat) -> usize {
+    match fmt {
+        IndexFormat::Uint16 => 0,
+        IndexFormat::Uint32 => 1,
+    }
+}
+
+// ---------------------------------------------------------------------------
+// HAL types
+// ---------------------------------------------------------------------------
+
+#[derive(Clone)]
+pub(crate) struct HalInstance {
+    enabled: bool,
+}
+
+#[derive(Clone)]
+pub(crate) struct HalAdapter {
+    device: Arc<ObjcHandle>,
+    info: AdapterInfo,
+}
+
+#[derive(Clone)]
+pub(crate) struct HalDevice {
+    device: Arc<ObjcHandle>,
+    queue: Arc<ObjcHandle>,
+    last_cmd_buf: Arc<Mutex<Option<ObjcHandle>>>,
+}
+
+#[derive(Clone)]
+pub(crate) struct HalBuffer {
+    handle: Arc<ObjcHandle>,
+    size: u64,
+    is_shared: bool,
+}
+
+#[derive(Clone)]
+pub(crate) struct HalTexture {
+    handle: Arc<ObjcHandle>,
+    format: TextureFormat,
+    _size: Extent3d,
+}
+
+#[derive(Clone)]
+pub(crate) struct HalTextureView {
+    handle: Arc<ObjcHandle>,
+    _format: TextureFormat,
+}
+
+#[derive(Clone)]
+pub(crate) struct HalSampler {
+    handle: Arc<ObjcHandle>,
+}
+
+#[derive(Clone)]
+pub(crate) struct HalQuerySet {
+    buffer: Arc<ObjcHandle>,
+    _ty: QueryType,
+    _count: u32,
+}
+
+#[derive(Clone)]
+pub(crate) struct HalBlas {
+    accel: Arc<ObjcHandle>,
+    scratch_size: usize,
+}
+
+#[derive(Clone)]
+pub(crate) struct HalTlas {
+    accel: Arc<ObjcHandle>,
+    scratch_size: usize,
+    referenced_blases: Arc<Mutex<Vec<Arc<ObjcHandle>>>>,
+}
+
+#[derive(Clone)]
+pub(crate) struct HalShaderModule {
+    library: Arc<ObjcHandle>,
+    workgroup_sizes: Arc<HashMap<String, [u32; 3]>>,
+}
+
+#[derive(Clone)]
+pub(crate) struct HalRenderPipeline {
+    state: Arc<ObjcHandle>,
+    depth_stencil: Option<Arc<ObjcHandle>>,
+    primitive: usize,
+    cull_mode: usize,
+    front_face: usize,
+}
+
+#[derive(Clone)]
+pub(crate) struct HalComputePipeline {
+    state: Arc<ObjcHandle>,
+    workgroup_size: [u32; 3],
+}
+
+pub(crate) struct HalSurface {
+    layer: ObjcHandle,
+    queue: Option<Arc<ObjcHandle>>,
+}
+
+pub(crate) struct HalSurfaceTexture {
+    drawable: ObjcHandle,
+    texture: Arc<ObjcHandle>,
+    queue: Arc<ObjcHandle>,
+}
+
+// ---------------------------------------------------------------------------
+// Instance & Adapter
+// ---------------------------------------------------------------------------
+
+impl HalInstance {
+    pub(crate) fn new(backends: Backends) -> HalInstance {
+        HalInstance {
+            enabled: backends.contains(Backends::METAL),
+        }
+    }
+
+    pub(crate) fn enumerate_adapters(&self) -> Vec<HalAdapter> {
+        if !self.enabled {
+            return Vec::new();
+        }
+        unsafe {
+            let _pool = AutoreleasePool::new();
+            let raw = MTLCreateSystemDefaultDevice();
+            if raw.is_null() {
+                return Vec::new();
+            }
+            let name_ns = msg0_id(raw, sel(b"name\0"));
+            let name = from_ns_string(name_ns);
+            let low_power = msg0_bool(raw, sel(b"isLowPower\0"));
+            let unified = msg0_bool(raw, sel(b"hasUnifiedMemory\0"));
+            let device_type = if unified || low_power {
+                DeviceType::IntegratedGpu
+            } else {
+                DeviceType::DiscreteGpu
+            };
+            let info = AdapterInfo {
+                name,
+                vendor: 0x106b, // Apple
+                device: 0,
+                device_type,
+                backend: Backend::Metal,
+            };
+            vec![HalAdapter {
+                device: Arc::new(ObjcHandle::from_owned(raw)),
+                info,
+            }]
+        }
+    }
+
+    pub(crate) fn request_adapter(&self, options: &RequestAdapterOptions) -> GpuResult<HalAdapter> {
+        let _ = options.power_preference;
+        let mut adapters = self.enumerate_adapters();
+        if adapters.is_empty() {
+            return Err(GpuError::NoAdapter(
+                "no Metal GPU adapter available".to_string(),
+            ));
+        }
+        Ok(adapters.remove(0))
+    }
+
+    pub(crate) fn create_surface(&self, target: SurfaceTarget) -> GpuResult<HalSurface> {
+        if !self.enabled {
+            return Err(GpuError::Unsupported(
+                "Metal backend is not enabled".to_string(),
+            ));
+        }
+        unsafe {
+            let _pool = AutoreleasePool::new();
+            let _ = CACurrentMediaTime();
+            let layer_ptr = match target {
+                SurfaceTarget::MetalLayer(ptr) => {
+                    if ptr.is_null() {
+                        return Err(GpuError::SurfaceError(
+                            "CAMetalLayer pointer is null".to_string(),
+                        ));
+                    }
+                    ObjcHandle::retain(ptr)
+                }
+                SurfaceTarget::AppKit { ns_view, .. } => {
+                    if ns_view.is_null() {
+                        return Err(GpuError::SurfaceError("NSView pointer is null".to_string()));
+                    }
+                    msg1_void_bool(ns_view, sel(b"setWantsLayer:\0"), true);
+                    let existing = msg0_id(ns_view, sel(b"layer\0"));
+                    let metal_layer_cls = cls(b"CAMetalLayer\0");
+                    let is_metal = if !existing.is_null() {
+                        let f: extern "C" fn(ObjcId, ObjcSel, ObjcClass) -> u8 =
+                            transmute(objc_msgSend as *const u8);
+                        f(existing, sel(b"isKindOfClass:\0"), metal_layer_cls) != 0
+                    } else {
+                        false
+                    };
+                    if is_metal {
+                        ObjcHandle::retain(existing)
+                    } else {
+                        let layer = msg0_id(metal_layer_cls, sel(b"layer\0"));
+                        if layer.is_null() {
+                            return Err(GpuError::SurfaceError(
+                                "failed to allocate CAMetalLayer".to_string(),
+                            ));
+                        }
+                        msg1_void_id(ns_view, sel(b"setLayer:\0"), layer);
+                        ObjcHandle::retain(layer)
+                    }
+                }
+                _ => {
+                    return Err(GpuError::Unsupported(
+                        "Metal backend only supports MetalLayer or AppKit surface targets"
+                            .to_string(),
+                    ));
+                }
+            };
+            Ok(HalSurface {
+                layer: layer_ptr,
+                queue: None,
+            })
+        }
+    }
+}
+
+impl HalAdapter {
+    pub(crate) fn get_info(&self) -> AdapterInfo {
+        self.info.clone()
+    }
+
+    pub(crate) fn limits(&self) -> Limits {
+        Limits {
+            max_texture_dimension_2d: 16384,
+            max_texture_dimension_3d: 2048,
+            max_bind_groups: 4,
+            max_buffer_size: 1024 * 1024 * 1024,
+            max_vertex_buffers: 7,
+            max_compute_workgroup_size_x: 1024,
+            max_compute_workgroup_size_y: 1024,
+            max_compute_workgroup_size_z: 64,
+        }
+    }
+
+    pub(crate) fn features(&self) -> Features {
+        let mut f = Features::TIMESTAMP_QUERY
+            | Features::TEXTURE_COMPRESSION_BC
+            | Features::TEXTURE_COMPRESSION_ETC2
+            | Features::TEXTURE_COMPRESSION_ASTC
+            | Features::SUBGROUPS
+            | Features::TEXTURE_BINDING_ARRAY;
+        unsafe {
+            if msg0_bool(self.device.raw(), sel(b"supportsRaytracing\0")) {
+                f |= Features::RAY_TRACING | Features::RAY_QUERY;
+            }
+        }
+        f
+    }
+
+    pub(crate) fn request_device(&self, _desc: &DeviceDescriptor) -> GpuResult<HalDevice> {
+        unsafe {
+            let _pool = AutoreleasePool::new();
+            let q = msg0_id(self.device.raw(), sel(b"newCommandQueue\0"));
+            if q.is_null() {
+                return Err(GpuError::DeviceError(
+                    "MTLDevice newCommandQueue returned null".to_string(),
+                ));
+            }
+            Ok(HalDevice {
+                device: self.device.clone(),
+                queue: Arc::new(ObjcHandle::from_owned(q)),
+                last_cmd_buf: Arc::new(Mutex::new(None)),
+            })
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Device resource creation
+// ---------------------------------------------------------------------------
+
+impl HalDevice {
+    pub(crate) fn create_buffer(&self, desc: &BufferDescriptor) -> GpuResult<HalBuffer> {
+        let len = desc.size.max(4) as usize;
+        // Use Shared storage whenever CPU access or copy/uniform/storage readback may occur.
+        // On Apple Silicon unified memory, Shared is zero-overhead and directly accessible.
+        let needs_cpu = desc.mapped_at_creation
+            || desc.usage.contains(BufferUsages::MAP_READ)
+            || desc.usage.contains(BufferUsages::MAP_WRITE)
+            || desc.usage.contains(BufferUsages::COPY_DST);
+        let options: usize = if needs_cpu {
+            0 // MTLResourceStorageModeShared
+        } else {
+            2 << 4 // MTLResourceStorageModePrivate
+        };
+        unsafe {
+            let _pool = AutoreleasePool::new();
+            let f: extern "C" fn(ObjcId, ObjcSel, usize, usize) -> ObjcId =
+                transmute(objc_msgSend as *const u8);
+            let buf = f(
+                self.device.raw(),
+                sel(b"newBufferWithLength:options:\0"),
+                len,
+                options,
+            );
+            if buf.is_null() {
+                return Err(GpuError::ResourceCreation(
+                    format!(
+                    "failed to allocate Metal buffer of {} bytes",
+                    desc.size
+                ),
+                ));
+            }
+            Ok(HalBuffer {
+                handle: Arc::new(ObjcHandle::from_owned(buf)),
+                size: desc.size,
+                is_shared: needs_cpu,
+            })
+        }
+    }
+
+    pub(crate) fn create_buffer_with_data(
+        &self,
+        desc: &BufferDescriptor,
+        data: &[u8],
+    ) -> GpuResult<HalBuffer> {
+        let len = desc.size.max(data.len() as u64).max(4) as usize;
+        unsafe {
+            let _pool = AutoreleasePool::new();
+            let f: extern "C" fn(ObjcId, ObjcSel, usize, usize) -> ObjcId =
+                transmute(objc_msgSend as *const u8);
+            let buf = f(
+                self.device.raw(),
+                sel(b"newBufferWithLength:options:\0"),
+                len,
+                0, // MTLResourceStorageModeShared
+            );
+            if buf.is_null() {
+                return Err(GpuError::ResourceCreation(
+                    format!(
+                    "failed to allocate initialized Metal buffer of {} bytes",
+                    len
+                ),
+                ));
+            }
+            if !data.is_empty() {
+                let dst = msg0_ptr(buf, sel(b"contents\0"));
+                if !dst.is_null() {
+                    ptr::copy_nonoverlapping(data.as_ptr(), dst, data.len());
+                }
+            }
+            Ok(HalBuffer {
+                handle: Arc::new(ObjcHandle::from_owned(buf)),
+                size: desc.size,
+                is_shared: true,
+            })
+        }
+    }
+
+    pub(crate) fn create_texture(&self, desc: &TextureDescriptor) -> GpuResult<HalTexture> {
+        if desc.size.width == 0 || desc.size.height == 0 || desc.size.depth_or_array_layers == 0 {
+            return Err(GpuError::Validation(
+                "texture dimensions must be non-zero".to_string(),
+            ));
+        }
+        unsafe {
+            let _pool = AutoreleasePool::new();
+            let td = msg0_id(cls(b"MTLTextureDescriptor\0"), sel(b"new\0"));
+            if td.is_null() {
+                return Err(GpuError::ResourceCreation(
+                    "failed to allocate MTLTextureDescriptor".to_string(),
+                ));
+            }
+            let _td_guard = ObjcHandle::from_owned(td);
+
+            msg1_void_usize(
+                td,
+                sel(b"setTextureType:\0"),
+                to_mtl_texture_type(
+                    desc.dimension,
+                    desc.size.depth_or_array_layers,
+                    desc.sample_count,
+                ),
+            );
+            msg1_void_usize(
+                td,
+                sel(b"setPixelFormat:\0"),
+                to_mtl_pixel_format(desc.format),
+            );
+            msg1_void_usize(td, sel(b"setWidth:\0"), desc.size.width as usize);
+            msg1_void_usize(td, sel(b"setHeight:\0"), desc.size.height as usize);
+            if desc.dimension == TextureDimension::D3 {
+                msg1_void_usize(
+                    td,
+                    sel(b"setDepth:\0"),
+                    desc.size.depth_or_array_layers as usize,
+                );
+            } else {
+                msg1_void_usize(td, sel(b"setDepth:\0"), 1);
+                msg1_void_usize(
+                    td,
+                    sel(b"setArrayLength:\0"),
+                    desc.size.depth_or_array_layers as usize,
+                );
+            }
+            msg1_void_usize(
+                td,
+                sel(b"setMipmapLevelCount:\0"),
+                desc.mip_level_count.max(1) as usize,
+            );
+            msg1_void_usize(
+                td,
+                sel(b"setSampleCount:\0"),
+                desc.sample_count.max(1) as usize,
+            );
+            msg1_void_usize(td, sel(b"setUsage:\0"), to_mtl_texture_usage(desc.usage));
+            // MTLStorageModePrivate (2) works universally on both Apple Silicon and Intel Macs.
+            msg1_void_usize(td, sel(b"setStorageMode:\0"), 2);
+
+            let tex = msg1_id_id(self.device.raw(), sel(b"newTextureWithDescriptor:\0"), td);
+            if tex.is_null() {
+                return Err(GpuError::ResourceCreation(
+                    "MTLDevice newTextureWithDescriptor returned null".to_string(),
+                ));
+            }
+            Ok(HalTexture {
+                handle: Arc::new(ObjcHandle::from_owned(tex)),
+                format: desc.format,
+                _size: desc.size,
+            })
+        }
+    }
+
+    pub(crate) fn create_sampler(&self, desc: &SamplerDescriptor) -> GpuResult<HalSampler> {
+        unsafe {
+            let _pool = AutoreleasePool::new();
+            let sd = msg0_id(cls(b"MTLSamplerDescriptor\0"), sel(b"new\0"));
+            if sd.is_null() {
+                return Err(GpuError::ResourceCreation(
+                    "failed to allocate MTLSamplerDescriptor".to_string(),
+                ));
+            }
+            let _sd_guard = ObjcHandle::from_owned(sd);
+
+            msg1_void_usize(
+                sd,
+                sel(b"setSAddressMode:\0"),
+                to_mtl_address_mode(desc.address_mode_u),
+            );
+            msg1_void_usize(
+                sd,
+                sel(b"setTAddressMode:\0"),
+                to_mtl_address_mode(desc.address_mode_v),
+            );
+            msg1_void_usize(
+                sd,
+                sel(b"setRAddressMode:\0"),
+                to_mtl_address_mode(desc.address_mode_w),
+            );
+            msg1_void_usize(sd, sel(b"setMinFilter:\0"), to_mtl_filter(desc.min_filter));
+            msg1_void_usize(sd, sel(b"setMagFilter:\0"), to_mtl_filter(desc.mag_filter));
+            msg1_void_usize(
+                sd,
+                sel(b"setMipFilter:\0"),
+                to_mtl_mip_filter(desc.mipmap_filter),
+            );
+            msg1_void_f32(sd, sel(b"setLodMinClamp:\0"), desc.lod_min_clamp);
+            msg1_void_f32(sd, sel(b"setLodMaxClamp:\0"), desc.lod_max_clamp);
+            msg1_void_usize(
+                sd,
+                sel(b"setMaxAnisotropy:\0"),
+                desc.anisotropy_clamp.max(1) as usize,
+            );
+            if let Some(cmp) = desc.compare {
+                msg1_void_usize(sd, sel(b"setCompareFunction:\0"), to_mtl_compare(cmp));
+            }
+
+            let sampler = msg1_id_id(
+                self.device.raw(),
+                sel(b"newSamplerStateWithDescriptor:\0"),
+                sd,
+            );
+            if sampler.is_null() {
+                return Err(GpuError::ResourceCreation(
+                    "MTLDevice newSamplerStateWithDescriptor returned null".to_string(),
+                ));
+            }
+            Ok(HalSampler {
+                handle: Arc::new(ObjcHandle::from_owned(sampler)),
+            })
+        }
+    }
+
+    pub(crate) fn create_query_set(&self, desc: &QuerySetDescriptor) -> GpuResult<HalQuerySet> {
+        if desc.count == 0 {
+            return Err(GpuError::Validation(
+                "query set count must be at least 1".to_string(),
+            ));
+        }
+        let byte_len = (desc.count as usize) * 8;
+        unsafe {
+            let _pool = AutoreleasePool::new();
+            let f: extern "C" fn(ObjcId, ObjcSel, usize, usize) -> ObjcId =
+                transmute(objc_msgSend as *const u8);
+            let buf = f(
+                self.device.raw(),
+                sel(b"newBufferWithLength:options:\0"),
+                byte_len,
+                0, // MTLResourceStorageModeShared
+            );
+            if buf.is_null() {
+                return Err(GpuError::ResourceCreation(
+                    "failed to allocate Metal query buffer".to_string(),
+                ));
+            }
+            let ptr = msg0_ptr(buf, sel(b"contents\0"));
+            if !ptr.is_null() {
+                ptr::write_bytes(ptr, 0, byte_len);
+            }
+            Ok(HalQuerySet {
+                buffer: Arc::new(ObjcHandle::from_owned(buf)),
+                _ty: desc.ty,
+                _count: desc.count,
+            })
+        }
+    }
+
+    pub(crate) fn create_blas(&self, desc: &BlasDescriptor) -> GpuResult<HalBlas> {
+        unsafe {
+            if !msg0_bool(self.device.raw(), sel(b"supportsRaytracing\0")) {
+                return Err(GpuError::Unsupported(
+                    "this Metal device does not support hardware ray tracing".to_string(),
+                ));
+            }
+            let _pool = AutoreleasePool::new();
+            let prim_desc = msg0_id(
+                cls(b"MTLPrimitiveAccelerationStructureDescriptor\0"),
+                sel(b"descriptor\0"),
+            );
+            let arr = msg0_id(cls(b"NSMutableArray\0"), sel(b"array\0"));
+            for g in desc.geometries.iter() {
+                let gd = msg0_id(
+                    cls(b"MTLAccelerationStructureTriangleGeometryDescriptor\0"),
+                    sel(b"descriptor\0"),
+                );
+                let tri_count = g.index_count.unwrap_or(g.vertex_count) / 3;
+                msg1_void_usize(gd, sel(b"setTriangleCount:\0"), tri_count.max(1) as usize);
+                msg1_void_usize(
+                    gd,
+                    sel(b"setVertexFormat:\0"),
+                    to_mtl_vertex_format(g.vertex_format),
+                );
+                if let Some(ifmt) = g.index_format {
+                    msg1_void_usize(gd, sel(b"setIndexType:\0"), to_mtl_index_type(ifmt));
+                }
+                msg1_void_id(arr, sel(b"addObject:\0"), gd);
+            }
+            msg1_void_id(prim_desc, sel(b"setGeometryDescriptors:\0"), arr);
+            let get_sizes: extern "C" fn(ObjcId, ObjcSel, ObjcId) -> MTLAccelerationStructureSizes =
+                transmute(objc_msgSend as *const u8);
+            let sizes = get_sizes(
+                self.device.raw(),
+                sel(b"accelerationStructureSizesWithDescriptor:\0"),
+                prim_desc,
+            );
+            let accel = msg1_id_usize(
+                self.device.raw(),
+                sel(b"newAccelerationStructureWithSize:\0"),
+                sizes.acceleration_structure_size.max(256),
+            );
+            if accel.is_null() {
+                return Err(GpuError::ResourceCreation(
+                    "MTLDevice newAccelerationStructureWithSize returned null for BLAS".to_string(),
+                ));
+            }
+            Ok(HalBlas {
+                accel: Arc::new(ObjcHandle::from_owned(accel)),
+                scratch_size: sizes.build_scratch_buffer_size.max(256),
+            })
+        }
+    }
+
+    pub(crate) fn create_tlas(&self, desc: &TlasDescriptor) -> GpuResult<HalTlas> {
+        unsafe {
+            if !msg0_bool(self.device.raw(), sel(b"supportsRaytracing\0")) {
+                return Err(GpuError::Unsupported(
+                    "this Metal device does not support hardware ray tracing".to_string(),
+                ));
+            }
+            let _pool = AutoreleasePool::new();
+            let inst_desc = msg0_id(
+                cls(b"MTLInstanceAccelerationStructureDescriptor\0"),
+                sel(b"descriptor\0"),
+            );
+            msg1_void_usize(
+                inst_desc,
+                sel(b"setInstanceCount:\0"),
+                desc.max_instances.max(1) as usize,
+            );
+            msg1_void_usize(
+                inst_desc,
+                sel(b"setInstanceDescriptorStride:\0"),
+                std::mem::size_of::<MTLAccelerationStructureInstanceDescriptor>(),
+            );
+            let get_sizes: extern "C" fn(ObjcId, ObjcSel, ObjcId) -> MTLAccelerationStructureSizes =
+                transmute(objc_msgSend as *const u8);
+            let sizes = get_sizes(
+                self.device.raw(),
+                sel(b"accelerationStructureSizesWithDescriptor:\0"),
+                inst_desc,
+            );
+            let accel = msg1_id_usize(
+                self.device.raw(),
+                sel(b"newAccelerationStructureWithSize:\0"),
+                sizes.acceleration_structure_size.max(256),
+            );
+            if accel.is_null() {
+                return Err(GpuError::ResourceCreation(
+                    "MTLDevice newAccelerationStructureWithSize returned null for TLAS".to_string(),
+                ));
+            }
+            Ok(HalTlas {
+                accel: Arc::new(ObjcHandle::from_owned(accel)),
+                scratch_size: sizes.build_scratch_buffer_size.max(256),
+                referenced_blases: Arc::new(Mutex::new(Vec::new())),
+            })
+        }
+    }
+
+    pub(crate) fn create_shader_module(
+        &self,
+        _label: Option<&str>,
+        source: &ShaderSource,
+    ) -> GpuResult<HalShaderModule> {
+        let (owned_msl, workgroup_sizes) = match source {
+            ShaderSource::Msl(s) => ((*s).to_string(), HashMap::new()),
+            ShaderSource::Wgsl(wgsl) => {
+                let tr = crate::shader::compile_wgsl_to_msl(wgsl)?;
+                (tr.source, tr.workgroup_sizes)
+            }
+            ShaderSource::SpirV(_) | ShaderSource::Hlsl(_) => {
+                return Err(GpuError::Unsupported(
+                    "Metal backend accepts ShaderSource::Wgsl or ShaderSource::Msl".to_string(),
+                ));
+            }
+        };
+
+        unsafe {
+            let _pool = AutoreleasePool::new();
+            let ns_src = ns_string(&owned_msl);
+            let mut err: ObjcId = ptr::null_mut();
+            let f: extern "C" fn(ObjcId, ObjcSel, ObjcId, ObjcId, *mut ObjcId) -> ObjcId =
+                transmute(objc_msgSend as *const u8);
+            let lib = f(
+                self.device.raw(),
+                sel(b"newLibraryWithSource:options:error:\0"),
+                ns_src,
+                ptr::null_mut(),
+                &mut err as *mut ObjcId,
+            );
+            if lib.is_null() {
+                return Err(GpuError::ShaderCompilation(ns_error_string(err)));
+            }
+            Ok(HalShaderModule {
+                library: Arc::new(ObjcHandle::from_owned(lib)),
+                workgroup_sizes: Arc::new(workgroup_sizes),
+            })
+        }
+    }
+
+    pub(crate) fn create_compute_pipeline(
+        &self,
+        desc: &ComputePipelineDescriptor,
+    ) -> GpuResult<HalComputePipeline> {
+        let shader = &desc.module.inner;
+        unsafe {
+            let _pool = AutoreleasePool::new();
+            let fn_name = ns_string(desc.entry_point);
+            let func = msg1_id_id(
+                shader.library.raw(),
+                sel(b"newFunctionWithName:\0"),
+                fn_name,
+            );
+            if func.is_null() {
+                return Err(GpuError::ShaderCompilation(
+                    format!(
+                    "compute entry point '{}' not found in Metal library",
+                    desc.entry_point
+                ),
+                ));
+            }
+            let _func_guard = ObjcHandle::from_owned(func);
+
+            let mut err: ObjcId = ptr::null_mut();
+            let f: extern "C" fn(ObjcId, ObjcSel, ObjcId, *mut ObjcId) -> ObjcId =
+                transmute(objc_msgSend as *const u8);
+            let state = f(
+                self.device.raw(),
+                sel(b"newComputePipelineStateWithFunction:error:\0"),
+                func,
+                &mut err as *mut ObjcId,
+            );
+            if state.is_null() {
+                return Err(GpuError::PipelineCreation(ns_error_string(err)));
+            }
+            let wg = if desc.workgroup_size == [0, 0, 0] {
+                if let Some(&wg_from_wgsl) = shader.workgroup_sizes.get(desc.entry_point) {
+                    wg_from_wgsl
+                } else {
+                    let max_t = msg0_usize(state, sel(b"maxTotalThreadsPerThreadgroup\0"));
+                    [max_t.min(64).max(1) as u32, 1, 1]
+                }
+            } else {
+                [
+                    desc.workgroup_size[0].max(1),
+                    desc.workgroup_size[1].max(1),
+                    desc.workgroup_size[2].max(1),
+                ]
+            };
+            Ok(HalComputePipeline {
+                state: Arc::new(ObjcHandle::from_owned(state)),
+                workgroup_size: wg,
+            })
+        }
+    }
+
+    pub(crate) fn create_render_pipeline(
+        &self,
+        desc: &RenderPipelineDescriptor,
+    ) -> GpuResult<HalRenderPipeline> {
+        let vs_shader = &desc.vertex.module.inner;
+        unsafe {
+            let _pool = AutoreleasePool::new();
+            let rpd = msg0_id(cls(b"MTLRenderPipelineDescriptor\0"), sel(b"new\0"));
+            if rpd.is_null() {
+                return Err(GpuError::PipelineCreation(
+                    "failed to allocate MTLRenderPipelineDescriptor".to_string(),
+                ));
+            }
+            let _rpd_guard = ObjcHandle::from_owned(rpd);
+
+            // Vertex function
+            let vs_name = ns_string(desc.vertex.entry_point);
+            let vs_fn = msg1_id_id(
+                vs_shader.library.raw(),
+                sel(b"newFunctionWithName:\0"),
+                vs_name,
+            );
+            if vs_fn.is_null() {
+                return Err(GpuError::ShaderCompilation(
+                    format!(
+                    "vertex entry point '{}' not found in Metal library",
+                    desc.vertex.entry_point
+                ),
+                ));
+            }
+            let _vs_guard = ObjcHandle::from_owned(vs_fn);
+            msg1_void_id(rpd, sel(b"setVertexFunction:\0"), vs_fn);
+
+            // Vertex descriptor (if vertex buffers are specified)
+            if !desc.vertex.buffers.is_empty() {
+                let vd = msg0_id(cls(b"MTLVertexDescriptor\0"), sel(b"vertexDescriptor\0"));
+                let attrs_arr = msg0_id(vd, sel(b"attributes\0"));
+                let layouts_arr = msg0_id(vd, sel(b"layouts\0"));
+                for (slot_idx, vb) in desc.vertex.buffers.iter().enumerate() {
+                    let mtl_buf_idx = (VERTEX_BUFFER_SLOT_BASE as usize) + slot_idx;
+                    let layout_desc = msg1_id_usize(
+                        layouts_arr,
+                        sel(b"objectAtIndexedSubscript:\0"),
+                        mtl_buf_idx,
+                    );
+                    msg1_void_usize(layout_desc, sel(b"setStride:\0"), vb.array_stride as usize);
+                    msg1_void_usize(
+                        layout_desc,
+                        sel(b"setStepFunction:\0"),
+                        to_mtl_step_function(vb.step_mode),
+                    );
+                    msg1_void_usize(layout_desc, sel(b"setStepRate:\0"), 1);
+
+                    for attr in vb.attributes.iter() {
+                        let attr_desc = msg1_id_usize(
+                            attrs_arr,
+                            sel(b"objectAtIndexedSubscript:\0"),
+                            attr.shader_location as usize,
+                        );
+                        msg1_void_usize(
+                            attr_desc,
+                            sel(b"setFormat:\0"),
+                            to_mtl_vertex_format(attr.format),
+                        );
+                        msg1_void_usize(attr_desc, sel(b"setOffset:\0"), attr.offset as usize);
+                        msg1_void_usize(attr_desc, sel(b"setBufferIndex:\0"), mtl_buf_idx);
+                    }
+                }
+                msg1_void_id(rpd, sel(b"setVertexDescriptor:\0"), vd);
+            }
+
+            // Fragment function & color attachments
+            let mut _fs_guard: Option<ObjcHandle> = None;
+            if let Some(ref frag) = desc.fragment {
+                let fs_shader = &frag.module.inner;
+                let fs_name = ns_string(frag.entry_point);
+                let fs_fn = msg1_id_id(
+                    fs_shader.library.raw(),
+                    sel(b"newFunctionWithName:\0"),
+                    fs_name,
+                );
+                if fs_fn.is_null() {
+                    return Err(GpuError::ShaderCompilation(
+                        format!(
+                        "fragment entry point '{}' not found in Metal library",
+                        frag.entry_point
+                    ),
+                    ));
+                }
+                msg1_void_id(rpd, sel(b"setFragmentFunction:\0"), fs_fn);
+                _fs_guard = Some(ObjcHandle::from_owned(fs_fn));
+
+                let color_atts = msg0_id(rpd, sel(b"colorAttachments\0"));
+                for (i, target) in frag.targets.iter().enumerate() {
+                    let att = msg1_id_usize(color_atts, sel(b"objectAtIndexedSubscript:\0"), i);
+                    msg1_void_usize(
+                        att,
+                        sel(b"setPixelFormat:\0"),
+                        to_mtl_pixel_format(target.format),
+                    );
+                    msg1_void_usize(
+                        att,
+                        sel(b"setWriteMask:\0"),
+                        to_mtl_color_write_mask(target.write_mask),
+                    );
+                    if let Some(blend) = target.blend {
+                        msg1_void_bool(att, sel(b"setBlendingEnabled:\0"), true);
+                        msg1_void_usize(
+                            att,
+                            sel(b"setSourceRGBBlendFactor:\0"),
+                            to_mtl_blend_factor(blend.color.src_factor),
+                        );
+                        msg1_void_usize(
+                            att,
+                            sel(b"setDestinationRGBBlendFactor:\0"),
+                            to_mtl_blend_factor(blend.color.dst_factor),
+                        );
+                        msg1_void_usize(
+                            att,
+                            sel(b"setRgbBlendOperation:\0"),
+                            to_mtl_blend_op(blend.color.operation),
+                        );
+                        msg1_void_usize(
+                            att,
+                            sel(b"setSourceAlphaBlendFactor:\0"),
+                            to_mtl_blend_factor(blend.alpha.src_factor),
+                        );
+                        msg1_void_usize(
+                            att,
+                            sel(b"setDestinationAlphaBlendFactor:\0"),
+                            to_mtl_blend_factor(blend.alpha.dst_factor),
+                        );
+                        msg1_void_usize(
+                            att,
+                            sel(b"setAlphaBlendOperation:\0"),
+                            to_mtl_blend_op(blend.alpha.operation),
+                        );
+                    }
+                }
+            }
+
+            // Multisample count
+            msg1_void_usize(
+                rpd,
+                sel(b"setRasterSampleCount:\0"),
+                desc.multisample.count.max(1) as usize,
+            );
+
+            // Optional depth-stencil state
+            let depth_stencil = if let Some(ds) = desc.depth_stencil {
+                let mtl_fmt = to_mtl_pixel_format(ds.format);
+                msg1_void_usize(rpd, sel(b"setDepthAttachmentPixelFormat:\0"), mtl_fmt);
+                if ds.format.has_stencil() {
+                    msg1_void_usize(rpd, sel(b"setStencilAttachmentPixelFormat:\0"), mtl_fmt);
+                }
+                let dsd = msg0_id(cls(b"MTLDepthStencilDescriptor\0"), sel(b"new\0"));
+                if dsd.is_null() {
+                    return Err(GpuError::PipelineCreation(
+                        "failed to allocate MTLDepthStencilDescriptor".to_string(),
+                    ));
+                }
+                let _dsd_guard = ObjcHandle::from_owned(dsd);
+                msg1_void_usize(
+                    dsd,
+                    sel(b"setDepthCompareFunction:\0"),
+                    to_mtl_compare(ds.depth_compare),
+                );
+                msg1_void_bool(dsd, sel(b"setDepthWriteEnabled:\0"), ds.depth_write_enabled);
+                if ds.stencil.is_enabled() {
+                    let set_u32: extern "C" fn(ObjcId, ObjcSel, u32) =
+                        transmute(objc_msgSend as *const u8);
+                    let make_face = |face: crate::types::StencilFaceState| -> ObjcId {
+                        let sd = msg0_id(cls(b"MTLStencilDescriptor\0"), sel(b"new\0"));
+                        msg1_void_usize(
+                            sd,
+                            sel(b"setStencilCompareFunction:\0"),
+                            to_mtl_compare(face.compare),
+                        );
+                        msg1_void_usize(
+                            sd,
+                            sel(b"setStencilFailureOperation:\0"),
+                            to_mtl_stencil_op(face.fail_op),
+                        );
+                        msg1_void_usize(
+                            sd,
+                            sel(b"setDepthFailureOperation:\0"),
+                            to_mtl_stencil_op(face.depth_fail_op),
+                        );
+                        msg1_void_usize(
+                            sd,
+                            sel(b"setDepthStencilPassOperation:\0"),
+                            to_mtl_stencil_op(face.pass_op),
+                        );
+                        set_u32(sd, sel(b"setReadMask:\0"), ds.stencil.read_mask);
+                        set_u32(sd, sel(b"setWriteMask:\0"), ds.stencil.write_mask);
+                        sd
+                    };
+                    let front_sd = ObjcHandle::from_owned(make_face(ds.stencil.front));
+                    let back_sd = ObjcHandle::from_owned(make_face(ds.stencil.back));
+                    msg1_void_id(dsd, sel(b"setFrontFaceStencil:\0"), front_sd.raw());
+                    msg1_void_id(dsd, sel(b"setBackFaceStencil:\0"), back_sd.raw());
+                }
+                let ds_state = msg1_id_id(
+                    self.device.raw(),
+                    sel(b"newDepthStencilStateWithDescriptor:\0"),
+                    dsd,
+                );
+                if ds_state.is_null() {
+                    return Err(GpuError::PipelineCreation(
+                        "MTLDevice newDepthStencilStateWithDescriptor returned null".to_string(),
+                    ));
+                }
+                Some(Arc::new(ObjcHandle::from_owned(ds_state)))
+            } else {
+                None
+            };
+
+            let mut err: ObjcId = ptr::null_mut();
+            let f: extern "C" fn(ObjcId, ObjcSel, ObjcId, *mut ObjcId) -> ObjcId =
+                transmute(objc_msgSend as *const u8);
+            let pso = f(
+                self.device.raw(),
+                sel(b"newRenderPipelineStateWithDescriptor:error:\0"),
+                rpd,
+                &mut err as *mut ObjcId,
+            );
+            if pso.is_null() {
+                return Err(GpuError::PipelineCreation(ns_error_string(err)));
+            }
+
+            Ok(HalRenderPipeline {
+                state: Arc::new(ObjcHandle::from_owned(pso)),
+                depth_stencil,
+                primitive: to_mtl_primitive(desc.primitive.topology),
+                cull_mode: to_mtl_cull_mode(desc.primitive.cull_mode),
+                front_face: to_mtl_winding(desc.primitive.front_face),
+            })
+        }
+    }
+
+    pub(crate) fn write_buffer(
+        &self,
+        buffer: &HalBuffer,
+        offset: u64,
+        data: &[u8],
+    ) -> GpuResult<()> {
+        if offset + (data.len() as u64) > buffer.size {
+            return Err(GpuError::Validation(
+                format!(
+                "write_buffer out of bounds: offset {} + len {} > buffer size {}",
+                offset,
+                data.len(),
+                buffer.size
+            ),
+            ));
+        }
+        if data.is_empty() {
+            return Ok(());
+        }
+        if buffer.is_shared {
+            return buffer.write_mapped(offset, data);
+        }
+        // Staging upload for Private buffers
+        let staging_desc = BufferDescriptor {
+            label: None,
+            size: data.len() as u64,
+            usage: BufferUsages::COPY_SRC | BufferUsages::MAP_WRITE,
+            mapped_at_creation: true,
+        };
+        let staging = self.create_buffer_with_data(&staging_desc, data)?;
+        let cmd = RecordedCommand::CopyBufferToBuffer {
+            src: staging,
+            src_offset: 0,
+            dst: buffer.clone(),
+            dst_offset: offset,
+            size: data.len() as u64,
+        };
+        self.submit(&[vec![cmd]])
+    }
+
+    pub(crate) fn write_texture(
+        &self,
+        dst: &HalTexture,
+        mip_level: u32,
+        origin: Origin3d,
+        data: &[u8],
+        layout: TexelCopyBufferLayout,
+        size: Extent3d,
+    ) -> GpuResult<()> {
+        if data.is_empty() {
+            return Ok(());
+        }
+        let staging_desc = BufferDescriptor {
+            label: None,
+            size: data.len() as u64,
+            usage: BufferUsages::COPY_SRC | BufferUsages::MAP_WRITE,
+            mapped_at_creation: true,
+        };
+        let staging = self.create_buffer_with_data(&staging_desc, data)?;
+        let cmd = RecordedCommand::CopyBufferToTexture {
+            src: staging,
+            src_layout: layout,
+            dst: dst.clone(),
+            dst_mip: mip_level,
+            dst_origin: origin,
+            size,
+        };
+        self.submit(&[vec![cmd]])
+    }
+
+    pub(crate) fn read_buffer_blocking(
+        &self,
+        buffer: &HalBuffer,
+        offset: u64,
+        size: u64,
+    ) -> GpuResult<Vec<u8>> {
+        if offset + size > buffer.size {
+            return Err(GpuError::Validation(
+                format!(
+                "read_buffer_blocking out of bounds: offset {} + size {} > buffer size {}",
+                offset, size, buffer.size
+            ),
+            ));
+        }
+        if !buffer.is_shared {
+            return Err(GpuError::Validation(
+                "buffer must include BufferUsages::MAP_READ to read back on CPU".to_string(),
+            ));
+        }
+        self.poll_wait();
+        let mut out = vec![0u8; size as usize];
+        if size == 0 {
+            return Ok(out);
+        }
+        unsafe {
+            let src = msg0_ptr(buffer.handle.raw(), sel(b"contents\0"));
+            if src.is_null() {
+                return Err(GpuError::DeviceError(
+                    "MTLBuffer contents() returned null".to_string(),
+                ));
+            }
+            ptr::copy_nonoverlapping(src.add(offset as usize), out.as_mut_ptr(), size as usize);
+        }
+        Ok(out)
+    }
+
+    pub(crate) fn poll_wait(&self) {
+        let guard = self.last_cmd_buf.lock().unwrap();
+        if let Some(ref cb) = *guard {
+            unsafe {
+                msg0_void(cb.raw(), sel(b"waitUntilCompleted\0"));
+            }
+        }
+    }
+
+    pub(crate) fn submit(&self, command_buffers: &[Vec<RecordedCommand>]) -> GpuResult<()> {
+        unsafe {
+            let _pool = AutoreleasePool::new();
+            let cb = msg0_id(self.queue.raw(), sel(b"commandBuffer\0"));
+            if cb.is_null() {
+                return Err(GpuError::DeviceError(
+                    "MTLCommandQueue commandBuffer returned null".to_string(),
+                ));
+            }
+            let cb_retained = ObjcHandle::retain(cb);
+
+            for cmds in command_buffers.iter() {
+                for cmd in cmds.iter() {
+                    encode_metal_command(self.device.raw(), cb, cmd)?;
+                }
+            }
+
+            msg0_void(cb, sel(b"commit\0"));
+            let mut last = self.last_cmd_buf.lock().unwrap();
+            *last = Some(cb_retained);
+            Ok(())
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Command encoding onto MTLCommandBuffer
+// ---------------------------------------------------------------------------
+
+unsafe fn encode_metal_command(device: ObjcId, cb: ObjcId, cmd: &RecordedCommand) -> GpuResult<()> {
+    match cmd {
+        RecordedCommand::CopyBufferToBuffer {
+            src,
+            src_offset,
+            dst,
+            dst_offset,
+            size,
+        } => {
+            let blit = msg0_id(cb, sel(b"blitCommandEncoder\0"));
+            let f: extern "C" fn(ObjcId, ObjcSel, ObjcId, usize, ObjcId, usize, usize) =
+                transmute(objc_msgSend as *const u8);
+            f(
+                blit,
+                sel(b"copyFromBuffer:sourceOffset:toBuffer:destinationOffset:size:\0"),
+                src.handle.raw(),
+                *src_offset as usize,
+                dst.handle.raw(),
+                *dst_offset as usize,
+                *size as usize,
+            );
+            msg0_void(blit, sel(b"endEncoding\0"));
+        }
+
+        RecordedCommand::CopyBufferToTexture {
+            src,
+            src_layout,
+            dst,
+            dst_mip,
+            dst_origin,
+            size,
+        } => {
+            let (bw, bh) = dst.format.block_dimensions();
+            let blocks_x = (size.width + bw - 1) / bw;
+            let blocks_y = (size.height + bh - 1) / bh;
+            let bpr = src_layout
+                .bytes_per_row
+                .unwrap_or(blocks_x * dst.format.block_copy_size()) as usize;
+            let rpi = src_layout.rows_per_image.unwrap_or(blocks_y) as usize;
+            let bpi = bpr * rpi;
+            let blit = msg0_id(cb, sel(b"blitCommandEncoder\0"));
+            let f: extern "C" fn(
+                ObjcId,
+                ObjcSel,
+                ObjcId,
+                usize,
+                usize,
+                usize,
+                MTLSize,
+                ObjcId,
+                usize,
+                usize,
+                MTLOrigin,
+            ) = transmute(objc_msgSend as *const u8);
+            f(
+                blit,
+                sel(
+                    b"copyFromBuffer:sourceOffset:sourceBytesPerRow:sourceBytesPerImage:sourceSize:toTexture:destinationSlice:destinationLevel:destinationOrigin:\0",
+                ),
+                src.handle.raw(),
+                src_layout.offset as usize,
+                bpr,
+                bpi,
+                MTLSize {
+                    width: size.width as usize,
+                    height: size.height as usize,
+                    depth: size.depth_or_array_layers as usize,
+                },
+                dst.handle.raw(),
+                dst_origin.z as usize,
+                *dst_mip as usize,
+                MTLOrigin {
+                    x: dst_origin.x as usize,
+                    y: dst_origin.y as usize,
+                    z: 0,
+                },
+            );
+            msg0_void(blit, sel(b"endEncoding\0"));
+        }
+
+        RecordedCommand::CopyTextureToBuffer {
+            src,
+            src_mip,
+            src_origin,
+            dst,
+            dst_layout,
+            size,
+        } => {
+            let (bw, bh) = src.format.block_dimensions();
+            let blocks_x = (size.width + bw - 1) / bw;
+            let blocks_y = (size.height + bh - 1) / bh;
+            let bpr = dst_layout
+                .bytes_per_row
+                .unwrap_or(blocks_x * src.format.block_copy_size()) as usize;
+            let rpi = dst_layout.rows_per_image.unwrap_or(blocks_y) as usize;
+            let bpi = bpr * rpi;
+            let blit = msg0_id(cb, sel(b"blitCommandEncoder\0"));
+            let f: extern "C" fn(
+                ObjcId,
+                ObjcSel,
+                ObjcId,
+                usize,
+                usize,
+                MTLOrigin,
+                MTLSize,
+                ObjcId,
+                usize,
+                usize,
+                usize,
+            ) = transmute(objc_msgSend as *const u8);
+            f(
+                blit,
+                sel(
+                    b"copyFromTexture:sourceSlice:sourceLevel:sourceOrigin:sourceSize:toBuffer:destinationOffset:destinationBytesPerRow:destinationBytesPerImage:\0",
+                ),
+                src.handle.raw(),
+                src_origin.z as usize,
+                *src_mip as usize,
+                MTLOrigin {
+                    x: src_origin.x as usize,
+                    y: src_origin.y as usize,
+                    z: 0,
+                },
+                MTLSize {
+                    width: size.width as usize,
+                    height: size.height as usize,
+                    depth: size.depth_or_array_layers as usize,
+                },
+                dst.handle.raw(),
+                dst_layout.offset as usize,
+                bpr,
+                bpi,
+            );
+            msg0_void(blit, sel(b"endEncoding\0"));
+        }
+
+        RecordedCommand::CopyTextureToTexture {
+            src,
+            src_mip,
+            src_origin,
+            dst,
+            dst_mip,
+            dst_origin,
+            size,
+        } => {
+            let blit = msg0_id(cb, sel(b"blitCommandEncoder\0"));
+            let f: extern "C" fn(
+                ObjcId,
+                ObjcSel,
+                ObjcId,
+                usize,
+                usize,
+                MTLOrigin,
+                MTLSize,
+                ObjcId,
+                usize,
+                usize,
+                MTLOrigin,
+            ) = transmute(objc_msgSend as *const u8);
+            f(
+                blit,
+                sel(
+                    b"copyFromTexture:sourceSlice:sourceLevel:sourceOrigin:sourceSize:toTexture:destinationSlice:destinationLevel:destinationOrigin:\0",
+                ),
+                src.handle.raw(),
+                src_origin.z as usize,
+                *src_mip as usize,
+                MTLOrigin {
+                    x: src_origin.x as usize,
+                    y: src_origin.y as usize,
+                    z: 0,
+                },
+                MTLSize {
+                    width: size.width as usize,
+                    height: size.height as usize,
+                    depth: size.depth_or_array_layers as usize,
+                },
+                dst.handle.raw(),
+                dst_origin.z as usize,
+                *dst_mip as usize,
+                MTLOrigin {
+                    x: dst_origin.x as usize,
+                    y: dst_origin.y as usize,
+                    z: 0,
+                },
+            );
+            msg0_void(blit, sel(b"endEncoding\0"));
+        }
+
+        RecordedCommand::ComputePass { commands } => {
+            let enc = msg0_id(cb, sel(b"computeCommandEncoder\0"));
+            let mut cur_wg = [64u32, 1, 1];
+            let set_buf: extern "C" fn(ObjcId, ObjcSel, ObjcId, usize, usize) =
+                transmute(objc_msgSend as *const u8);
+            let set_tex: extern "C" fn(ObjcId, ObjcSel, ObjcId, usize) =
+                transmute(objc_msgSend as *const u8);
+            let set_smp: extern "C" fn(ObjcId, ObjcSel, ObjcId, usize) =
+                transmute(objc_msgSend as *const u8);
+            let dispatch: extern "C" fn(ObjcId, ObjcSel, MTLSize, MTLSize) =
+                transmute(objc_msgSend as *const u8);
+            let dispatch_indirect: extern "C" fn(ObjcId, ObjcSel, ObjcId, usize, MTLSize) =
+                transmute(objc_msgSend as *const u8);
+
+            for c in commands.iter() {
+                match c {
+                    ComputeCmd::SetPipeline(pipe) => {
+                        msg1_void_id(enc, sel(b"setComputePipelineState:\0"), pipe.state.raw());
+                        cur_wg = pipe.workgroup_size;
+                    }
+                    ComputeCmd::SetBindGroup {
+                        group,
+                        entries,
+                        dynamic_offsets,
+                    } => {
+                        let mut dyn_idx = 0usize;
+                        for e in entries.iter() {
+                            if !e.visibility.contains(ShaderStages::COMPUTE) {
+                                continue;
+                            }
+                            match &e.resource {
+                                BoundResource::Buffer { buffer, offset, .. } => {
+                                    let idx = (*group * 6 + e.binding) as usize;
+                                    let extra = if dyn_idx < dynamic_offsets.len() {
+                                        let v = dynamic_offsets[dyn_idx] as u64;
+                                        dyn_idx += 1;
+                                        v
+                                    } else {
+                                        0
+                                    };
+                                    set_buf(
+                                        enc,
+                                        sel(b"setBuffer:offset:atIndex:\0"),
+                                        buffer.handle.raw(),
+                                        (*offset + extra) as usize,
+                                        idx,
+                                    );
+                                }
+                                BoundResource::TextureView(tv) => {
+                                    let idx = (*group * 8 + e.binding) as usize;
+                                    set_tex(
+                                        enc,
+                                        sel(b"setTexture:atIndex:\0"),
+                                        tv.handle.raw(),
+                                        idx,
+                                    );
+                                }
+                                BoundResource::Sampler(s) => {
+                                    let idx = (*group * 4 + e.binding) as usize;
+                                    set_smp(
+                                        enc,
+                                        sel(b"setSamplerState:atIndex:\0"),
+                                        s.handle.raw(),
+                                        idx,
+                                    );
+                                }
+                                BoundResource::TextureViewArray(views) => {
+                                    let base = (*group * 8 + e.binding) as usize;
+                                    for (vi, tv) in views.iter().enumerate() {
+                                        set_tex(
+                                            enc,
+                                            sel(b"setTexture:atIndex:\0"),
+                                            tv.handle.raw(),
+                                            base + vi,
+                                        );
+                                    }
+                                }
+                                BoundResource::BufferArray(bufs) => {
+                                    let base = (*group * 6 + e.binding) as usize;
+                                    for (bi, b) in bufs.iter().enumerate() {
+                                        set_buf(
+                                            enc,
+                                            sel(b"setBuffer:offset:atIndex:\0"),
+                                            b.handle.raw(),
+                                            0,
+                                            base + bi,
+                                        );
+                                    }
+                                }
+                                BoundResource::AccelerationStructure(tlas) => {
+                                    let idx = (*group * 6 + e.binding) as usize;
+                                    let set_as: extern "C" fn(ObjcId, ObjcSel, ObjcId, usize) =
+                                        transmute(objc_msgSend as *const u8);
+                                    set_as(
+                                        enc,
+                                        sel(b"setAccelerationStructure:atBufferIndex:\0"),
+                                        tlas.accel.raw(),
+                                        idx,
+                                    );
+                                    let use_res: extern "C" fn(ObjcId, ObjcSel, ObjcId, usize) =
+                                        transmute(objc_msgSend as *const u8);
+                                    let blases = tlas.referenced_blases.lock().unwrap();
+                                    for b in blases.iter() {
+                                        use_res(enc, sel(b"useResource:usage:\0"), b.raw(), 1);
+                                    }
+                                }
+                            }
+                        }
+                    }
+                    ComputeCmd::DispatchWorkgroups { x, y, z } => {
+                        dispatch(
+                            enc,
+                            sel(b"dispatchThreadgroups:threadsPerThreadgroup:\0"),
+                            MTLSize {
+                                width: *x as usize,
+                                height: *y as usize,
+                                depth: *z as usize,
+                            },
+                            MTLSize {
+                                width: cur_wg[0] as usize,
+                                height: cur_wg[1] as usize,
+                                depth: cur_wg[2] as usize,
+                            },
+                        );
+                    }
+                    ComputeCmd::DispatchWorkgroupsIndirect {
+                        indirect_buffer,
+                        indirect_offset,
+                    } => {
+                        dispatch_indirect(
+                            enc,
+                            sel(
+                                b"dispatchThreadgroupsWithIndirectBuffer:indirectBufferOffset:threadsPerThreadgroup:\0",
+                            ),
+                            indirect_buffer.handle.raw(),
+                            *indirect_offset as usize,
+                            MTLSize {
+                                width: cur_wg[0] as usize,
+                                height: cur_wg[1] as usize,
+                                depth: cur_wg[2] as usize,
+                            },
+                        );
+                    }
+                }
+            }
+            msg0_void(enc, sel(b"endEncoding\0"));
+        }
+
+        RecordedCommand::RenderPass {
+            color_attachments,
+            depth_stencil_attachment,
+            commands,
+        } => {
+            let rp_desc = msg0_id(
+                cls(b"MTLRenderPassDescriptor\0"),
+                sel(b"renderPassDescriptor\0"),
+            );
+            for rc in commands.iter() {
+                if let RenderCmd::BeginOcclusionQuery { query_set, .. } = rc {
+                    msg1_void_id(
+                        rp_desc,
+                        sel(b"setVisibilityResultBuffer:\0"),
+                        query_set.buffer.raw(),
+                    );
+                    break;
+                }
+            }
+            let color_arr = msg0_id(rp_desc, sel(b"colorAttachments\0"));
+            let set_cc: extern "C" fn(ObjcId, ObjcSel, MTLClearColor) =
+                transmute(objc_msgSend as *const u8);
+
+            for (i, att) in color_attachments.iter().enumerate() {
+                let ca = msg1_id_usize(color_arr, sel(b"objectAtIndexedSubscript:\0"), i);
+                msg1_void_id(ca, sel(b"setTexture:\0"), att.view.handle.raw());
+                match att.load_op {
+                    LoadOp::Clear(Color { r, g, b, a }) => {
+                        msg1_void_usize(ca, sel(b"setLoadAction:\0"), 2); // Clear
+                        set_cc(
+                            ca,
+                            sel(b"setClearColor:\0"),
+                            MTLClearColor {
+                                red: r,
+                                green: g,
+                                blue: b,
+                                alpha: a,
+                            },
+                        );
+                    }
+                    LoadOp::Load => {
+                        msg1_void_usize(ca, sel(b"setLoadAction:\0"), 1); // Load
+                    }
+                }
+                if let Some(ref rt) = att.resolve_target {
+                    msg1_void_id(ca, sel(b"setResolveTexture:\0"), rt.handle.raw());
+                    let store = match att.store_op {
+                        StoreOp::Store => 3,   // MTLStoreActionStoreAndMultisampleResolve
+                        StoreOp::Discard => 2, // MTLStoreActionMultisampleResolve
+                    };
+                    msg1_void_usize(ca, sel(b"setStoreAction:\0"), store);
+                } else {
+                    let store = match att.store_op {
+                        StoreOp::Store => 1,
+                        StoreOp::Discard => 0,
+                    };
+                    msg1_void_usize(ca, sel(b"setStoreAction:\0"), store);
+                }
+            }
+
+            if let Some(ref ds) = *depth_stencil_attachment {
+                let da = msg0_id(rp_desc, sel(b"depthAttachment\0"));
+                msg1_void_id(da, sel(b"setTexture:\0"), ds.view.handle.raw());
+                if let Some(op) = ds.depth_load_op {
+                    match op {
+                        LoadOp::Clear(v) => {
+                            msg1_void_usize(da, sel(b"setLoadAction:\0"), 2);
+                            msg1_void_f64(da, sel(b"setClearDepth:\0"), v as f64);
+                        }
+                        LoadOp::Load => {
+                            msg1_void_usize(da, sel(b"setLoadAction:\0"), 1);
+                        }
+                    }
+                }
+                if let Some(sop) = ds.depth_store_op {
+                    let s = match sop {
+                        StoreOp::Store => 1,
+                        StoreOp::Discard => 0,
+                    };
+                    msg1_void_usize(da, sel(b"setStoreAction:\0"), s);
+                }
+                if ds.stencil_load_op.is_some() || ds.stencil_store_op.is_some() {
+                    let sa = msg0_id(rp_desc, sel(b"stencilAttachment\0"));
+                    msg1_void_id(sa, sel(b"setTexture:\0"), ds.view.handle.raw());
+                    if let Some(op) = ds.stencil_load_op {
+                        match op {
+                            LoadOp::Clear(v) => {
+                                msg1_void_usize(sa, sel(b"setLoadAction:\0"), 2);
+                                let set_u32: extern "C" fn(ObjcId, ObjcSel, u32) =
+                                    transmute(objc_msgSend as *const u8);
+                                set_u32(sa, sel(b"setClearStencil:\0"), v);
+                            }
+                            LoadOp::Load => {
+                                msg1_void_usize(sa, sel(b"setLoadAction:\0"), 1);
+                            }
+                        }
+                    }
+                    if let Some(sop) = ds.stencil_store_op {
+                        let s = match sop {
+                            StoreOp::Store => 1,
+                            StoreOp::Discard => 0,
+                        };
+                        msg1_void_usize(sa, sel(b"setStoreAction:\0"), s);
+                    }
+                }
+            }
+
+            let enc = msg1_id_id(cb, sel(b"renderCommandEncoderWithDescriptor:\0"), rp_desc);
+            let mut cur_prim: usize = 3; // Triangle
+            let mut cur_idx_buf: Option<(ObjcId, usize, u64)> = None;
+
+            let set_buf: extern "C" fn(ObjcId, ObjcSel, ObjcId, usize, usize) =
+                transmute(objc_msgSend as *const u8);
+            let set_tex: extern "C" fn(ObjcId, ObjcSel, ObjcId, usize) =
+                transmute(objc_msgSend as *const u8);
+            let set_smp: extern "C" fn(ObjcId, ObjcSel, ObjcId, usize) =
+                transmute(objc_msgSend as *const u8);
+            let set_vp: extern "C" fn(ObjcId, ObjcSel, MTLViewport) =
+                transmute(objc_msgSend as *const u8);
+            let set_sc: extern "C" fn(ObjcId, ObjcSel, MTLScissorRect) =
+                transmute(objc_msgSend as *const u8);
+            let draw_prim: extern "C" fn(ObjcId, ObjcSel, usize, usize, usize, usize, usize) =
+                transmute(objc_msgSend as *const u8);
+            let draw_idx: extern "C" fn(
+                ObjcId,
+                ObjcSel,
+                usize,
+                usize,
+                usize,
+                ObjcId,
+                usize,
+                usize,
+                isize,
+                usize,
+            ) = transmute(objc_msgSend as *const u8);
+            let draw_prim_indirect: extern "C" fn(ObjcId, ObjcSel, usize, ObjcId, usize) =
+                transmute(objc_msgSend as *const u8);
+            let draw_idx_indirect: extern "C" fn(
+                ObjcId,
+                ObjcSel,
+                usize,
+                usize,
+                ObjcId,
+                usize,
+                ObjcId,
+                usize,
+            ) = transmute(objc_msgSend as *const u8);
+
+            for rc in commands.iter() {
+                match rc {
+                    RenderCmd::SetPipeline(pipe) => {
+                        msg1_void_id(enc, sel(b"setRenderPipelineState:\0"), pipe.state.raw());
+                        msg1_void_usize(enc, sel(b"setCullMode:\0"), pipe.cull_mode);
+                        msg1_void_usize(enc, sel(b"setFrontFacingWinding:\0"), pipe.front_face);
+                        if let Some(ref ds) = pipe.depth_stencil {
+                            msg1_void_id(enc, sel(b"setDepthStencilState:\0"), ds.raw());
+                        }
+                        cur_prim = pipe.primitive;
+                    }
+                    RenderCmd::SetBindGroup {
+                        group,
+                        entries,
+                        dynamic_offsets,
+                    } => {
+                        let mut dyn_idx = 0usize;
+                        for e in entries.iter() {
+                            match &e.resource {
+                                BoundResource::Buffer { buffer, offset, .. } => {
+                                    let idx = (*group * 6 + e.binding) as usize;
+                                    let extra = if dyn_idx < dynamic_offsets.len() {
+                                        let v = dynamic_offsets[dyn_idx] as u64;
+                                        dyn_idx += 1;
+                                        v
+                                    } else {
+                                        0
+                                    };
+                                    let total_off = (*offset + extra) as usize;
+                                    if e.visibility.contains(ShaderStages::VERTEX) {
+                                        set_buf(
+                                            enc,
+                                            sel(b"setVertexBuffer:offset:atIndex:\0"),
+                                            buffer.handle.raw(),
+                                            total_off,
+                                            idx,
+                                        );
+                                    }
+                                    if e.visibility.contains(ShaderStages::FRAGMENT) {
+                                        set_buf(
+                                            enc,
+                                            sel(b"setFragmentBuffer:offset:atIndex:\0"),
+                                            buffer.handle.raw(),
+                                            total_off,
+                                            idx,
+                                        );
+                                    }
+                                }
+                                BoundResource::TextureView(tv) => {
+                                    let idx = (*group * 8 + e.binding) as usize;
+                                    if e.visibility.contains(ShaderStages::VERTEX) {
+                                        set_tex(
+                                            enc,
+                                            sel(b"setVertexTexture:atIndex:\0"),
+                                            tv.handle.raw(),
+                                            idx,
+                                        );
+                                    }
+                                    if e.visibility.contains(ShaderStages::FRAGMENT) {
+                                        set_tex(
+                                            enc,
+                                            sel(b"setFragmentTexture:atIndex:\0"),
+                                            tv.handle.raw(),
+                                            idx,
+                                        );
+                                    }
+                                }
+                                BoundResource::Sampler(s) => {
+                                    let idx = (*group * 4 + e.binding) as usize;
+                                    if e.visibility.contains(ShaderStages::VERTEX) {
+                                        set_smp(
+                                            enc,
+                                            sel(b"setVertexSamplerState:atIndex:\0"),
+                                            s.handle.raw(),
+                                            idx,
+                                        );
+                                    }
+                                    if e.visibility.contains(ShaderStages::FRAGMENT) {
+                                        set_smp(
+                                            enc,
+                                            sel(b"setFragmentSamplerState:atIndex:\0"),
+                                            s.handle.raw(),
+                                            idx,
+                                        );
+                                    }
+                                }
+                                BoundResource::TextureViewArray(views) => {
+                                    let base = (*group * 8 + e.binding) as usize;
+                                    for (vi, tv) in views.iter().enumerate() {
+                                        if e.visibility.contains(ShaderStages::VERTEX) {
+                                            set_tex(
+                                                enc,
+                                                sel(b"setVertexTexture:atIndex:\0"),
+                                                tv.handle.raw(),
+                                                base + vi,
+                                            );
+                                        }
+                                        if e.visibility.contains(ShaderStages::FRAGMENT) {
+                                            set_tex(
+                                                enc,
+                                                sel(b"setFragmentTexture:atIndex:\0"),
+                                                tv.handle.raw(),
+                                                base + vi,
+                                            );
+                                        }
+                                    }
+                                }
+                                BoundResource::BufferArray(bufs) => {
+                                    let base = (*group * 6 + e.binding) as usize;
+                                    for (bi, b) in bufs.iter().enumerate() {
+                                        if e.visibility.contains(ShaderStages::VERTEX) {
+                                            set_buf(
+                                                enc,
+                                                sel(b"setVertexBuffer:offset:atIndex:\0"),
+                                                b.handle.raw(),
+                                                0,
+                                                base + bi,
+                                            );
+                                        }
+                                        if e.visibility.contains(ShaderStages::FRAGMENT) {
+                                            set_buf(
+                                                enc,
+                                                sel(b"setFragmentBuffer:offset:atIndex:\0"),
+                                                b.handle.raw(),
+                                                0,
+                                                base + bi,
+                                            );
+                                        }
+                                    }
+                                }
+                                BoundResource::AccelerationStructure(tlas) => {
+                                    let idx = (*group * 6 + e.binding) as usize;
+                                    let set_as: extern "C" fn(ObjcId, ObjcSel, ObjcId, usize) =
+                                        transmute(objc_msgSend as *const u8);
+                                    if e.visibility.contains(ShaderStages::VERTEX) {
+                                        set_as(
+                                            enc,
+                                            sel(b"setVertexAccelerationStructure:atBufferIndex:\0"),
+                                            tlas.accel.raw(),
+                                            idx,
+                                        );
+                                    }
+                                    if e.visibility.contains(ShaderStages::FRAGMENT) {
+                                        set_as(
+                                            enc,
+                                            sel(
+                                                b"setFragmentAccelerationStructure:atBufferIndex:\0",
+                                            ),
+                                            tlas.accel.raw(),
+                                            idx,
+                                        );
+                                    }
+                                    let use_res: extern "C" fn(ObjcId, ObjcSel, ObjcId, usize) =
+                                        transmute(objc_msgSend as *const u8);
+                                    let blases = tlas.referenced_blases.lock().unwrap();
+                                    for b in blases.iter() {
+                                        use_res(enc, sel(b"useResource:usage:\0"), b.raw(), 1);
+                                    }
+                                }
+                            }
+                        }
+                    }
+                    RenderCmd::SetVertexBuffer {
+                        slot,
+                        buffer,
+                        offset,
+                    } => {
+                        set_buf(
+                            enc,
+                            sel(b"setVertexBuffer:offset:atIndex:\0"),
+                            buffer.handle.raw(),
+                            *offset as usize,
+                            (VERTEX_BUFFER_SLOT_BASE + *slot) as usize,
+                        );
+                    }
+                    RenderCmd::SetIndexBuffer {
+                        buffer,
+                        format,
+                        offset,
+                    } => {
+                        cur_idx_buf =
+                            Some((buffer.handle.raw(), to_mtl_index_type(*format), *offset));
+                    }
+                    RenderCmd::SetViewport {
+                        x,
+                        y,
+                        width,
+                        height,
+                        min_depth,
+                        max_depth,
+                    } => {
+                        set_vp(
+                            enc,
+                            sel(b"setViewport:\0"),
+                            MTLViewport {
+                                origin_x: *x as f64,
+                                origin_y: *y as f64,
+                                width: *width as f64,
+                                height: *height as f64,
+                                znear: *min_depth as f64,
+                                zfar: *max_depth as f64,
+                            },
+                        );
+                    }
+                    RenderCmd::SetScissorRect {
+                        x,
+                        y,
+                        width,
+                        height,
+                    } => {
+                        set_sc(
+                            enc,
+                            sel(b"setScissorRect:\0"),
+                            MTLScissorRect {
+                                x: *x as usize,
+                                y: *y as usize,
+                                width: *width as usize,
+                                height: *height as usize,
+                            },
+                        );
+                    }
+                    RenderCmd::SetStencilReference(ref_val) => {
+                        let set_ref: extern "C" fn(ObjcId, ObjcSel, u32) =
+                            transmute(objc_msgSend as *const u8);
+                        set_ref(enc, sel(b"setStencilReferenceValue:\0"), *ref_val);
+                    }
+                    RenderCmd::SetBlendConstant(c) => {
+                        let set_bc: extern "C" fn(ObjcId, ObjcSel, f32, f32, f32, f32) =
+                            transmute(objc_msgSend as *const u8);
+                        set_bc(
+                            enc,
+                            sel(b"setBlendColorRed:green:blue:alpha:\0"),
+                            c.r as f32,
+                            c.g as f32,
+                            c.b as f32,
+                            c.a as f32,
+                        );
+                    }
+                    RenderCmd::BeginOcclusionQuery { query_index, .. } => {
+                        let set_vis: extern "C" fn(ObjcId, ObjcSel, usize, usize) =
+                            transmute(objc_msgSend as *const u8);
+                        // MTLVisibilityResultModeCounting = 2
+                        set_vis(
+                            enc,
+                            sel(b"setVisibilityResultMode:offset:\0"),
+                            2,
+                            (*query_index as usize) * 8,
+                        );
+                    }
+                    RenderCmd::EndOcclusionQuery => {
+                        let set_vis: extern "C" fn(ObjcId, ObjcSel, usize, usize) =
+                            transmute(objc_msgSend as *const u8);
+                        // MTLVisibilityResultModeDisabled = 0
+                        set_vis(enc, sel(b"setVisibilityResultMode:offset:\0"), 0, 0);
+                    }
+                    RenderCmd::Draw {
+                        vertex_count,
+                        instance_count,
+                        first_vertex,
+                        first_instance,
+                    } => {
+                        draw_prim(
+                            enc,
+                            sel(
+                                b"drawPrimitives:vertexStart:vertexCount:instanceCount:baseInstance:\0",
+                            ),
+                            cur_prim,
+                            *first_vertex as usize,
+                            *vertex_count as usize,
+                            *instance_count as usize,
+                            *first_instance as usize,
+                        );
+                    }
+                    RenderCmd::DrawIndexed {
+                        index_count,
+                        instance_count,
+                        first_index,
+                        base_vertex,
+                        first_instance,
+                    } => {
+                        if let Some((ib_ptr, idx_ty, base_off)) = cur_idx_buf {
+                            let elem_size: u64 = if idx_ty == 0 { 2 } else { 4 };
+                            let byte_off = base_off + (*first_index as u64) * elem_size;
+                            draw_idx(
+                                enc,
+                                sel(
+                                    b"drawIndexedPrimitives:indexCount:indexType:indexBuffer:indexBufferOffset:instanceCount:baseVertex:baseInstance:\0",
+                                ),
+                                cur_prim,
+                                *index_count as usize,
+                                idx_ty,
+                                ib_ptr,
+                                byte_off as usize,
+                                *instance_count as usize,
+                                *base_vertex as isize,
+                                *first_instance as usize,
+                            );
+                        }
+                    }
+                    RenderCmd::DrawIndirect {
+                        indirect_buffer,
+                        indirect_offset,
+                    } => {
+                        draw_prim_indirect(
+                            enc,
+                            sel(b"drawPrimitives:indirectBuffer:indirectBufferOffset:\0"),
+                            cur_prim,
+                            indirect_buffer.handle.raw(),
+                            *indirect_offset as usize,
+                        );
+                    }
+                    RenderCmd::DrawIndexedIndirect {
+                        indirect_buffer,
+                        indirect_offset,
+                    } => {
+                        if let Some((ib_ptr, idx_ty, base_off)) = cur_idx_buf {
+                            draw_idx_indirect(
+                                enc,
+                                sel(
+                                    b"drawIndexedPrimitives:indexType:indexBuffer:indexBufferOffset:indirectBuffer:indirectBufferOffset:\0",
+                                ),
+                                cur_prim,
+                                idx_ty,
+                                ib_ptr,
+                                base_off as usize,
+                                indirect_buffer.handle.raw(),
+                                *indirect_offset as usize,
+                            );
+                        }
+                    }
+                }
+            }
+            msg0_void(enc, sel(b"endEncoding\0"));
+        }
+
+        RecordedCommand::WriteTimestamp {
+            query_set,
+            query_index,
+        } => {
+            let ns = (CACurrentMediaTime() * 1_000_000_000.0) as u64;
+            let bytes = ns.to_le_bytes();
+            let dst = msg0_ptr(query_set.buffer.raw(), sel(b"contents\0"));
+            if !dst.is_null() {
+                ptr::copy_nonoverlapping(bytes.as_ptr(), dst.add((*query_index as usize) * 8), 8);
+            }
+        }
+
+        RecordedCommand::ResolveQuerySet {
+            query_set,
+            first_query,
+            query_count,
+            destination,
+            destination_offset,
+        } => {
+            if *query_count > 0 {
+                let blit = msg0_id(cb, sel(b"blitCommandEncoder\0"));
+                let f: extern "C" fn(ObjcId, ObjcSel, ObjcId, usize, ObjcId, usize, usize) =
+                    transmute(objc_msgSend as *const u8);
+                f(
+                    blit,
+                    sel(b"copyFromBuffer:sourceOffset:toBuffer:destinationOffset:size:\0"),
+                    query_set.buffer.raw(),
+                    (*first_query as usize) * 8,
+                    destination.handle.raw(),
+                    *destination_offset as usize,
+                    (*query_count as usize) * 8,
+                );
+                msg0_void(blit, sel(b"endEncoding\0"));
+            }
+        }
+
+        RecordedCommand::BuildAccelerationStructures {
+            blas_builds,
+            tlas_builds,
+        } => {
+            let as_enc = msg0_id(cb, sel(b"accelerationStructureCommandEncoder\0"));
+            if as_enc.is_null() {
+                return Err(GpuError::Unsupported(
+                    "MTLCommandBuffer accelerationStructureCommandEncoder returned null"
+                        .to_string(),
+                ));
+            }
+            let new_buf: extern "C" fn(ObjcId, ObjcSel, usize, usize) -> ObjcId =
+                transmute(objc_msgSend as *const u8);
+            let get_sizes: extern "C" fn(ObjcId, ObjcSel, ObjcId) -> MTLAccelerationStructureSizes =
+                transmute(objc_msgSend as *const u8);
+            let build_as: extern "C" fn(ObjcId, ObjcSel, ObjcId, ObjcId, ObjcId, usize) =
+                transmute(objc_msgSend as *const u8);
+            let mut temp_bufs: Vec<ObjcHandle> = Vec::new();
+
+            for (blas, geoms) in blas_builds.iter() {
+                let prim_desc = msg0_id(
+                    cls(b"MTLPrimitiveAccelerationStructureDescriptor\0"),
+                    sel(b"descriptor\0"),
+                );
+                let arr = msg0_id(cls(b"NSMutableArray\0"), sel(b"array\0"));
+                for g in geoms.iter() {
+                    let gd = msg0_id(
+                        cls(b"MTLAccelerationStructureTriangleGeometryDescriptor\0"),
+                        sel(b"descriptor\0"),
+                    );
+                    msg1_void_id(gd, sel(b"setVertexBuffer:\0"), g.vertex_buffer.handle.raw());
+                    msg1_void_usize(
+                        gd,
+                        sel(b"setVertexBufferOffset:\0"),
+                        g.vertex_offset as usize,
+                    );
+                    msg1_void_usize(gd, sel(b"setVertexStride:\0"), g.vertex_stride as usize);
+                    msg1_void_usize(
+                        gd,
+                        sel(b"setVertexFormat:\0"),
+                        to_mtl_vertex_format(g.vertex_format),
+                    );
+                    let tri_count = g.index_count.unwrap_or(g.vertex_count) / 3;
+                    msg1_void_usize(gd, sel(b"setTriangleCount:\0"), tri_count as usize);
+                    if let Some(ref ib) = g.index_buffer {
+                        msg1_void_id(gd, sel(b"setIndexBuffer:\0"), ib.handle.raw());
+                        msg1_void_usize(
+                            gd,
+                            sel(b"setIndexBufferOffset:\0"),
+                            g.index_offset as usize,
+                        );
+                        if let Some(ifmt) = g.index_format {
+                            msg1_void_usize(gd, sel(b"setIndexType:\0"), to_mtl_index_type(ifmt));
+                        }
+                    }
+                    msg1_void_id(arr, sel(b"addObject:\0"), gd);
+                }
+                msg1_void_id(prim_desc, sel(b"setGeometryDescriptors:\0"), arr);
+                let sizes = get_sizes(
+                    device,
+                    sel(b"accelerationStructureSizesWithDescriptor:\0"),
+                    prim_desc,
+                );
+                let scratch_sz = sizes
+                    .build_scratch_buffer_size
+                    .max(blas.scratch_size)
+                    .max(256);
+                let scratch = new_buf(
+                    device,
+                    sel(b"newBufferWithLength:options:\0"),
+                    scratch_sz,
+                    2 << 4, // MTLResourceStorageModePrivate
+                );
+                if !scratch.is_null() {
+                    build_as(
+                        as_enc,
+                        sel(
+                            b"buildAccelerationStructure:descriptor:scratchBuffer:scratchBufferOffset:\0",
+                        ),
+                        blas.accel.raw(),
+                        prim_desc,
+                        scratch,
+                        0,
+                    );
+                    temp_bufs.push(ObjcHandle::from_owned(scratch));
+                }
+            }
+
+            for (tlas, instances) in tlas_builds.iter() {
+                let inst_desc = msg0_id(
+                    cls(b"MTLInstanceAccelerationStructureDescriptor\0"),
+                    sel(b"descriptor\0"),
+                );
+                let blas_arr = msg0_id(cls(b"NSMutableArray\0"), sel(b"array\0"));
+                let mut ref_blases: Vec<Arc<ObjcHandle>> = Vec::with_capacity(instances.len());
+                let stride = std::mem::size_of::<MTLAccelerationStructureInstanceDescriptor>();
+                let inst_buf_len = (instances.len().max(1)) * stride;
+                let inst_buf = new_buf(
+                    device,
+                    sel(b"newBufferWithLength:options:\0"),
+                    inst_buf_len,
+                    0, // MTLResourceStorageModeShared
+                );
+                if !inst_buf.is_null() {
+                    let dst = msg0_ptr(inst_buf, sel(b"contents\0"))
+                        as *mut MTLAccelerationStructureInstanceDescriptor;
+                    for (idx, inst) in instances.iter().enumerate() {
+                        msg1_void_id(blas_arr, sel(b"addObject:\0"), inst.blas.accel.raw());
+                        ref_blases.push(inst.blas.accel.clone());
+                        let m = &inst.transform;
+                        // Convert 3x4 row-major to Metal 4x3 column-major (MTLPackedFloat4x3)
+                        let packed = [
+                            m[0], m[4], m[8], // col 0
+                            m[1], m[5], m[9], // col 1
+                            m[2], m[6], m[10], // col 2
+                            m[3], m[7], m[11], // col 3 (translation)
+                        ];
+                        *dst.add(idx) = MTLAccelerationStructureInstanceDescriptor {
+                            transform: packed,
+                            options: if inst.opaque { 4 } else { 0 },
+                            mask: inst.mask as u32,
+                            intersection_function_table_offset: 0,
+                            acceleration_structure_index: idx as u32,
+                        };
+                    }
+                    msg1_void_id(
+                        inst_desc,
+                        sel(b"setInstancedAccelerationStructures:\0"),
+                        blas_arr,
+                    );
+                    msg1_void_usize(inst_desc, sel(b"setInstanceCount:\0"), instances.len());
+                    msg1_void_id(inst_desc, sel(b"setInstanceDescriptorBuffer:\0"), inst_buf);
+                    msg1_void_usize(inst_desc, sel(b"setInstanceDescriptorStride:\0"), stride);
+
+                    let sizes = get_sizes(
+                        device,
+                        sel(b"accelerationStructureSizesWithDescriptor:\0"),
+                        inst_desc,
+                    );
+                    let scratch_sz = sizes
+                        .build_scratch_buffer_size
+                        .max(tlas.scratch_size)
+                        .max(256);
+                    let scratch = new_buf(
+                        device,
+                        sel(b"newBufferWithLength:options:\0"),
+                        scratch_sz,
+                        2 << 4,
+                    );
+                    if !scratch.is_null() {
+                        build_as(
+                            as_enc,
+                            sel(
+                                b"buildAccelerationStructure:descriptor:scratchBuffer:scratchBufferOffset:\0",
+                            ),
+                            tlas.accel.raw(),
+                            inst_desc,
+                            scratch,
+                            0,
+                        );
+                        temp_bufs.push(ObjcHandle::from_owned(scratch));
+                    }
+                    temp_bufs.push(ObjcHandle::from_owned(inst_buf));
+                }
+                *tlas.referenced_blases.lock().unwrap() = ref_blases;
+            }
+
+            msg0_void(as_enc, sel(b"endEncoding\0"));
+        }
+    }
+    Ok(())
+}
+
+// ---------------------------------------------------------------------------
+// Buffer, Texture, Surface methods
+// ---------------------------------------------------------------------------
+
+impl HalBuffer {
+    pub(crate) fn write_mapped(&self, offset: u64, data: &[u8]) -> GpuResult<()> {
+        if !self.is_shared {
+            return Err(GpuError::Validation(
+                "cannot write directly to a private GPU buffer; use queue.write_buffer".to_string(),
+            ));
+        }
+        if offset + (data.len() as u64) > self.size {
+            return Err(GpuError::Validation(
+                "write_mapped out of bounds".to_string(),
+            ));
+        }
+        if data.is_empty() {
+            return Ok(());
+        }
+        unsafe {
+            let dst = msg0_ptr(self.handle.raw(), sel(b"contents\0"));
+            if dst.is_null() {
+                return Err(GpuError::DeviceError(
+                    "MTLBuffer contents() returned null".to_string(),
+                ));
+            }
+            ptr::copy_nonoverlapping(data.as_ptr(), dst.add(offset as usize), data.len());
+        }
+        Ok(())
+    }
+}
+
+impl HalTexture {
+    pub(crate) fn create_view(&self, desc: &TextureViewDescriptor) -> GpuResult<HalTextureView> {
+        let fmt = desc.format.unwrap_or(self.format);
+        if fmt == self.format && desc.base_mip_level == 0 && desc.base_array_layer == 0 {
+            return Ok(HalTextureView {
+                handle: self.handle.clone(),
+                _format: fmt,
+            });
+        }
+        unsafe {
+            let _pool = AutoreleasePool::new();
+            let view = msg1_id_usize(
+                self.handle.raw(),
+                sel(b"newTextureViewWithPixelFormat:\0"),
+                to_mtl_pixel_format(fmt),
+            );
+            if view.is_null() {
+                return Err(GpuError::ResourceCreation(
+                    "MTLTexture newTextureViewWithPixelFormat returned null".to_string(),
+                ));
+            }
+            Ok(HalTextureView {
+                handle: Arc::new(ObjcHandle::from_owned(view)),
+                _format: fmt,
+            })
+        }
+    }
+}
+
+impl HalSurface {
+    pub(crate) fn get_capabilities(&self, _adapter: &HalAdapter) -> SurfaceCapabilities {
+        SurfaceCapabilities {
+            formats: vec![
+                TextureFormat::Bgra8UnormSrgb,
+                TextureFormat::Bgra8Unorm,
+                TextureFormat::Rgba16Float,
+            ],
+            present_modes: vec![PresentMode::Fifo, PresentMode::Immediate],
+            alpha_modes: vec![
+                CompositeAlphaMode::Opaque,
+                CompositeAlphaMode::PostMultiplied,
+            ],
+        }
+    }
+
+    pub(crate) fn configure(
+        &mut self,
+        device: &HalDevice,
+        config: &SurfaceConfiguration,
+    ) -> GpuResult<()> {
+        if config.width == 0 || config.height == 0 {
+            return Err(GpuError::SurfaceError(
+                "surface width and height must be non-zero".to_string(),
+            ));
+        }
+        unsafe {
+            let _pool = AutoreleasePool::new();
+            let layer = self.layer.raw();
+            msg1_void_id(layer, sel(b"setDevice:\0"), device.device.raw());
+            msg1_void_usize(
+                layer,
+                sel(b"setPixelFormat:\0"),
+                to_mtl_pixel_format(config.format),
+            );
+            let set_size: extern "C" fn(ObjcId, ObjcSel, CGSize) =
+                transmute(objc_msgSend as *const u8);
+            set_size(
+                layer,
+                sel(b"setDrawableSize:\0"),
+                CGSize {
+                    width: config.width as f64,
+                    height: config.height as f64,
+                },
+            );
+            let fb_only = config.usage == TextureUsages::RENDER_ATTACHMENT;
+            msg1_void_bool(layer, sel(b"setFramebufferOnly:\0"), fb_only);
+            let vsync = config.present_mode != PresentMode::Immediate;
+            msg1_void_bool(layer, sel(b"setDisplaySyncEnabled:\0"), vsync);
+        }
+        self.queue = Some(device.queue.clone());
+        Ok(())
+    }
+
+    pub(crate) fn get_current_texture(&self) -> GpuResult<HalSurfaceTexture> {
+        let queue = self.queue.as_ref().ok_or_else(|| {
+            GpuError::SurfaceError(
+                "surface must be configured before acquiring a texture".to_string(),
+            )
+        })?;
+        unsafe {
+            let _pool = AutoreleasePool::new();
+            let drawable = msg0_id(self.layer.raw(), sel(b"nextDrawable\0"));
+            if drawable.is_null() {
+                return Err(GpuError::SurfaceError(
+                    "CAMetalLayer nextDrawable returned null".to_string(),
+                ));
+            }
+            let tex = msg0_id(drawable, sel(b"texture\0"));
+            if tex.is_null() {
+                return Err(GpuError::SurfaceError(
+                    "CAMetalDrawable texture returned null".to_string(),
+                ));
+            }
+            Ok(HalSurfaceTexture {
+                drawable: ObjcHandle::retain(drawable),
+                texture: Arc::new(ObjcHandle::retain(tex)),
+                queue: queue.clone(),
+            })
+        }
+    }
+}
+
+impl HalSurfaceTexture {
+    pub(crate) fn create_view(&self, format: TextureFormat) -> HalTextureView {
+        HalTextureView {
+            handle: self.texture.clone(),
+            _format: format,
+        }
+    }
+
+    pub(crate) fn present(self) -> GpuResult<()> {
+        unsafe {
+            let _pool = AutoreleasePool::new();
+            let cb = msg0_id(self.queue.raw(), sel(b"commandBuffer\0"));
+            if cb.is_null() {
+                return Err(GpuError::SurfaceError(
+                    "failed to create command buffer for presentation".to_string(),
+                ));
+            }
+            msg1_void_id(cb, sel(b"presentDrawable:\0"), self.drawable.raw());
+            msg0_void(cb, sel(b"commit\0"));
+        }
+        Ok(())
+    }
+}

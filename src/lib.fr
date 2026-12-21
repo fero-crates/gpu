@@ -1,0 +1,1413 @@
+//! Cross-platform, safe, WebGPU-inspired GPU compute and rendering library for Fero.
+//!
+//! Written in pure Fero with zero third-party C dependencies:
+//!
+//! * **macOS**: Native `Metal.framework` and `QuartzCore.framework` (`CAMetalLayer`) via the
+//!   Objective-C runtime.
+//! * **Windows**: Native Direct3D 12 (`d3d12.dll` / `dxgi.dll` / `d3dcompiler_47.dll`) and dynamic
+//!   Vulkan 1.1 (`vulkan-1.dll`).
+//! * **Linux / Android**: Dynamic Vulkan 1.1 (`libvulkan.so.1`) loader.
+//! * **Web (`js-wasm32`)**: Browser WebGPU (`navigator.gpu`).
+//!
+//! # Examples
+//!
+//! ```
+//! use gpu::{Backends, Instance, RequestAdapterOptions};
+//!
+//! let instance = Instance::new(Backends::PRIMARY);
+//! let _adapters = instance.enumerate_adapters();
+//! let _opts = RequestAdapterOptions::default();
+//! ```
+
+#![deny(missing_docs)]
+
+mod error;
+mod hal;
+mod shader;
+mod types;
+
+use std::{
+    future::Future,
+    pin::Pin,
+    sync::Arc,
+    task::{Context, Poll},
+};
+
+pub use error::{GpuError, GpuResult};
+pub use shader::{wgsl_to_hlsl, wgsl_to_msl, wgsl_to_spirv};
+pub use types::{
+    AccelerationStructureFlags, AccelerationStructureGeometryFlags, AdapterInfo, AddressMode,
+    Backend, Backends, BindGroupDescriptor, BindGroupEntry, BindGroupLayoutDescriptor,
+    BindGroupLayoutEntry, BindingResource, BindingType, BlasDescriptor, BlasTriangleGeometry,
+    BlasTriangleGeometrySizeDescriptor, BlendComponent, BlendFactor, BlendOperation, BlendState,
+    BufferBindingType, BufferDescriptor, BufferInitDescriptor, BufferUsages, Color,
+    ColorTargetState, ColorWrites, CommandEncoderDescriptor, CompareFunction, CompositeAlphaMode,
+    ComputePipelineDescriptor, DepthStencilState, DeviceDescriptor, DeviceType, Extent3d, Face,
+    Features, FilterMode, FragmentState, FrontFace, IndexFormat, Limits, LoadOp, MultisampleState,
+    Origin3d, PipelineLayoutDescriptor, PowerPreference, PresentMode, PrimitiveState,
+    PrimitiveTopology, QuerySetDescriptor, QueryType, RenderBundleDescriptor,
+    RenderBundleEncoderDescriptor, RenderPassColorAttachment, RenderPassDepthStencilAttachment,
+    RenderPassDescriptor, RenderPipelineDescriptor, RequestAdapterOptions, SamplerBindingType,
+    SamplerDescriptor, ShaderModuleDescriptor, ShaderSource, ShaderStages, StencilFaceState,
+    StencilOperation, StencilState, StorageTextureAccess, StoreOp, SurfaceCapabilities,
+    SurfaceConfiguration, SurfaceTarget, TexelCopyBufferInfo, TexelCopyBufferLayout,
+    TexelCopyTextureInfo, TextureAspect, TextureDescriptor, TextureDimension, TextureFormat,
+    TextureSampleType, TextureUsages, TextureViewDescriptor, TextureViewDimension, TlasDescriptor,
+    TlasInstance, VertexAttribute, VertexBufferLayout, VertexFormat, VertexState, VertexStepMode,
+};
+
+use crate::hal::{
+    BlasGeometryBuildRecord, BoundEntry, BoundResource, ColorAttachmentRecord, ComputeCmd,
+    DepthStencilAttachmentRecord, HalAdapter, HalBlas, HalBuffer, HalComputePipeline, HalDevice,
+    HalInstance, HalQuerySet, HalRenderPipeline, HalSampler, HalShaderModule, HalSurface,
+    HalSurfaceTexture, HalTexture, HalTextureView, HalTlas, RecordedCommand, RenderCmd,
+    TlasInstanceBuildRecord, validate_bind_group_entries,
+};
+
+// ---------------------------------------------------------------------------
+// Instance & Adapter
+// ---------------------------------------------------------------------------
+
+/// Entry point to the GPU API used to enumerate adapters and create presentation surfaces.
+#[derive(Clone)]
+pub struct Instance {
+    inner: HalInstance,
+}
+
+impl Instance {
+    /// Creates a new GPU [`Instance`] enabling the requested [`Backends`].
+    pub fn new(backends: Backends) -> Instance {
+        Instance {
+            inner: HalInstance::new(backends),
+        }
+    }
+
+    /// Returns all available physical GPU adapters for the enabled backends.
+    pub fn enumerate_adapters(&self) -> Vec<Adapter> {
+        self.inner
+            .enumerate_adapters()
+            .into_iter()
+            .map(|inner| Adapter { inner })
+            .collect()
+    }
+
+    /// Requests a physical GPU [`Adapter`] matching `options`.
+    pub fn request_adapter(&self, options: &RequestAdapterOptions) -> GpuResult<Adapter> {
+        self.inner
+            .request_adapter(options)
+            .map(|inner| Adapter { inner })
+    }
+
+    /// Creates a presentation [`Surface`] targeting a platform-native window or layer handle.
+    pub fn create_surface(&self, target: SurfaceTarget) -> GpuResult<Surface> {
+        let inner = self.inner.create_surface(target)?;
+        Ok(Surface {
+            inner,
+            format: TextureFormat::Bgra8UnormSrgb,
+        })
+    }
+}
+
+/// Handle to a physical GPU adapter capable of creating logical [`Device`] instances.
+#[derive(Clone)]
+pub struct Adapter {
+    inner: HalAdapter,
+}
+
+impl Adapter {
+    /// Returns identifying metadata for this physical GPU.
+    pub fn get_info(&self) -> AdapterInfo {
+        self.inner.get_info()
+    }
+
+    /// Returns the maximum resource limits supported by this adapter.
+    pub fn limits(&self) -> Limits {
+        self.inner.limits()
+    }
+
+    /// Returns the optional hardware [`Features`] supported by this adapter.
+    pub fn features(&self) -> Features {
+        self.inner.features()
+    }
+
+    /// Opens a logical [`Device`] and its primary submission [`Queue`].
+    pub fn request_device(&self, desc: &DeviceDescriptor) -> GpuResult<(Device, Queue)> {
+        let features = self.inner.features();
+        let hal_dev = self.inner.request_device(desc)?;
+        let device = Device {
+            inner: hal_dev.clone(),
+            features,
+        };
+        let queue = Queue { inner: hal_dev };
+        Ok((device, queue))
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Device & Queue
+// ---------------------------------------------------------------------------
+
+/// Logical GPU device used to allocate buffers, textures, pipelines, and command encoders.
+#[derive(Clone)]
+pub struct Device {
+    inner: HalDevice,
+    features: Features,
+}
+
+impl Device {
+    /// Returns the optional hardware [`Features`] available on this device.
+    #[inline]
+    pub fn features(&self) -> Features {
+        self.features
+    }
+    /// Allocates an uninitialized GPU [`Buffer`].
+    pub fn create_buffer(&self, desc: &BufferDescriptor) -> GpuResult<Buffer> {
+        let inner = self.inner.create_buffer(desc)?;
+        Ok(Buffer {
+            inner,
+            size: desc.size,
+            usage: desc.usage,
+        })
+    }
+
+    /// Allocates a GPU [`Buffer`] pre-populated with `desc.contents`.
+    pub fn create_buffer_init(&self, desc: &BufferInitDescriptor) -> GpuResult<Buffer> {
+        let raw_desc = BufferDescriptor {
+            label: desc.label,
+            size: desc.contents.len() as u64,
+            usage: desc.usage,
+            mapped_at_creation: true,
+        };
+        let inner = self
+            .inner
+            .create_buffer_with_data(&raw_desc, desc.contents)?;
+        Ok(Buffer {
+            inner,
+            size: desc.contents.len() as u64,
+            usage: desc.usage,
+        })
+    }
+
+    /// Allocates a GPU [`Texture`].
+    pub fn create_texture(&self, desc: &TextureDescriptor) -> GpuResult<Texture> {
+        let inner = self.inner.create_texture(desc)?;
+        Ok(Texture {
+            inner,
+            size: desc.size,
+            format: desc.format,
+            dimension: desc.dimension,
+            mip_level_count: desc.mip_level_count,
+            usage: desc.usage,
+        })
+    }
+
+    /// Creates a [`Sampler`] controlling texture filtering and addressing.
+    pub fn create_sampler(&self, desc: &SamplerDescriptor) -> GpuResult<Sampler> {
+        let inner = self.inner.create_sampler(desc)?;
+        Ok(Sampler { inner })
+    }
+
+    /// Creates a [`QuerySet`] for occlusion or timestamp queries.
+    pub fn create_query_set(&self, desc: &QuerySetDescriptor) -> GpuResult<QuerySet> {
+        let inner = self.inner.create_query_set(desc)?;
+        Ok(QuerySet {
+            inner,
+            ty: desc.ty,
+            count: desc.count,
+        })
+    }
+
+    /// Creates a [`RenderBundleEncoder`] for pre-recording reusable draw commands.
+    pub fn create_render_bundle_encoder(
+        &self,
+        _desc: &RenderBundleEncoderDescriptor,
+    ) -> RenderBundleEncoder {
+        RenderBundleEncoder {
+            commands: Vec::new(),
+            validation_error: None,
+        }
+    }
+
+    /// Allocates a bottom-level ray tracing acceleration structure ([`Blas`]).
+    pub fn create_blas(&self, desc: &BlasDescriptor) -> GpuResult<Blas> {
+        let inner = self.inner.create_blas(desc)?;
+        Ok(Blas { inner })
+    }
+
+    /// Allocates a top-level ray tracing acceleration structure ([`Tlas`]).
+    pub fn create_tlas(&self, desc: &TlasDescriptor) -> GpuResult<Tlas> {
+        let inner = self.inner.create_tlas(desc)?;
+        Ok(Tlas {
+            inner,
+            max_instances: desc.max_instances,
+        })
+    }
+
+    /// Creates a [`BindGroupLayout`] describing shader resource slots.
+    pub fn create_bind_group_layout(&self, desc: &BindGroupLayoutDescriptor) -> BindGroupLayout {
+        BindGroupLayout {
+            entries: Arc::new(desc.entries.to_vec()),
+        }
+    }
+
+    /// Creates a [`BindGroup`] binding concrete buffers, textures, and samplers to a layout.
+    pub fn create_bind_group(&self, desc: &BindGroupDescriptor) -> GpuResult<BindGroup> {
+        let mut bound = Vec::with_capacity(desc.entries.len());
+        for entry in desc.entries.iter() {
+            let (visibility, ty) = validate_bind_group_entries(&desc.layout.entries, entry.binding)
+                .ok_or_else(|| {
+                    GpuError::Validation(
+                        format!(
+                            "binding {} not found in BindGroupLayout",
+                            entry.binding
+                        ),
+                    )
+                })?;
+            let resource = match &entry.resource {
+                BindingResource::Buffer {
+                    buffer,
+                    offset,
+                    size,
+                } => BoundResource::Buffer {
+                    buffer: buffer.inner.clone(),
+                    offset: *offset,
+                    size: *size,
+                },
+                BindingResource::TextureView(view) => {
+                    BoundResource::TextureView(view.inner.clone())
+                }
+                BindingResource::Sampler(sampler) => BoundResource::Sampler(sampler.inner.clone()),
+                BindingResource::TextureViewArray(views) => {
+                    BoundResource::TextureViewArray(views.iter().map(|v| v.inner.clone()).collect())
+                }
+                BindingResource::BufferArray(buffers) => {
+                    BoundResource::BufferArray(buffers.iter().map(|b| b.inner.clone()).collect())
+                }
+                BindingResource::AccelerationStructure(tlas) => {
+                    BoundResource::AccelerationStructure(tlas.inner.clone())
+                }
+            };
+            bound.push(BoundEntry {
+                binding: entry.binding,
+                visibility,
+                ty,
+                resource,
+            });
+        }
+        Ok(BindGroup {
+            entries: Arc::new(bound),
+        })
+    }
+
+    /// Creates a [`PipelineLayout`] grouping one or more [`BindGroupLayout`]s.
+    pub fn create_pipeline_layout(&self, desc: &PipelineLayoutDescriptor) -> PipelineLayout {
+        let layouts = desc
+            .bind_group_layouts
+            .iter()
+            .map(|l| (*l).clone())
+            .collect();
+        PipelineLayout { layouts }
+    }
+
+    /// Compiles shader source or bytecode into a [`ShaderModule`].
+    pub fn create_shader_module(&self, desc: &ShaderModuleDescriptor) -> GpuResult<ShaderModule> {
+        let inner = self.inner.create_shader_module(desc.label, &desc.source)?;
+        Ok(ShaderModule { inner })
+    }
+
+    /// Creates a graphics [`RenderPipeline`].
+    pub fn create_render_pipeline(
+        &self,
+        desc: &RenderPipelineDescriptor,
+    ) -> GpuResult<RenderPipeline> {
+        let inner = self.inner.create_render_pipeline(desc)?;
+        Ok(RenderPipeline { inner })
+    }
+
+    /// Creates a [`ComputePipeline`].
+    pub fn create_compute_pipeline(
+        &self,
+        desc: &ComputePipelineDescriptor,
+    ) -> GpuResult<ComputePipeline> {
+        let inner = self.inner.create_compute_pipeline(desc)?;
+        Ok(ComputePipeline { inner })
+    }
+
+    /// Creates a new [`CommandEncoder`] to record copy, render, and compute commands.
+    pub fn create_command_encoder(&self, _desc: &CommandEncoderDescriptor) -> CommandEncoder {
+        CommandEncoder {
+            commands: Vec::new(),
+            validation_error: None,
+        }
+    }
+
+    /// Blocks the calling thread until all previously submitted GPU work completes.
+    pub fn poll_wait(&self) {
+        self.inner.poll_wait();
+    }
+}
+
+/// GPU command submission queue.
+#[derive(Clone)]
+pub struct Queue {
+    inner: HalDevice,
+}
+
+impl Queue {
+    /// Schedules an immediate write of `data` into `buffer` starting at `offset`.
+    pub fn write_buffer(&self, buffer: &Buffer, offset: u64, data: &[u8]) -> GpuResult<()> {
+        if !buffer.usage.contains(BufferUsages::COPY_DST) {
+            return Err(GpuError::Validation(
+                "write_buffer requires BufferUsages::COPY_DST".to_string(),
+            ));
+        }
+        self.inner.write_buffer(&buffer.inner, offset, data)
+    }
+
+    /// Schedules an immediate upload of raw pixel bytes into a [`Texture`] subresource.
+    pub fn write_texture(
+        &self,
+        dst: TexelCopyTextureInfo,
+        data: &[u8],
+        layout: TexelCopyBufferLayout,
+        size: Extent3d,
+    ) -> GpuResult<()> {
+        if !dst.texture.usage.contains(TextureUsages::COPY_DST) {
+            return Err(GpuError::Validation(
+                "write_texture requires TextureUsages::COPY_DST".to_string(),
+            ));
+        }
+        self.inner.write_texture(
+            &dst.texture.inner,
+            dst.mip_level,
+            dst.origin,
+            data,
+            layout,
+            size,
+        )
+    }
+
+    /// Submits one or more finished [`CommandBuffer`]s to the GPU for execution.
+    pub fn submit(&self, command_buffers: Vec<CommandBuffer>) -> GpuResult<()> {
+        let mut batches = Vec::with_capacity(command_buffers.len());
+        for cb in command_buffers.into_iter() {
+            if let Some(err) = cb.validation_error {
+                return Err(GpuError::Validation(err));
+            }
+            batches.push(cb.commands);
+        }
+        self.inner.submit(&batches)
+    }
+}
+
+// ---------------------------------------------------------------------------
+// GPU Resources
+// ---------------------------------------------------------------------------
+
+/// Linear GPU memory buffer.
+#[derive(Clone)]
+pub struct Buffer {
+    inner: HalBuffer,
+    size: u64,
+    usage: BufferUsages,
+}
+
+impl Buffer {
+    /// Returns the buffer size in bytes.
+    #[inline]
+    pub fn size(&self) -> u64 {
+        self.size
+    }
+
+    /// Returns the allowed [`BufferUsages`] for this buffer.
+    #[inline]
+    pub fn usage(&self) -> BufferUsages {
+        self.usage
+    }
+
+    /// Writes `data` directly into a CPU-accessible buffer at `offset`.
+    pub fn write_mapped(&self, offset: u64, data: &[u8]) -> GpuResult<()> {
+        self.inner.write_mapped(offset, data)
+    }
+
+    /// Waits for pending GPU work to complete and reads `size` bytes starting at `offset`.
+    pub fn read_blocking(&self, device: &Device, offset: u64, size: u64) -> GpuResult<Vec<u8>> {
+        device.inner.read_buffer_blocking(&self.inner, offset, size)
+    }
+
+    /// Returns a [`Future`] that resolves to `size` bytes read from this buffer starting at
+    /// `offset` once pending GPU work completes.
+    pub fn read_async(&self, device: &Device, offset: u64, size: u64) -> BufferReadFuture {
+        BufferReadFuture {
+            device: device.clone(),
+            buffer: self.clone(),
+            offset,
+            size,
+            completed: false,
+        }
+    }
+}
+
+/// Asynchronous readback future returned by [`Buffer::read_async`].
+pub struct BufferReadFuture {
+    device: Device,
+    buffer: Buffer,
+    offset: u64,
+    size: u64,
+    completed: bool,
+}
+
+impl Unpin for BufferReadFuture {}
+
+impl Future for BufferReadFuture {
+    type Output = GpuResult<Vec<u8>>;
+
+    fn poll(mut self: Pin<&mut Self>, _cx: &mut Context) -> Poll<Self::Output> {
+        if self.completed {
+            return Poll::Ready(Err(GpuError::Validation(
+                "BufferReadFuture polled after completion".to_string(),
+            )));
+        }
+        self.completed = true;
+        Poll::Ready(
+            self.buffer
+                .read_blocking(&self.device, self.offset, self.size),
+        )
+    }
+}
+
+/// Collection of GPU occlusion or timestamp query slots created by [`Device::create_query_set`].
+#[derive(Clone)]
+pub struct QuerySet {
+    inner: HalQuerySet,
+    ty: QueryType,
+    count: u32,
+}
+
+/// Bottom-level ray tracing acceleration structure containing triangle geometry.
+#[derive(Clone)]
+pub struct Blas {
+    inner: HalBlas,
+}
+
+/// Top-level ray tracing acceleration structure referencing one or more [`Blas`] instances.
+#[derive(Clone)]
+pub struct Tlas {
+    inner: HalTlas,
+    max_instances: u32,
+}
+
+impl Tlas {
+    /// Returns the maximum number of [`Blas`] instances this TLAS can hold.
+    #[inline]
+    pub fn max_instances(&self) -> u32 {
+        self.max_instances
+    }
+}
+
+impl QuerySet {
+    /// Returns the kind of queries stored in this set.
+    #[inline]
+    pub fn ty(&self) -> QueryType {
+        self.ty
+    }
+
+    /// Returns the number of query slots in this set.
+    #[inline]
+    pub fn count(&self) -> u32 {
+        self.count
+    }
+}
+
+/// Immutable, pre-recorded sequence of render pass commands executed via
+/// [`RenderPass::execute_bundles`].
+#[derive(Clone)]
+pub struct RenderBundle {
+    commands: Arc<Vec<RenderCmd>>,
+    validation_error: Option<String>,
+}
+
+/// Encoder used to pre-record reusable draw calls into a [`RenderBundle`].
+pub struct RenderBundleEncoder {
+    commands: Vec<RenderCmd>,
+    validation_error: Option<String>,
+}
+
+impl RenderBundleEncoder {
+    fn record_error(&mut self, msg: &str) {
+        if self.validation_error.is_none() {
+            self.validation_error = Some(msg.to_string());
+        }
+    }
+
+    /// Sets the active [`RenderPipeline`].
+    pub fn set_pipeline(&mut self, pipeline: &RenderPipeline) {
+        self.commands
+            .push(RenderCmd::SetPipeline(pipeline.inner.clone()));
+    }
+
+    /// Binds a [`BindGroup`] to `index` (`@group(index)`).
+    pub fn set_bind_group(&mut self, index: u32, bind_group: &BindGroup) {
+        self.commands.push(RenderCmd::SetBindGroup {
+            group: index,
+            entries: bind_group.entries.clone(),
+            dynamic_offsets: Vec::new(),
+        });
+    }
+
+    /// Binds a [`BindGroup`] to `index` with per-buffer dynamic byte offsets.
+    pub fn set_bind_group_with_offsets(
+        &mut self,
+        index: u32,
+        bind_group: &BindGroup,
+        dynamic_offsets: &[u32],
+    ) {
+        self.commands.push(RenderCmd::SetBindGroup {
+            group: index,
+            entries: bind_group.entries.clone(),
+            dynamic_offsets: dynamic_offsets.to_vec(),
+        });
+    }
+
+    /// Binds a vertex [`Buffer`] to `slot` starting at byte `offset`.
+    pub fn set_vertex_buffer(&mut self, slot: u32, buffer: &Buffer, offset: u64) {
+        if !buffer.usage.contains(BufferUsages::VERTEX) {
+            self.record_error(
+                "RenderBundleEncoder::set_vertex_buffer requires BufferUsages::VERTEX",
+            );
+            return;
+        }
+        self.commands.push(RenderCmd::SetVertexBuffer {
+            slot,
+            buffer: buffer.inner.clone(),
+            offset,
+        });
+    }
+
+    /// Binds an index [`Buffer`] with element `format` starting at byte `offset`.
+    pub fn set_index_buffer(&mut self, buffer: &Buffer, format: IndexFormat, offset: u64) {
+        if !buffer.usage.contains(BufferUsages::INDEX) {
+            self.record_error("RenderBundleEncoder::set_index_buffer requires BufferUsages::INDEX");
+            return;
+        }
+        self.commands.push(RenderCmd::SetIndexBuffer {
+            buffer: buffer.inner.clone(),
+            format,
+            offset,
+        });
+    }
+
+    /// Sets the stencil reference value.
+    pub fn set_stencil_reference(&mut self, reference: u32) {
+        self.commands
+            .push(RenderCmd::SetStencilReference(reference));
+    }
+
+    /// Sets the constant blend color.
+    pub fn set_blend_constant(&mut self, color: Color) {
+        self.commands.push(RenderCmd::SetBlendConstant(color));
+    }
+
+    /// Records a non-indexed draw call.
+    pub fn draw(
+        &mut self,
+        vertex_count: u32,
+        instance_count: u32,
+        first_vertex: u32,
+        first_instance: u32,
+    ) {
+        self.commands.push(RenderCmd::Draw {
+            vertex_count,
+            instance_count,
+            first_vertex,
+            first_instance,
+        });
+    }
+
+    /// Records an indexed draw call.
+    pub fn draw_indexed(
+        &mut self,
+        index_count: u32,
+        instance_count: u32,
+        first_index: u32,
+        base_vertex: i32,
+        first_instance: u32,
+    ) {
+        self.commands.push(RenderCmd::DrawIndexed {
+            index_count,
+            instance_count,
+            first_index,
+            base_vertex,
+            first_instance,
+        });
+    }
+
+    /// Records an indirect non-indexed draw call.
+    pub fn draw_indirect(&mut self, indirect_buffer: &Buffer, indirect_offset: u64) {
+        if !indirect_buffer.usage.contains(BufferUsages::INDIRECT) {
+            self.record_error("RenderBundleEncoder::draw_indirect requires BufferUsages::INDIRECT");
+            return;
+        }
+        self.commands.push(RenderCmd::DrawIndirect {
+            indirect_buffer: indirect_buffer.inner.clone(),
+            indirect_offset,
+        });
+    }
+
+    /// Records an indirect indexed draw call.
+    pub fn draw_indexed_indirect(&mut self, indirect_buffer: &Buffer, indirect_offset: u64) {
+        if !indirect_buffer.usage.contains(BufferUsages::INDIRECT) {
+            self.record_error(
+                "RenderBundleEncoder::draw_indexed_indirect requires BufferUsages::INDIRECT",
+            );
+            return;
+        }
+        self.commands.push(RenderCmd::DrawIndexedIndirect {
+            indirect_buffer: indirect_buffer.inner.clone(),
+            indirect_offset,
+        });
+    }
+
+    /// Finalizes recording and returns a reusable [`RenderBundle`].
+    pub fn finish(self, _desc: &RenderBundleDescriptor) -> RenderBundle {
+        RenderBundle {
+            commands: Arc::new(self.commands),
+            validation_error: self.validation_error,
+        }
+    }
+}
+
+/// GPU image resource (1D, 2D, 2D array, or 3D).
+#[derive(Clone)]
+pub struct Texture {
+    inner: HalTexture,
+    size: Extent3d,
+    format: TextureFormat,
+    dimension: TextureDimension,
+    mip_level_count: u32,
+    usage: TextureUsages,
+}
+
+impl Texture {
+    /// Returns the texture dimensions in texels.
+    #[inline]
+    pub fn size(&self) -> Extent3d {
+        self.size
+    }
+
+    /// Returns the texture width in texels.
+    #[inline]
+    pub fn width(&self) -> u32 {
+        self.size.width
+    }
+
+    /// Returns the texture height in texels.
+    #[inline]
+    pub fn height(&self) -> u32 {
+        self.size.height
+    }
+
+    /// Returns the texel [`TextureFormat`].
+    #[inline]
+    pub fn format(&self) -> TextureFormat {
+        self.format
+    }
+
+    /// Returns the [`TextureDimension`].
+    #[inline]
+    pub fn dimension(&self) -> TextureDimension {
+        self.dimension
+    }
+
+    /// Returns the number of mipmap levels.
+    #[inline]
+    pub fn mip_level_count(&self) -> u32 {
+        self.mip_level_count
+    }
+
+    /// Returns the allowed [`TextureUsages`].
+    #[inline]
+    pub fn usage(&self) -> TextureUsages {
+        self.usage
+    }
+
+    /// Creates a [`TextureView`] referencing a subresource of this texture.
+    pub fn create_view(&self, desc: &TextureViewDescriptor) -> GpuResult<TextureView> {
+        let inner = self.inner.create_view(desc)?;
+        Ok(TextureView { inner })
+    }
+}
+
+/// View into a [`Texture`] subresource used in bind groups and render pass attachments.
+#[derive(Clone)]
+pub struct TextureView {
+    inner: HalTextureView,
+}
+
+/// Texture sampler state defining filtering and address wrapping behavior.
+#[derive(Clone)]
+pub struct Sampler {
+    inner: HalSampler,
+}
+
+/// Layout describing the binding slots of a [`BindGroup`].
+#[derive(Clone)]
+pub struct BindGroupLayout {
+    pub(crate) entries: Arc<Vec<BindGroupLayoutEntry>>,
+}
+
+/// Collection of GPU resources bound together into a pipeline group slot.
+#[derive(Clone)]
+pub struct BindGroup {
+    entries: Arc<Vec<BoundEntry>>,
+}
+
+/// Layout describing the bind groups accessible to a render or compute pipeline.
+#[derive(Clone)]
+pub struct PipelineLayout {
+    #[allow(dead_code)]
+    pub(crate) layouts: Vec<BindGroupLayout>,
+}
+
+/// Compiled shader module containing one or more vertex, fragment, or compute entry points.
+#[derive(Clone)]
+pub struct ShaderModule {
+    pub(crate) inner: HalShaderModule,
+}
+
+/// Compiled graphics pipeline state.
+#[derive(Clone)]
+pub struct RenderPipeline {
+    inner: HalRenderPipeline,
+}
+
+/// Compiled compute pipeline state.
+#[derive(Clone)]
+pub struct ComputePipeline {
+    inner: HalComputePipeline,
+}
+
+// ---------------------------------------------------------------------------
+// Command Recording & Passes
+// ---------------------------------------------------------------------------
+
+/// Records GPU copy commands, render passes, and compute passes into a [`CommandBuffer`].
+pub struct CommandEncoder {
+    commands: Vec<RecordedCommand>,
+    validation_error: Option<String>,
+}
+
+impl CommandEncoder {
+    fn record_error(&mut self, msg: &str) {
+        if self.validation_error.is_none() {
+            self.validation_error = Some(msg.to_string());
+        }
+    }
+
+    /// Records a buffer-to-buffer byte copy.
+    pub fn copy_buffer_to_buffer(
+        &mut self,
+        src: &Buffer,
+        src_offset: u64,
+        dst: &Buffer,
+        dst_offset: u64,
+        size: u64,
+    ) {
+        if !src.usage.contains(BufferUsages::COPY_SRC) {
+            self.record_error("copy_buffer_to_buffer source requires BufferUsages::COPY_SRC");
+            return;
+        }
+        if !dst.usage.contains(BufferUsages::COPY_DST) {
+            self.record_error("copy_buffer_to_buffer destination requires BufferUsages::COPY_DST");
+            return;
+        }
+        if src_offset.saturating_add(size) > src.size || dst_offset.saturating_add(size) > dst.size
+        {
+            self.record_error("copy_buffer_to_buffer range exceeds buffer size");
+            return;
+        }
+        self.commands.push(RecordedCommand::CopyBufferToBuffer {
+            src: src.inner.clone(),
+            src_offset,
+            dst: dst.inner.clone(),
+            dst_offset,
+            size,
+        });
+    }
+
+    /// Records a buffer-to-texture copy.
+    pub fn copy_buffer_to_texture(
+        &mut self,
+        src: TexelCopyBufferInfo,
+        dst: TexelCopyTextureInfo,
+        size: Extent3d,
+    ) {
+        if !src.buffer.usage.contains(BufferUsages::COPY_SRC) {
+            self.record_error("copy_buffer_to_texture source requires BufferUsages::COPY_SRC");
+            return;
+        }
+        if !dst.texture.usage.contains(TextureUsages::COPY_DST) {
+            self.record_error(
+                "copy_buffer_to_texture destination requires TextureUsages::COPY_DST",
+            );
+            return;
+        }
+        self.commands.push(RecordedCommand::CopyBufferToTexture {
+            src: src.buffer.inner.clone(),
+            src_layout: src.layout,
+            dst: dst.texture.inner.clone(),
+            dst_mip: dst.mip_level,
+            dst_origin: dst.origin,
+            size,
+        });
+    }
+
+    /// Records a texture-to-buffer copy (commonly used for GPU screenshot/readback).
+    pub fn copy_texture_to_buffer(
+        &mut self,
+        src: TexelCopyTextureInfo,
+        dst: TexelCopyBufferInfo,
+        size: Extent3d,
+    ) {
+        if !src.texture.usage.contains(TextureUsages::COPY_SRC) {
+            self.record_error("copy_texture_to_buffer source requires TextureUsages::COPY_SRC");
+            return;
+        }
+        if !dst.buffer.usage.contains(BufferUsages::COPY_DST) {
+            self.record_error("copy_texture_to_buffer destination requires BufferUsages::COPY_DST");
+            return;
+        }
+        self.commands.push(RecordedCommand::CopyTextureToBuffer {
+            src: src.texture.inner.clone(),
+            src_mip: src.mip_level,
+            src_origin: src.origin,
+            dst: dst.buffer.inner.clone(),
+            dst_layout: dst.layout,
+            size,
+        });
+    }
+
+    /// Records a texture-to-texture copy.
+    pub fn copy_texture_to_texture(
+        &mut self,
+        src: TexelCopyTextureInfo,
+        dst: TexelCopyTextureInfo,
+        size: Extent3d,
+    ) {
+        if !src.texture.usage.contains(TextureUsages::COPY_SRC) {
+            self.record_error("copy_texture_to_texture source requires TextureUsages::COPY_SRC");
+            return;
+        }
+        if !dst.texture.usage.contains(TextureUsages::COPY_DST) {
+            self.record_error(
+                "copy_texture_to_texture destination requires TextureUsages::COPY_DST",
+            );
+            return;
+        }
+        self.commands.push(RecordedCommand::CopyTextureToTexture {
+            src: src.texture.inner.clone(),
+            src_mip: src.mip_level,
+            src_origin: src.origin,
+            dst: dst.texture.inner.clone(),
+            dst_mip: dst.mip_level,
+            dst_origin: dst.origin,
+            size,
+        });
+    }
+
+    /// Begins recording a graphics [`RenderPass`]. Drop the returned pass to finish it.
+    pub fn begin_render_pass(&mut self, desc: &RenderPassDescriptor) -> RenderPass {
+        let mut color_attachments = Vec::with_capacity(desc.color_attachments.len());
+        for a in desc.color_attachments.iter() {
+            let resolve_target = a.resolve_target.map(|rt| rt.inner.clone());
+            color_attachments.push(ColorAttachmentRecord {
+                view: a.view.inner.clone(),
+                resolve_target,
+                load_op: a.load_op,
+                store_op: a.store_op,
+            });
+        }
+        let depth_stencil_attachment = match desc.depth_stencil_attachment {
+            Some(ref ds) => Some(DepthStencilAttachmentRecord {
+                view: ds.view.inner.clone(),
+                depth_load_op: ds.depth_load_op,
+                depth_store_op: ds.depth_store_op,
+                stencil_load_op: ds.stencil_load_op,
+                stencil_store_op: ds.stencil_store_op,
+            }),
+            None => None,
+        };
+        RenderPass {
+            encoder: self,
+            color_attachments,
+            depth_stencil_attachment,
+            commands: Vec::new(),
+        }
+    }
+
+    /// Begins recording a [`ComputePass`]. Drop the returned pass to finish it.
+    pub fn begin_compute_pass(&mut self) -> ComputePass {
+        ComputePass {
+            encoder: self,
+            commands: Vec::new(),
+        }
+    }
+
+    /// Records a GPU timestamp into `query_set` at slot `query_index`.
+    pub fn write_timestamp(&mut self, query_set: &QuerySet, query_index: u32) {
+        if query_set.ty != QueryType::Timestamp {
+            self.record_error("write_timestamp requires a QueryType::Timestamp QuerySet");
+            return;
+        }
+        if query_index >= query_set.count {
+            self.record_error("write_timestamp query_index out of bounds");
+            return;
+        }
+        self.commands.push(RecordedCommand::WriteTimestamp {
+            query_set: query_set.inner.clone(),
+            query_index,
+        });
+    }
+
+    /// Copies `query_count` 64-bit query results starting at `first_query` from `query_set` into
+    /// `destination` at `destination_offset`.
+    pub fn resolve_query_set(
+        &mut self,
+        query_set: &QuerySet,
+        first_query: u32,
+        query_count: u32,
+        destination: &Buffer,
+        destination_offset: u64,
+    ) {
+        if !destination.usage.contains(BufferUsages::COPY_DST) {
+            self.record_error("resolve_query_set destination requires BufferUsages::COPY_DST");
+            return;
+        }
+        if first_query.saturating_add(query_count) > query_set.count {
+            self.record_error("resolve_query_set range exceeds query set count");
+            return;
+        }
+        let byte_size = (query_count as u64).saturating_mul(8);
+        if destination_offset.saturating_add(byte_size) > destination.size {
+            self.record_error("resolve_query_set destination range exceeds buffer size");
+            return;
+        }
+        self.commands.push(RecordedCommand::ResolveQuerySet {
+            query_set: query_set.inner.clone(),
+            first_query,
+            query_count,
+            destination: destination.inner.clone(),
+            destination_offset,
+        });
+    }
+
+    /// Builds bottom-level ([`Blas`]) and top-level ([`Tlas`]) ray tracing acceleration
+    /// structures on the GPU.
+    pub fn build_acceleration_structures(
+        &mut self,
+        blas_builds: &[(&Blas, &[BlasTriangleGeometry])],
+        tlas_builds: &[(&Tlas, &[TlasInstance])],
+    ) {
+        let mut blas_recs = Vec::with_capacity(blas_builds.len());
+        for (blas, geoms) in blas_builds.iter() {
+            let mut g_recs = Vec::with_capacity(geoms.len());
+            for g in geoms.iter() {
+                g_recs.push(BlasGeometryBuildRecord {
+                    vertex_buffer: g.vertex_buffer.inner.clone(),
+                    vertex_offset: g.vertex_offset,
+                    vertex_stride: g.vertex_stride,
+                    vertex_format: g.vertex_format,
+                    vertex_count: g.vertex_count,
+                    index_buffer: g.index_buffer.map(|b| b.inner.clone()),
+                    index_offset: g.index_offset,
+                    index_format: g.index_format,
+                    index_count: g.index_count,
+                    flags: g.flags,
+                });
+            }
+            blas_recs.push((blas.inner.clone(), g_recs));
+        }
+
+        let mut tlas_recs = Vec::with_capacity(tlas_builds.len());
+        for (tlas, instances) in tlas_builds.iter() {
+            if instances.len() as u32 > tlas.max_instances {
+                self.record_error(
+                    "build_acceleration_structures instance count exceeds Tlas::max_instances",
+                );
+                return;
+            }
+            let mut i_recs = Vec::with_capacity(instances.len());
+            for inst in instances.iter() {
+                i_recs.push(TlasInstanceBuildRecord {
+                    blas: inst.blas.inner.clone(),
+                    transform: inst.transform,
+                    custom_index: inst.custom_index,
+                    mask: inst.mask,
+                    opaque: inst.opaque,
+                });
+            }
+            tlas_recs.push((tlas.inner.clone(), i_recs));
+        }
+
+        self.commands
+            .push(RecordedCommand::BuildAccelerationStructures {
+                blas_builds: blas_recs,
+                tlas_builds: tlas_recs,
+            });
+    }
+
+    /// Finalizes recording and returns an immutable [`CommandBuffer`] ready for [`Queue::submit`].
+    pub fn finish(self) -> CommandBuffer {
+        CommandBuffer {
+            commands: self.commands,
+            validation_error: self.validation_error,
+        }
+    }
+}
+
+/// Active render pass encoder. Dropping this value commits its commands to the parent
+/// [`CommandEncoder`].
+pub struct RenderPass<'a> {
+    encoder: &'a mut CommandEncoder,
+    color_attachments: Vec<ColorAttachmentRecord>,
+    depth_stencil_attachment: Option<DepthStencilAttachmentRecord>,
+    commands: Vec<RenderCmd>,
+}
+
+impl<'a> RenderPass<'a> {
+    /// Sets the active [`RenderPipeline`].
+    pub fn set_pipeline(&mut self, pipeline: &RenderPipeline) {
+        self.commands
+            .push(RenderCmd::SetPipeline(pipeline.inner.clone()));
+    }
+
+    /// Binds a [`BindGroup`] to `index` (`@group(index)`).
+    pub fn set_bind_group(&mut self, index: u32, bind_group: &BindGroup) {
+        self.commands.push(RenderCmd::SetBindGroup {
+            group: index,
+            entries: bind_group.entries.clone(),
+            dynamic_offsets: Vec::new(),
+        });
+    }
+
+    /// Binds a [`BindGroup`] to `index` with per-buffer dynamic byte offsets.
+    pub fn set_bind_group_with_offsets(
+        &mut self,
+        index: u32,
+        bind_group: &BindGroup,
+        dynamic_offsets: &[u32],
+    ) {
+        self.commands.push(RenderCmd::SetBindGroup {
+            group: index,
+            entries: bind_group.entries.clone(),
+            dynamic_offsets: dynamic_offsets.to_vec(),
+        });
+    }
+
+    /// Binds a vertex [`Buffer`] to `slot` starting at byte `offset`.
+    pub fn set_vertex_buffer(&mut self, slot: u32, buffer: &Buffer, offset: u64) {
+        if !buffer.usage.contains(BufferUsages::VERTEX) {
+            self.encoder
+                .record_error("set_vertex_buffer requires BufferUsages::VERTEX");
+            return;
+        }
+        self.commands.push(RenderCmd::SetVertexBuffer {
+            slot,
+            buffer: buffer.inner.clone(),
+            offset,
+        });
+    }
+
+    /// Binds an index [`Buffer`] with element `format` starting at byte `offset`.
+    pub fn set_index_buffer(&mut self, buffer: &Buffer, format: IndexFormat, offset: u64) {
+        if !buffer.usage.contains(BufferUsages::INDEX) {
+            self.encoder
+                .record_error("set_index_buffer requires BufferUsages::INDEX");
+            return;
+        }
+        self.commands.push(RenderCmd::SetIndexBuffer {
+            buffer: buffer.inner.clone(),
+            format,
+            offset,
+        });
+    }
+
+    /// Sets the active rasterization viewport.
+    pub fn set_viewport(
+        &mut self,
+        x: f32,
+        y: f32,
+        width: f32,
+        height: f32,
+        min_depth: f32,
+        max_depth: f32,
+    ) {
+        self.commands.push(RenderCmd::SetViewport {
+            x,
+            y,
+            width,
+            height,
+            min_depth,
+            max_depth,
+        });
+    }
+
+    /// Sets the active scissor clip rectangle in pixels.
+    pub fn set_scissor_rect(&mut self, x: u32, y: u32, width: u32, height: u32) {
+        self.commands.push(RenderCmd::SetScissorRect {
+            x,
+            y,
+            width,
+            height,
+        });
+    }
+
+    /// Sets the stencil reference value used by stencil comparisons and `Replace` operations.
+    pub fn set_stencil_reference(&mut self, reference: u32) {
+        self.commands
+            .push(RenderCmd::SetStencilReference(reference));
+    }
+
+    /// Sets the constant blend color used by [`BlendFactor::Constant`] and
+    /// [`BlendFactor::OneMinusConstant`].
+    pub fn set_blend_constant(&mut self, color: Color) {
+        self.commands.push(RenderCmd::SetBlendConstant(color));
+    }
+
+    /// Begins an occlusion query recording passing sample counts into `query_set` at
+    /// `query_index`.
+    pub fn begin_occlusion_query(&mut self, query_set: &QuerySet, query_index: u32) {
+        if query_set.ty != QueryType::Occlusion {
+            self.encoder
+                .record_error("begin_occlusion_query requires a QueryType::Occlusion QuerySet");
+            return;
+        }
+        if query_index >= query_set.count {
+            self.encoder
+                .record_error("begin_occlusion_query query_index out of bounds");
+            return;
+        }
+        self.commands.push(RenderCmd::BeginOcclusionQuery {
+            query_set: query_set.inner.clone(),
+            query_index,
+        });
+    }
+
+    /// Ends the currently active occlusion query.
+    pub fn end_occlusion_query(&mut self) {
+        self.commands.push(RenderCmd::EndOcclusionQuery);
+    }
+
+    /// Executes one or more pre-recorded [`RenderBundle`]s within this render pass.
+    pub fn execute_bundles(&mut self, bundles: &[&RenderBundle]) {
+        for bundle in bundles.iter() {
+            if let Some(ref err) = bundle.validation_error {
+                self.encoder.record_error(err);
+                return;
+            }
+            for cmd in bundle.commands.iter() {
+                self.commands.push(cmd.clone());
+            }
+        }
+    }
+
+    /// Draws `vertex_count` non-indexed vertices across `instance_count` instances.
+    pub fn draw(
+        &mut self,
+        vertex_count: u32,
+        instance_count: u32,
+        first_vertex: u32,
+        first_instance: u32,
+    ) {
+        self.commands.push(RenderCmd::Draw {
+            vertex_count,
+            instance_count,
+            first_vertex,
+            first_instance,
+        });
+    }
+
+    /// Draws `index_count` indexed vertices across `instance_count` instances.
+    pub fn draw_indexed(
+        &mut self,
+        index_count: u32,
+        instance_count: u32,
+        first_index: u32,
+        base_vertex: i32,
+        first_instance: u32,
+    ) {
+        self.commands.push(RenderCmd::DrawIndexed {
+            index_count,
+            instance_count,
+            first_index,
+            base_vertex,
+            first_instance,
+        });
+    }
+
+    /// Draws primitives using parameters stored in `indirect_buffer` at `indirect_offset`
+    /// (`[vertex_count, instance_count, first_vertex, first_instance]` as `u32`).
+    pub fn draw_indirect(&mut self, indirect_buffer: &Buffer, indirect_offset: u64) {
+        if !indirect_buffer.usage.contains(BufferUsages::INDIRECT) {
+            self.encoder
+                .record_error("draw_indirect requires BufferUsages::INDIRECT");
+            return;
+        }
+        self.commands.push(RenderCmd::DrawIndirect {
+            indirect_buffer: indirect_buffer.inner.clone(),
+            indirect_offset,
+        });
+    }
+
+    /// Draws indexed primitives using parameters stored in `indirect_buffer` at `indirect_offset`
+    /// (`[index_count, instance_count, first_index, base_vertex, first_instance]`).
+    pub fn draw_indexed_indirect(&mut self, indirect_buffer: &Buffer, indirect_offset: u64) {
+        if !indirect_buffer.usage.contains(BufferUsages::INDIRECT) {
+            self.encoder
+                .record_error("draw_indexed_indirect requires BufferUsages::INDIRECT");
+            return;
+        }
+        self.commands.push(RenderCmd::DrawIndexedIndirect {
+            indirect_buffer: indirect_buffer.inner.clone(),
+            indirect_offset,
+        });
+    }
+}
+
+impl<'a> Drop for RenderPass<'a> {
+    fn drop(&mut self) {
+        let color_attachments = std::mem::take(&mut self.color_attachments);
+        let depth_stencil_attachment = self.depth_stencil_attachment.take();
+        let commands = std::mem::take(&mut self.commands);
+        self.encoder.commands.push(RecordedCommand::RenderPass {
+            color_attachments,
+            depth_stencil_attachment,
+            commands,
+        });
+    }
+}
+
+/// Active compute pass encoder. Dropping this value commits its commands to the parent
+/// [`CommandEncoder`].
+pub struct ComputePass<'a> {
+    encoder: &'a mut CommandEncoder,
+    commands: Vec<ComputeCmd>,
+}
+
+impl<'a> ComputePass<'a> {
+    /// Sets the active [`ComputePipeline`].
+    pub fn set_pipeline(&mut self, pipeline: &ComputePipeline) {
+        self.commands
+            .push(ComputeCmd::SetPipeline(pipeline.inner.clone()));
+    }
+
+    /// Binds a [`BindGroup`] to `index` (`@group(index)`).
+    pub fn set_bind_group(&mut self, index: u32, bind_group: &BindGroup) {
+        self.commands.push(ComputeCmd::SetBindGroup {
+            group: index,
+            entries: bind_group.entries.clone(),
+            dynamic_offsets: Vec::new(),
+        });
+    }
+
+    /// Binds a [`BindGroup`] to `index` with per-buffer dynamic byte offsets.
+    pub fn set_bind_group_with_offsets(
+        &mut self,
+        index: u32,
+        bind_group: &BindGroup,
+        dynamic_offsets: &[u32],
+    ) {
+        self.commands.push(ComputeCmd::SetBindGroup {
+            group: index,
+            entries: bind_group.entries.clone(),
+            dynamic_offsets: dynamic_offsets.to_vec(),
+        });
+    }
+
+    /// Dispatches a 3D grid of `(x, y, z)` compute workgroups.
+    pub fn dispatch_workgroups(&mut self, x: u32, y: u32, z: u32) {
+        self.commands
+            .push(ComputeCmd::DispatchWorkgroups { x, y, z });
+    }
+
+    /// Dispatches compute workgroups using `[x, y, z]` (`u32`) stored in `indirect_buffer`.
+    pub fn dispatch_workgroups_indirect(&mut self, indirect_buffer: &Buffer, indirect_offset: u64) {
+        if !indirect_buffer.usage.contains(BufferUsages::INDIRECT) {
+            self.encoder
+                .record_error("dispatch_workgroups_indirect requires BufferUsages::INDIRECT");
+            return;
+        }
+        self.commands.push(ComputeCmd::DispatchWorkgroupsIndirect {
+            indirect_buffer: indirect_buffer.inner.clone(),
+            indirect_offset,
+        });
+    }
+}
+
+impl<'a> Drop for ComputePass<'a> {
+    fn drop(&mut self) {
+        let commands = std::mem::take(&mut self.commands);
+        self.encoder
+            .commands
+            .push(RecordedCommand::ComputePass { commands });
+    }
+}
+
+/// Finished, immutable sequence of GPU commands ready to submit via [`Queue::submit`].
+pub struct CommandBuffer {
+    commands: Vec<RecordedCommand>,
+    validation_error: Option<String>,
+}
+
+// ---------------------------------------------------------------------------
+// Presentation Surface
+// ---------------------------------------------------------------------------
+
+/// Native window/layer presentation surface (swapchain).
+pub struct Surface {
+    inner: HalSurface,
+    format: TextureFormat,
+}
+
+impl Surface {
+    /// Queries supported swapchain formats, present modes, and alpha modes for `adapter`.
+    pub fn get_capabilities(&self, adapter: &Adapter) -> SurfaceCapabilities {
+        self.inner.get_capabilities(&adapter.inner)
+    }
+
+    /// Configures (or reconfigures on window resize) the surface for rendering with `device`.
+    pub fn configure(&mut self, device: &Device, config: &SurfaceConfiguration) -> GpuResult<()> {
+        self.inner.configure(&device.inner, config)?;
+        self.format = config.format;
+        Ok(())
+    }
+
+    /// Acquires the next frame's drawable [`SurfaceTexture`] for rendering.
+    pub fn get_current_texture(&self) -> GpuResult<SurfaceTexture> {
+        let inner = self.inner.get_current_texture()?;
+        Ok(SurfaceTexture {
+            inner,
+            format: self.format,
+        })
+    }
+}
+
+/// Acquired swapchain drawable texture for the current frame.
+pub struct SurfaceTexture {
+    inner: HalSurfaceTexture,
+    format: TextureFormat,
+}
+
+impl SurfaceTexture {
+    /// Creates a [`TextureView`] to render into this swapchain frame.
+    pub fn create_view(&self) -> TextureView {
+        TextureView {
+            inner: self.inner.create_view(self.format),
+        }
+    }
+
+    /// Presents this rendered frame to the display.
+    pub fn present(self) -> GpuResult<()> {
+        self.inner.present()
+    }
+}

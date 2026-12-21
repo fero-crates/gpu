@@ -1,0 +1,425 @@
+//! Windows multi-backend HAL dispatcher supporting both Direct3D 12 (`Backends::DX12`) and
+//! Vulkan 1.1 (`Backends::VULKAN`) on Windows.
+
+use crate::{
+    error::{GpuError, GpuResult},
+    hal::{RecordedCommand, dx12, vulkan},
+    types::{
+        AdapterInfo, Backends, BlasDescriptor, BufferDescriptor, CompositeAlphaMode,
+        ComputePipelineDescriptor, DeviceDescriptor, Extent3d, Features, Limits, Origin3d,
+        PresentMode, QuerySetDescriptor, RenderPipelineDescriptor, RequestAdapterOptions,
+        SamplerDescriptor, ShaderSource, SurfaceCapabilities, SurfaceConfiguration, SurfaceTarget,
+        TexelCopyBufferLayout, TextureDescriptor, TextureFormat, TextureViewDescriptor,
+        TlasDescriptor,
+    },
+};
+
+#[derive(Clone)]
+pub(crate) struct HalInstance {
+    dx12: Option<dx12::HalInstance>,
+    vulkan: Option<vulkan::HalInstance>,
+}
+
+#[derive(Clone)]
+pub(crate) enum HalAdapter {
+    Dx12(dx12::HalAdapter),
+    Vulkan(vulkan::HalAdapter),
+}
+
+#[derive(Clone)]
+pub(crate) enum HalDevice {
+    Dx12(dx12::HalDevice),
+    Vulkan(vulkan::HalDevice),
+}
+
+#[derive(Clone)]
+pub(crate) enum HalBuffer {
+    Dx12(dx12::HalBuffer),
+    Vulkan(vulkan::HalBuffer),
+}
+
+#[derive(Clone)]
+pub(crate) enum HalTexture {
+    Dx12(dx12::HalTexture),
+    Vulkan(vulkan::HalTexture),
+}
+
+#[derive(Clone)]
+pub(crate) enum HalTextureView {
+    Dx12(dx12::HalTextureView),
+    Vulkan(vulkan::HalTextureView),
+}
+
+#[derive(Clone)]
+pub(crate) enum HalSampler {
+    Dx12(dx12::HalSampler),
+    Vulkan(vulkan::HalSampler),
+}
+
+#[derive(Clone)]
+pub(crate) enum HalQuerySet {
+    Dx12(dx12::HalQuerySet),
+    Vulkan(vulkan::HalQuerySet),
+}
+
+#[derive(Clone)]
+pub(crate) enum HalBlas {
+    Dx12(dx12::HalBlas),
+    Vulkan(vulkan::HalBlas),
+}
+
+#[derive(Clone)]
+pub(crate) enum HalTlas {
+    Dx12(dx12::HalTlas),
+    Vulkan(vulkan::HalTlas),
+}
+
+#[derive(Clone)]
+pub(crate) enum HalShaderModule {
+    Dx12(dx12::HalShaderModule),
+    Vulkan(vulkan::HalShaderModule),
+}
+
+#[derive(Clone)]
+pub(crate) enum HalRenderPipeline {
+    Dx12(dx12::HalRenderPipeline),
+    Vulkan(vulkan::HalRenderPipeline),
+}
+
+#[derive(Clone)]
+pub(crate) enum HalComputePipeline {
+    Dx12(dx12::HalComputePipeline),
+    Vulkan(vulkan::HalComputePipeline),
+}
+
+pub(crate) enum HalSurface {
+    Dx12(dx12::HalSurface),
+    Vulkan(vulkan::HalSurface),
+}
+
+pub(crate) enum HalSurfaceTexture {
+    Dx12(dx12::HalSurfaceTexture),
+    Vulkan(vulkan::HalSurfaceTexture),
+}
+
+impl HalInstance {
+    pub(crate) fn new(backends: Backends) -> HalInstance {
+        let dx12 = if backends.contains(Backends::DX12) {
+            Some(dx12::HalInstance::new(backends))
+        } else {
+            None
+        };
+        let vulkan = if backends.contains(Backends::VULKAN) {
+            Some(vulkan::HalInstance::new(backends))
+        } else {
+            None
+        };
+        HalInstance { dx12, vulkan }
+    }
+
+    pub(crate) fn enumerate_adapters(&self) -> Vec<HalAdapter> {
+        let mut out = Vec::new();
+        if let Some(ref d) = self.dx12 {
+            for a in d.enumerate_adapters().into_iter() {
+                out.push(HalAdapter::Dx12(a));
+            }
+        }
+        if let Some(ref v) = self.vulkan {
+            for a in v.enumerate_adapters().into_iter() {
+                out.push(HalAdapter::Vulkan(a));
+            }
+        }
+        out
+    }
+
+    pub(crate) fn request_adapter(&self, options: &RequestAdapterOptions) -> GpuResult<HalAdapter> {
+        if let Some(ref d) = self.dx12 {
+            if let Ok(a) = d.request_adapter(options) {
+                return Ok(HalAdapter::Dx12(a));
+            }
+        }
+        if let Some(ref v) = self.vulkan {
+            if let Ok(a) = v.request_adapter(options) {
+                return Ok(HalAdapter::Vulkan(a));
+            }
+        }
+        Err(GpuError::NoAdapter(
+            "no Direct3D 12 or Vulkan adapter available on Windows".to_string(),
+        ))
+    }
+
+    pub(crate) fn create_surface(&self, target: SurfaceTarget) -> GpuResult<HalSurface> {
+        if let Some(ref d) = self.dx12 {
+            if let Ok(s) = d.create_surface(target) {
+                return Ok(HalSurface::Dx12(s));
+            }
+        }
+        if let Some(ref v) = self.vulkan {
+            return v.create_surface(target).map(HalSurface::Vulkan);
+        }
+        Err(GpuError::Unsupported(
+            "no active Windows GPU backend to create surface".to_string(),
+        ))
+    }
+}
+
+impl HalAdapter {
+    pub(crate) fn get_info(&self) -> AdapterInfo {
+        match self {
+            HalAdapter::Dx12(a) => a.get_info(),
+            HalAdapter::Vulkan(a) => a.get_info(),
+        }
+    }
+
+    pub(crate) fn limits(&self) -> Limits {
+        match self {
+            HalAdapter::Dx12(a) => a.limits(),
+            HalAdapter::Vulkan(a) => a.limits(),
+        }
+    }
+
+    pub(crate) fn features(&self) -> Features {
+        match self {
+            HalAdapter::Dx12(a) => a.features(),
+            HalAdapter::Vulkan(a) => a.features(),
+        }
+    }
+
+    pub(crate) fn request_device(&self, desc: &DeviceDescriptor) -> GpuResult<HalDevice> {
+        match self {
+            HalAdapter::Dx12(a) => a.request_device(desc).map(HalDevice::Dx12),
+            HalAdapter::Vulkan(a) => a.request_device(desc).map(HalDevice::Vulkan),
+        }
+    }
+}
+
+impl HalDevice {
+    pub(crate) fn create_buffer(&self, desc: &BufferDescriptor) -> GpuResult<HalBuffer> {
+        match self {
+            HalDevice::Dx12(d) => d.create_buffer(desc).map(HalBuffer::Dx12),
+            HalDevice::Vulkan(d) => d.create_buffer(desc).map(HalBuffer::Vulkan),
+        }
+    }
+
+    pub(crate) fn create_buffer_with_data(
+        &self,
+        desc: &BufferDescriptor,
+        data: &[u8],
+    ) -> GpuResult<HalBuffer> {
+        match self {
+            HalDevice::Dx12(d) => d.create_buffer_with_data(desc, data).map(HalBuffer::Dx12),
+            HalDevice::Vulkan(d) => d.create_buffer_with_data(desc, data).map(HalBuffer::Vulkan),
+        }
+    }
+
+    pub(crate) fn create_texture(&self, desc: &TextureDescriptor) -> GpuResult<HalTexture> {
+        match self {
+            HalDevice::Dx12(d) => d.create_texture(desc).map(HalTexture::Dx12),
+            HalDevice::Vulkan(d) => d.create_texture(desc).map(HalTexture::Vulkan),
+        }
+    }
+
+    pub(crate) fn create_sampler(&self, desc: &SamplerDescriptor) -> GpuResult<HalSampler> {
+        match self {
+            HalDevice::Dx12(d) => d.create_sampler(desc).map(HalSampler::Dx12),
+            HalDevice::Vulkan(d) => d.create_sampler(desc).map(HalSampler::Vulkan),
+        }
+    }
+
+    pub(crate) fn create_query_set(&self, desc: &QuerySetDescriptor) -> GpuResult<HalQuerySet> {
+        match self {
+            HalDevice::Dx12(d) => d.create_query_set(desc).map(HalQuerySet::Dx12),
+            HalDevice::Vulkan(d) => d.create_query_set(desc).map(HalQuerySet::Vulkan),
+        }
+    }
+
+    pub(crate) fn create_blas(&self, desc: &BlasDescriptor) -> GpuResult<HalBlas> {
+        match self {
+            HalDevice::Dx12(d) => d.create_blas(desc).map(HalBlas::Dx12),
+            HalDevice::Vulkan(d) => d.create_blas(desc).map(HalBlas::Vulkan),
+        }
+    }
+
+    pub(crate) fn create_tlas(&self, desc: &TlasDescriptor) -> GpuResult<HalTlas> {
+        match self {
+            HalDevice::Dx12(d) => d.create_tlas(desc).map(HalTlas::Dx12),
+            HalDevice::Vulkan(d) => d.create_tlas(desc).map(HalTlas::Vulkan),
+        }
+    }
+
+    pub(crate) fn create_shader_module(
+        &self,
+        label: Option<&str>,
+        source: &ShaderSource,
+    ) -> GpuResult<HalShaderModule> {
+        match self {
+            HalDevice::Dx12(d) => d
+                .create_shader_module(label, source)
+                .map(HalShaderModule::Dx12),
+            HalDevice::Vulkan(d) => d
+                .create_shader_module(label, source)
+                .map(HalShaderModule::Vulkan),
+        }
+    }
+
+    pub(crate) fn create_render_pipeline(
+        &self,
+        desc: &RenderPipelineDescriptor,
+    ) -> GpuResult<HalRenderPipeline> {
+        match self {
+            HalDevice::Dx12(d) => d.create_render_pipeline(desc).map(HalRenderPipeline::Dx12),
+            HalDevice::Vulkan(d) => d
+                .create_render_pipeline(desc)
+                .map(HalRenderPipeline::Vulkan),
+        }
+    }
+
+    pub(crate) fn create_compute_pipeline(
+        &self,
+        desc: &ComputePipelineDescriptor,
+    ) -> GpuResult<HalComputePipeline> {
+        match self {
+            HalDevice::Dx12(d) => d
+                .create_compute_pipeline(desc)
+                .map(HalComputePipeline::Dx12),
+            HalDevice::Vulkan(d) => d
+                .create_compute_pipeline(desc)
+                .map(HalComputePipeline::Vulkan),
+        }
+    }
+
+    pub(crate) fn write_buffer(
+        &self,
+        buffer: &HalBuffer,
+        offset: u64,
+        data: &[u8],
+    ) -> GpuResult<()> {
+        match (self, buffer) {
+            (HalDevice::Dx12(d), HalBuffer::Dx12(b)) => d.write_buffer(b, offset, data),
+            (HalDevice::Vulkan(d), HalBuffer::Vulkan(b)) => d.write_buffer(b, offset, data),
+            _ => Err(GpuError::Validation(
+                "mismatched device and buffer backend".to_string(),
+            )),
+        }
+    }
+
+    pub(crate) fn write_texture(
+        &self,
+        dst: &HalTexture,
+        mip_level: u32,
+        origin: Origin3d,
+        data: &[u8],
+        layout: TexelCopyBufferLayout,
+        size: Extent3d,
+    ) -> GpuResult<()> {
+        match (self, dst) {
+            (HalDevice::Dx12(d), HalTexture::Dx12(t)) => {
+                d.write_texture(t, mip_level, origin, data, layout, size)
+            }
+            (HalDevice::Vulkan(d), HalTexture::Vulkan(t)) => {
+                d.write_texture(t, mip_level, origin, data, layout, size)
+            }
+            _ => Err(GpuError::Validation(
+                "mismatched device and texture backend".to_string(),
+            )),
+        }
+    }
+
+    pub(crate) fn read_buffer_blocking(
+        &self,
+        buffer: &HalBuffer,
+        offset: u64,
+        size: u64,
+    ) -> GpuResult<Vec<u8>> {
+        match (self, buffer) {
+            (HalDevice::Dx12(d), HalBuffer::Dx12(b)) => d.read_buffer_blocking(b, offset, size),
+            (HalDevice::Vulkan(d), HalBuffer::Vulkan(b)) => d.read_buffer_blocking(b, offset, size),
+            _ => Err(GpuError::Validation(
+                "mismatched device and buffer backend".to_string(),
+            )),
+        }
+    }
+
+    pub(crate) fn submit(&self, command_buffers: &[Vec<RecordedCommand>]) -> GpuResult<()> {
+        match self {
+            HalDevice::Dx12(d) => d.submit(command_buffers),
+            HalDevice::Vulkan(d) => d.submit(command_buffers),
+        }
+    }
+
+    pub(crate) fn poll_wait(&self) {
+        match self {
+            HalDevice::Dx12(d) => d.poll_wait(),
+            HalDevice::Vulkan(d) => d.poll_wait(),
+        }
+    }
+}
+
+impl HalBuffer {
+    pub(crate) fn write_mapped(&self, offset: u64, data: &[u8]) -> GpuResult<()> {
+        match self {
+            HalBuffer::Dx12(b) => b.write_mapped(offset, data),
+            HalBuffer::Vulkan(b) => b.write_mapped(offset, data),
+        }
+    }
+}
+
+impl HalTexture {
+    pub(crate) fn create_view(&self, desc: &TextureViewDescriptor) -> GpuResult<HalTextureView> {
+        match self {
+            HalTexture::Dx12(t) => t.create_view(desc).map(HalTextureView::Dx12),
+            HalTexture::Vulkan(t) => t.create_view(desc).map(HalTextureView::Vulkan),
+        }
+    }
+}
+
+impl HalSurface {
+    pub(crate) fn get_capabilities(&self, adapter: &HalAdapter) -> SurfaceCapabilities {
+        match (self, adapter) {
+            (HalSurface::Dx12(s), HalAdapter::Dx12(a)) => s.get_capabilities(a),
+            (HalSurface::Vulkan(s), HalAdapter::Vulkan(a)) => s.get_capabilities(a),
+            _ => SurfaceCapabilities {
+                formats: vec![TextureFormat::Bgra8UnormSrgb],
+                present_modes: vec![PresentMode::Fifo],
+                alpha_modes: vec![CompositeAlphaMode::Opaque],
+            },
+        }
+    }
+
+    pub(crate) fn configure(
+        &mut self,
+        device: &HalDevice,
+        config: &SurfaceConfiguration,
+    ) -> GpuResult<()> {
+        match (self, device) {
+            (HalSurface::Dx12(s), HalDevice::Dx12(d)) => s.configure(d, config),
+            (HalSurface::Vulkan(s), HalDevice::Vulkan(d)) => s.configure(d, config),
+            _ => Err(GpuError::SurfaceError(
+                "surface and device backends do not match".to_string(),
+            )),
+        }
+    }
+
+    pub(crate) fn get_current_texture(&self) -> GpuResult<HalSurfaceTexture> {
+        match self {
+            HalSurface::Dx12(s) => s.get_current_texture().map(HalSurfaceTexture::Dx12),
+            HalSurface::Vulkan(s) => s.get_current_texture().map(HalSurfaceTexture::Vulkan),
+        }
+    }
+}
+
+impl HalSurfaceTexture {
+    pub(crate) fn create_view(&self, format: TextureFormat) -> HalTextureView {
+        match self {
+            HalSurfaceTexture::Dx12(t) => HalTextureView::Dx12(t.create_view(format)),
+            HalSurfaceTexture::Vulkan(t) => HalTextureView::Vulkan(t.create_view(format)),
+        }
+    }
+
+    pub(crate) fn present(self) -> GpuResult<()> {
+        match self {
+            HalSurfaceTexture::Dx12(t) => t.present(),
+            HalSurfaceTexture::Vulkan(t) => t.present(),
+        }
+    }
+}

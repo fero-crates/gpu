@@ -1,0 +1,3873 @@
+//! Native Windows Direct3D 12 (DX12) backend using dynamic OS system DLLs
+//! (`d3d12.dll`, `dxgi.dll`, `d3dcompiler_47.dll`, `kernel32.dll`) with zero third-party C deps.
+
+use std::{
+    ffi::CString,
+    mem::transmute,
+    ptr,
+    sync::{Arc, Mutex},
+};
+
+use crate::{
+    error::{GpuError, GpuResult},
+    hal::{BoundEntry, BoundResource, ComputeCmd, RecordedCommand, RenderCmd},
+    types::{
+        AdapterInfo, AddressMode, Backend, Backends, BindingType, BlasDescriptor, BlendFactor,
+        BlendOperation, BufferBindingType, BufferDescriptor, BufferUsages, Color, ColorWrites,
+        CompareFunction, CompositeAlphaMode, ComputePipelineDescriptor, DeviceDescriptor,
+        DeviceType, Extent3d, Face, Features, FilterMode, FrontFace, IndexFormat, Limits, LoadOp,
+        Origin3d, PresentMode, PrimitiveTopology, QuerySetDescriptor, QueryType,
+        RenderPipelineDescriptor, RequestAdapterOptions, SamplerDescriptor, ShaderSource,
+        StencilFaceState, StencilOperation, SurfaceCapabilities, SurfaceConfiguration,
+        SurfaceTarget, TexelCopyBufferLayout, TextureDescriptor, TextureDimension, TextureFormat,
+        TextureUsages, TextureViewDescriptor, TlasDescriptor, VertexFormat, VertexStepMode,
+    },
+};
+
+// ---------------------------------------------------------------------------
+// Win32 kernel32 dynamic loading & event synchronization
+// ---------------------------------------------------------------------------
+
+#[link(name = "kernel32")]
+extern "C" {
+    fn LoadLibraryA(name: *const u8) -> *mut u8;
+    fn GetProcAddress(module: *mut u8, name: *const u8) -> *mut u8;
+    fn FreeLibrary(module: *mut u8) -> i32;
+    fn CreateEventA(
+        attrs: *const u8,
+        manual_reset: i32,
+        initial_state: i32,
+        name: *const u8,
+    ) -> *mut u8;
+    fn WaitForSingleObject(handle: *mut u8, timeout_ms: u32) -> u32;
+    fn CloseHandle(handle: *mut u8) -> i32;
+}
+
+type HResult = i32;
+type ComRaw = *mut u8;
+
+const S_OK: HResult = 0;
+
+struct WinDll {
+    handle: *mut u8,
+}
+
+impl WinDll {
+    unsafe fn load(name: &[u8]) -> Option<WinDll> {
+        let h = LoadLibraryA(name.as_ptr());
+        if h.is_null() {
+            None
+        } else {
+            Some(WinDll { handle: h })
+        }
+    }
+
+    unsafe fn sym(&self, name: &[u8]) -> *mut u8 {
+        GetProcAddress(self.handle, name.as_ptr())
+    }
+}
+
+impl Drop for WinDll {
+    fn drop(&mut self) {
+        unsafe {
+            if !self.handle.is_null() {
+                let _ = FreeLibrary(self.handle);
+            }
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// COM RAII smart pointer & vtable helper
+// ---------------------------------------------------------------------------
+
+#[repr(C)]
+#[derive(Copy, Clone)]
+struct Guid {
+    d1: u32,
+    d2: u16,
+    d3: u16,
+    d4: [u8; 8],
+}
+
+const IID_IDXGIFACTORY1: Guid = Guid {
+    d1: 0x770aae78,
+    d2: 0xf26f,
+    d3: 0x4dba,
+    d4: [0xa8, 0x29, 0x25, 0x3c, 0x83, 0xd1, 0xb3, 0x87],
+};
+const IID_IDXGIFACTORY2: Guid = Guid {
+    d1: 0x50c83a1c,
+    d2: 0xe072,
+    d3: 0x4c48,
+    d4: [0x87, 0xb0, 0x36, 0x30, 0xfa, 0x36, 0xa6, 0xd0],
+};
+const IID_IDXGISWAPCHAIN3: Guid = Guid {
+    d1: 0x94d99bdb,
+    d2: 0xf1f8,
+    d3: 0x4ab0,
+    d4: [0xb2, 0x36, 0x7d, 0xa0, 0x17, 0x0e, 0xda, 0xb1],
+};
+const IID_ID3D12DEVICE: Guid = Guid {
+    d1: 0x189819f1,
+    d2: 0x1db6,
+    d3: 0x4b57,
+    d4: [0xbe, 0x54, 0x18, 0x21, 0x33, 0x9b, 0x85, 0xf7],
+};
+const IID_ID3D12COMMANDQUEUE: Guid = Guid {
+    d1: 0x0ec870a6,
+    d2: 0x5d7e,
+    d3: 0x4c22,
+    d4: [0x8c, 0xfc, 0x5b, 0xaa, 0xe0, 0x76, 0x16, 0xed],
+};
+const IID_ID3D12COMMANDALLOCATOR: Guid = Guid {
+    d1: 0x6102dee4,
+    d2: 0xaf59,
+    d3: 0x4b09,
+    d4: [0xb9, 0x99, 0xb4, 0x4d, 0x73, 0xf0, 0x9b, 0x24],
+};
+const IID_ID3D12GRAPHICSCOMMANDLIST: Guid = Guid {
+    d1: 0x5b160d0f,
+    d2: 0xac1b,
+    d3: 0x4185,
+    d4: [0x8b, 0xa8, 0xb3, 0xae, 0x42, 0xa5, 0xa4, 0x55],
+};
+const IID_ID3D12FENCE: Guid = Guid {
+    d1: 0x0a753dcf,
+    d2: 0xc4d8,
+    d3: 0x4b91,
+    d4: [0xad, 0xf6, 0xbe, 0x5a, 0x60, 0xd9, 0x5a, 0x76],
+};
+const IID_ID3D12RESOURCE: Guid = Guid {
+    d1: 0x696442be,
+    d2: 0xa72e,
+    d3: 0x4059,
+    d4: [0xbc, 0x79, 0x5b, 0x5c, 0x98, 0x04, 0x0f, 0xad],
+};
+const IID_ID3D12DESCRIPTORHEAP: Guid = Guid {
+    d1: 0x8efb471d,
+    d2: 0x616c,
+    d3: 0x4f49,
+    d4: [0x90, 0xf7, 0x12, 0x7b, 0xb7, 0x63, 0xfa, 0x51],
+};
+const IID_ID3D12ROOTSIGNATURE: Guid = Guid {
+    d1: 0xc54a6b66,
+    d2: 0x72df,
+    d3: 0x4ee8,
+    d4: [0x8b, 0xe5, 0xa9, 0x46, 0xa1, 0x42, 0x92, 0x14],
+};
+const IID_ID3D12PIPELINESTATE: Guid = Guid {
+    d1: 0x765a30f3,
+    d2: 0xf624,
+    d3: 0x4c6f,
+    d4: [0xa8, 0x28, 0xac, 0xe9, 0x48, 0x62, 0x24, 0x45],
+};
+const IID_ID3D12COMMANDSIGNATURE: Guid = Guid {
+    d1: 0xc36a797c,
+    d2: 0xec80,
+    d3: 0x4f0a,
+    d4: [0x89, 0x85, 0xa7, 0xb2, 0x47, 0x50, 0x82, 0xd1],
+};
+const IID_ID3D12QUERYHEAP: Guid = Guid {
+    d1: 0x0d9658ae,
+    d2: 0xed45,
+    d3: 0x469e,
+    d4: [0xa6, 0x1d, 0x97, 0x0e, 0xc5, 0x83, 0xca, 0xb4],
+};
+
+#[inline]
+unsafe fn vtbl(obj: ComRaw, slot: usize) -> *const u8 {
+    let table = *(obj as *const *const *const u8);
+    *table.add(slot)
+}
+
+struct ComPtr {
+    raw: ComRaw,
+}
+
+impl ComPtr {
+    fn from_owned(raw: ComRaw) -> ComPtr {
+        ComPtr { raw }
+    }
+
+    fn raw(&self) -> ComRaw {
+        self.raw
+    }
+
+    unsafe fn query_interface(&self, iid: &Guid) -> Option<ComPtr> {
+        let mut out: ComRaw = ptr::null_mut();
+        let f: extern "C" fn(ComRaw, *const Guid, *mut ComRaw) -> HResult =
+            transmute(vtbl(self.raw, 0));
+        if f(self.raw, iid as *const Guid, &mut out as *mut ComRaw) == S_OK && !out.is_null() {
+            Some(ComPtr::from_owned(out))
+        } else {
+            None
+        }
+    }
+}
+
+impl Drop for ComPtr {
+    fn drop(&mut self) {
+        if !self.raw.is_null() {
+            unsafe {
+                let release: extern "C" fn(ComRaw) -> u32 = transmute(vtbl(self.raw, 2));
+                let _ = release(self.raw);
+            }
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Direct3D 12 & DXGI C ABI structures (x86_64 Windows SDK layout)
+// ---------------------------------------------------------------------------
+
+#[repr(C)]
+struct DxgiAdapterDesc1 {
+    description: [u16; 128],
+    vendor_id: u32,
+    device_id: u32,
+    sub_sys_id: u32,
+    revision: u32,
+    dedicated_video_memory: usize,
+    dedicated_system_memory: usize,
+    shared_system_memory: usize,
+    adapter_luid_low: u32,
+    adapter_luid_high: i32,
+    flags: u32,
+}
+
+#[repr(C)]
+#[derive(Copy, Clone)]
+struct DxgiSampleDesc {
+    count: u32,
+    quality: u32,
+}
+
+#[repr(C)]
+struct DxgiSwapChainDesc1 {
+    width: u32,
+    height: u32,
+    format: u32,
+    stereo: i32,
+    sample_desc: DxgiSampleDesc,
+    buffer_usage: u32,
+    buffer_count: u32,
+    scaling: u32,
+    swap_effect: u32,
+    alpha_mode: u32,
+    flags: u32,
+}
+
+#[repr(C)]
+struct D3d12CommandQueueDesc {
+    ty: u32,
+    priority: i32,
+    flags: u32,
+    node_mask: u32,
+}
+
+#[repr(C)]
+struct D3d12DescriptorHeapDesc {
+    ty: u32,
+    num_descriptors: u32,
+    flags: u32,
+    node_mask: u32,
+}
+
+#[repr(C)]
+struct D3d12HeapProperties {
+    ty: u32,
+    cpu_page_property: u32,
+    memory_pool_preference: u32,
+    creation_node_mask: u32,
+    visible_node_mask: u32,
+}
+
+#[repr(C)]
+struct D3d12ResourceDesc {
+    dimension: u32,
+    alignment: u64,
+    width: u64,
+    height: u32,
+    depth_or_array_size: u16,
+    mip_levels: u16,
+    format: u32,
+    sample_desc: DxgiSampleDesc,
+    layout: u32,
+    flags: u32,
+}
+
+#[repr(C)]
+struct D3d12Range {
+    begin: usize,
+    end: usize,
+}
+
+#[repr(C)]
+struct D3d12QueryHeapDesc {
+    ty: u32,
+    count: u32,
+    node_mask: u32,
+}
+
+#[repr(C)]
+#[derive(Copy, Clone)]
+struct D3d12ShaderBytecode {
+    p_shader_bytecode: *const u8,
+    bytecode_length: usize,
+}
+
+#[repr(C)]
+struct D3d12DescriptorRange {
+    range_type: u32,
+    num_descriptors: u32,
+    base_shader_register: u32,
+    register_space: u32,
+    offset_in_descriptors_from_table_start: u32,
+}
+
+#[repr(C)]
+struct D3d12RootDescriptorTable {
+    num_descriptor_ranges: u32,
+    p_descriptor_ranges: *const D3d12DescriptorRange,
+}
+
+#[repr(C)]
+struct D3d12RootParameter {
+    parameter_type: u32,
+    descriptor_table: D3d12RootDescriptorTable,
+    shader_visibility: u32,
+}
+
+#[repr(C)]
+struct D3d12RootSignatureDesc {
+    num_parameters: u32,
+    p_parameters: *const D3d12RootParameter,
+    num_static_samplers: u32,
+    p_static_samplers: *const u8,
+    flags: u32,
+}
+
+#[repr(C)]
+struct D3d12ComputePipelineStateDesc {
+    p_root_signature: ComRaw,
+    cs: D3d12ShaderBytecode,
+    node_mask: u32,
+    cached_pso_blob: *const u8,
+    cached_pso_size: usize,
+    flags: u32,
+}
+
+#[repr(C)]
+#[derive(Copy, Clone)]
+struct D3d12RenderTargetBlendDesc {
+    blend_enable: i32,
+    logic_op_enable: i32,
+    src_blend: u32,
+    dest_blend: u32,
+    blend_op: u32,
+    src_blend_alpha: u32,
+    dest_blend_alpha: u32,
+    blend_op_alpha: u32,
+    logic_op: u32,
+    render_target_write_mask: u8,
+}
+
+#[repr(C)]
+struct D3d12BlendDesc {
+    alpha_to_coverage_enable: i32,
+    independent_blend_enable: i32,
+    render_target: [D3d12RenderTargetBlendDesc; 8],
+}
+
+#[repr(C)]
+struct D3d12RasterizerDesc {
+    fill_mode: u32,
+    cull_mode: u32,
+    front_counter_clockwise: i32,
+    depth_bias: i32,
+    depth_bias_clamp: f32,
+    slope_scaled_depth_bias: f32,
+    depth_clip_enable: i32,
+    multisample_enable: i32,
+    antialiased_line_enable: i32,
+    forced_sample_count: u32,
+    conservative_raster: u32,
+}
+
+#[repr(C)]
+#[derive(Copy, Clone)]
+struct D3d12DepthStencilOpDesc {
+    stencil_fail_op: u32,
+    stencil_depth_fail_op: u32,
+    stencil_pass_op: u32,
+    stencil_func: u32,
+}
+
+#[repr(C)]
+struct D3d12DepthStencilDesc {
+    depth_enable: i32,
+    depth_write_mask: u32,
+    depth_func: u32,
+    stencil_enable: i32,
+    stencil_read_mask: u8,
+    stencil_write_mask: u8,
+    front_face: D3d12DepthStencilOpDesc,
+    back_face: D3d12DepthStencilOpDesc,
+}
+
+#[repr(C)]
+struct D3d12InputElementDesc {
+    semantic_name: *const u8,
+    semantic_index: u32,
+    format: u32,
+    input_slot: u32,
+    aligned_byte_offset: u32,
+    input_slot_class: u32,
+    instance_data_step_rate: u32,
+}
+
+#[repr(C)]
+struct D3d12InputLayoutDesc {
+    p_input_element_descs: *const D3d12InputElementDesc,
+    num_elements: u32,
+}
+
+#[repr(C)]
+struct D3d12StreamOutputDesc {
+    p_so_declaration: *const u8,
+    num_entries: u32,
+    p_buffer_strides: *const u32,
+    num_strides: u32,
+    rasterized_stream: u32,
+}
+
+#[repr(C)]
+struct D3d12GraphicsPipelineStateDesc {
+    p_root_signature: ComRaw,
+    vs: D3d12ShaderBytecode,
+    ps: D3d12ShaderBytecode,
+    ds: D3d12ShaderBytecode,
+    hs: D3d12ShaderBytecode,
+    gs: D3d12ShaderBytecode,
+    stream_output: D3d12StreamOutputDesc,
+    blend_state: D3d12BlendDesc,
+    sample_mask: u32,
+    rasterizer_state: D3d12RasterizerDesc,
+    depth_stencil_state: D3d12DepthStencilDesc,
+    input_layout: D3d12InputLayoutDesc,
+    ib_strip_cut_value: u32,
+    primitive_topology_type: u32,
+    num_render_targets: u32,
+    rtv_formats: [u32; 8],
+    dsv_format: u32,
+    sample_desc: DxgiSampleDesc,
+    node_mask: u32,
+    cached_pso_blob: *const u8,
+    cached_pso_size: usize,
+    flags: u32,
+}
+
+#[repr(C)]
+struct D3d12ResourceTransitionBarrier {
+    p_resource: ComRaw,
+    subresource: u32,
+    state_before: u32,
+    state_after: u32,
+}
+
+#[repr(C)]
+struct D3d12ResourceBarrier {
+    ty: u32,
+    flags: u32,
+    transition: D3d12ResourceTransitionBarrier,
+}
+
+#[repr(C)]
+struct D3d12VertexBufferView {
+    buffer_location: u64,
+    size_in_bytes: u32,
+    stride_in_bytes: u32,
+}
+
+#[repr(C)]
+struct D3d12IndexBufferView {
+    buffer_location: u64,
+    size_in_bytes: u32,
+    format: u32,
+}
+
+#[repr(C)]
+struct D3d12Viewport {
+    top_left_x: f32,
+    top_left_y: f32,
+    width: f32,
+    height: f32,
+    min_depth: f32,
+    max_depth: f32,
+}
+
+#[repr(C)]
+struct D3d12Rect {
+    left: i32,
+    top: i32,
+    right: i32,
+    bottom: i32,
+}
+
+#[repr(C)]
+struct D3d12ConstantBufferViewDesc {
+    buffer_location: u64,
+    size_in_bytes: u32,
+}
+
+#[repr(C)]
+struct D3d12BufferSrv {
+    first_element: u64,
+    num_elements: u32,
+    structure_byte_stride: u32,
+    flags: u32,
+}
+
+#[repr(C)]
+struct D3d12ShaderResourceViewDesc {
+    format: u32,
+    view_dimension: u32,
+    shader_4_component_mapping: u32,
+    buffer: D3d12BufferSrv,
+    _pad: u32,
+}
+
+#[repr(C)]
+struct D3d12BufferUav {
+    first_element: u64,
+    num_elements: u32,
+    structure_byte_stride: u32,
+    counter_offset_in_bytes: u64,
+    flags: u32,
+}
+
+#[repr(C)]
+struct D3d12UnorderedAccessViewDesc {
+    format: u32,
+    view_dimension: u32,
+    buffer: D3d12BufferUav,
+}
+
+#[repr(C)]
+struct D3d12SamplerDesc {
+    filter: u32,
+    address_u: u32,
+    address_v: u32,
+    address_w: u32,
+    mip_lod_bias: f32,
+    max_anisotropy: u32,
+    comparison_func: u32,
+    border_color: [f32; 4],
+    min_lod: f32,
+    max_lod: f32,
+}
+
+#[repr(C)]
+struct D3d12SubresourceFootprint {
+    format: u32,
+    width: u32,
+    height: u32,
+    depth: u32,
+    row_pitch: u32,
+}
+
+#[repr(C)]
+struct D3d12PlacedSubresourceFootprint {
+    offset: u64,
+    footprint: D3d12SubresourceFootprint,
+}
+
+#[repr(C)]
+struct D3d12TextureCopyLocationFootprint {
+    p_resource: ComRaw,
+    ty: u32,
+    placed_footprint: D3d12PlacedSubresourceFootprint,
+}
+
+#[repr(C)]
+struct D3d12TextureCopyLocationSubresource {
+    p_resource: ComRaw,
+    ty: u32,
+    subresource_index: u32,
+    _pad: [u32; 7],
+}
+
+#[repr(C)]
+struct D3d12IndirectArgumentDesc {
+    ty: u32,
+    _pad: [u32; 3],
+}
+
+#[repr(C)]
+struct D3d12CommandSignatureDesc {
+    byte_stride: u32,
+    num_argument_descs: u32,
+    p_argument_descs: *const D3d12IndirectArgumentDesc,
+    node_mask: u32,
+}
+
+// ---------------------------------------------------------------------------
+// DX12 format & enum conversions
+// ---------------------------------------------------------------------------
+
+fn to_dxgi_format(fmt: TextureFormat) -> u32 {
+    match fmt {
+        TextureFormat::R8Unorm => 61,
+        TextureFormat::Rg8Unorm => 49,
+        TextureFormat::Rgba8Unorm => 28,
+        TextureFormat::Rgba8UnormSrgb => 29,
+        TextureFormat::Bgra8Unorm => 87,
+        TextureFormat::Bgra8UnormSrgb => 91,
+        TextureFormat::R16Float => 54,
+        TextureFormat::Rg16Float => 34,
+        TextureFormat::Rgba16Float => 10,
+        TextureFormat::R32Uint => 42,
+        TextureFormat::R32Sint => 43,
+        TextureFormat::R32Float => 41,
+        TextureFormat::Rg32Float => 16,
+        TextureFormat::Rgba32Float => 2,
+        TextureFormat::Depth16Unorm => 55,
+        TextureFormat::Depth32Float => 40,
+        TextureFormat::Depth24PlusStencil8 => 45,
+        TextureFormat::Depth32FloatStencil8 => 20,
+        TextureFormat::Bc1RgbaUnorm => 71,
+        TextureFormat::Bc1RgbaUnormSrgb => 72,
+        TextureFormat::Bc3RgbaUnorm => 77,
+        TextureFormat::Bc3RgbaUnormSrgb => 78,
+        TextureFormat::Bc4RUnorm => 80,
+        TextureFormat::Bc5RgUnorm => 83,
+        TextureFormat::Bc7RgbaUnorm => 98,
+        TextureFormat::Bc7RgbaUnormSrgb => 99,
+        TextureFormat::Etc2Rgb8Unorm
+        | TextureFormat::Etc2Rgba8Unorm
+        | TextureFormat::Astc4x4Unorm
+        | TextureFormat::Astc4x4UnormSrgb => 28,
+    }
+}
+
+fn to_dxgi_vertex_format(fmt: VertexFormat) -> u32 {
+    match fmt {
+        VertexFormat::Float32 => 41,
+        VertexFormat::Float32x2 => 16,
+        VertexFormat::Float32x3 => 6,
+        VertexFormat::Float32x4 => 2,
+        VertexFormat::Uint32 => 42,
+        VertexFormat::Uint32x2 => 17,
+        VertexFormat::Uint32x3 => 7,
+        VertexFormat::Uint32x4 => 3,
+        VertexFormat::Sint32 => 43,
+        VertexFormat::Sint32x2 => 18,
+        VertexFormat::Sint32x3 => 8,
+        VertexFormat::Sint32x4 => 4,
+        VertexFormat::Unorm8x4 => 28,
+    }
+}
+
+fn to_d3d12_compare(c: CompareFunction) -> u32 {
+    match c {
+        CompareFunction::Never => 1,
+        CompareFunction::Less => 2,
+        CompareFunction::Equal => 3,
+        CompareFunction::LessEqual => 4,
+        CompareFunction::Greater => 5,
+        CompareFunction::NotEqual => 6,
+        CompareFunction::GreaterEqual => 7,
+        CompareFunction::Always => 8,
+    }
+}
+
+fn to_d3d12_blend(f: BlendFactor) -> u32 {
+    match f {
+        BlendFactor::Zero => 1,
+        BlendFactor::One => 2,
+        BlendFactor::Src => 3,
+        BlendFactor::OneMinusSrc => 4,
+        BlendFactor::SrcAlpha => 5,
+        BlendFactor::OneMinusSrcAlpha => 6,
+        BlendFactor::DstAlpha => 7,
+        BlendFactor::OneMinusDstAlpha => 8,
+        BlendFactor::Dst => 9,
+        BlendFactor::OneMinusDst => 10,
+        BlendFactor::Constant => 14,
+        BlendFactor::OneMinusConstant => 15,
+    }
+}
+
+fn to_d3d12_blend_op(op: BlendOperation) -> u32 {
+    match op {
+        BlendOperation::Add => 1,
+        BlendOperation::Subtract => 2,
+        BlendOperation::ReverseSubtract => 3,
+        BlendOperation::Min => 4,
+        BlendOperation::Max => 5,
+    }
+}
+
+fn to_d3d12_stencil_op(op: StencilOperation) -> u32 {
+    match op {
+        StencilOperation::Keep => 1,
+        StencilOperation::Zero => 2,
+        StencilOperation::Replace => 3,
+        StencilOperation::IncrementClamp => 4,
+        StencilOperation::DecrementClamp => 5,
+        StencilOperation::Invert => 6,
+        StencilOperation::IncrementWrap => 7,
+        StencilOperation::DecrementWrap => 8,
+    }
+}
+
+fn to_d3d12_address(m: AddressMode) -> u32 {
+    match m {
+        AddressMode::Repeat => 1,
+        AddressMode::MirrorRepeat => 2,
+        AddressMode::ClampToEdge => 3,
+    }
+}
+
+fn to_d3d12_topology_type(t: PrimitiveTopology) -> u32 {
+    match t {
+        PrimitiveTopology::PointList => 1,
+        PrimitiveTopology::LineList | PrimitiveTopology::LineStrip => 2,
+        PrimitiveTopology::TriangleList | PrimitiveTopology::TriangleStrip => 3,
+    }
+}
+
+fn to_d3d12_primitive_topology(t: PrimitiveTopology) -> u32 {
+    match t {
+        PrimitiveTopology::PointList => 1,
+        PrimitiveTopology::LineList => 2,
+        PrimitiveTopology::LineStrip => 3,
+        PrimitiveTopology::TriangleList => 4,
+        PrimitiveTopology::TriangleStrip => 5,
+    }
+}
+
+fn to_d3d12_cull_mode(c: Option<Face>) -> u32 {
+    match c {
+        None => 1,
+        Some(Face::Front) => 2,
+        Some(Face::Back) => 3,
+    }
+}
+
+fn to_d3d12_write_mask(m: ColorWrites) -> u8 {
+    let mut out = 0u8;
+    if m.contains(ColorWrites::RED) {
+        out |= 1;
+    }
+    if m.contains(ColorWrites::GREEN) {
+        out |= 2;
+    }
+    if m.contains(ColorWrites::BLUE) {
+        out |= 4;
+    }
+    if m.contains(ColorWrites::ALPHA) {
+        out |= 8;
+    }
+    out
+}
+
+unsafe fn cpu_heap_start(heap: ComRaw) -> u64 {
+    let mut handle: u64 = 0;
+    let f: extern "C" fn(ComRaw, *mut u64) -> *mut u64 = transmute(vtbl(heap, 9));
+    let _ = f(heap, &mut handle as *mut u64);
+    handle
+}
+
+unsafe fn gpu_heap_start(heap: ComRaw) -> u64 {
+    let mut handle: u64 = 0;
+    let f: extern "C" fn(ComRaw, *mut u64) -> *mut u64 = transmute(vtbl(heap, 10));
+    let _ = f(heap, &mut handle as *mut u64);
+    handle
+}
+
+unsafe fn resource_gpu_va(res: ComRaw) -> u64 {
+    let f: extern "C" fn(ComRaw) -> u64 = transmute(vtbl(res, 11));
+    f(res)
+}
+
+unsafe fn d3d_blob_bytes(blob: ComRaw) -> Vec<u8> {
+    let ptr_fn: extern "C" fn(ComRaw) -> *const u8 = transmute(vtbl(blob, 3));
+    let sz_fn: extern "C" fn(ComRaw) -> usize = transmute(vtbl(blob, 4));
+    let p = ptr_fn(blob);
+    let n = sz_fn(blob);
+    if p.is_null() || n == 0 {
+        return Vec::new();
+    }
+    let mut out = vec![0u8; n];
+    ptr::copy_nonoverlapping(p, out.as_mut_ptr(), n);
+    out
+}
+
+// ---------------------------------------------------------------------------
+// DX12 Runtime & Device state
+// ---------------------------------------------------------------------------
+
+type FnCreateDevice = extern "C" fn(ComRaw, u32, *const Guid, *mut ComRaw) -> HResult;
+type FnSerializeRootSig =
+    extern "C" fn(*const D3d12RootSignatureDesc, u32, *mut ComRaw, *mut ComRaw) -> HResult;
+type FnD3dCompile = extern "C" fn(
+    *const u8,
+    usize,
+    *const u8,
+    *const u8,
+    *const u8,
+    *const u8,
+    *const u8,
+    u32,
+    u32,
+    *mut ComRaw,
+    *mut ComRaw,
+) -> HResult;
+
+struct Dx12Runtime {
+    _d3d12: WinDll,
+    _dxgi: WinDll,
+    _d3dcompiler: Option<WinDll>,
+    factory: ComPtr,
+    create_device: FnCreateDevice,
+    serialize_root_sig: FnSerializeRootSig,
+    d3d_compile: Option<FnD3dCompile>,
+}
+
+struct Dx12DeviceInner {
+    rt: Arc<Dx12Runtime>,
+    device: ComPtr,
+    queue: ComPtr,
+    cmd_alloc: ComPtr,
+    fence: ComPtr,
+    fence_event: *mut u8,
+    fence_val: Mutex<u64>,
+    rtv_heap: ComPtr,
+    dsv_heap: ComPtr,
+    cbv_srv_uav_heap: ComPtr,
+    sampler_heap: ComPtr,
+    rtv_inc: u32,
+    dsv_inc: u32,
+    cbv_inc: u32,
+    smp_inc: u32,
+    rtv_cursor: Mutex<u32>,
+    dsv_cursor: Mutex<u32>,
+    draw_sig: Option<ComPtr>,
+    draw_indexed_sig: Option<ComPtr>,
+    dispatch_sig: Option<ComPtr>,
+}
+
+impl Dx12DeviceInner {
+    fn wait_idle(&self) {
+        let mut fv = self.fence_val.lock().unwrap();
+        *fv += 1;
+        let target = *fv;
+        unsafe {
+            let sig: extern "C" fn(ComRaw, ComRaw, u64) -> HResult =
+                transmute(vtbl(self.queue.raw(), 14));
+            if sig(self.queue.raw(), self.fence.raw(), target) != S_OK {
+                return;
+            }
+            let get_val: extern "C" fn(ComRaw) -> u64 = transmute(vtbl(self.fence.raw(), 8));
+            if get_val(self.fence.raw()) < target {
+                let set_ev: extern "C" fn(ComRaw, u64, *mut u8) -> HResult =
+                    transmute(vtbl(self.fence.raw(), 9));
+                let _ = set_ev(self.fence.raw(), target, self.fence_event);
+                if !self.fence_event.is_null() {
+                    let _ = WaitForSingleObject(self.fence_event, 0xffff_ffff);
+                }
+            }
+        }
+    }
+
+    fn compile_hlsl(&self, hlsl: &str, entry: &str, target: &str) -> GpuResult<Vec<u8>> {
+        let compile = self.rt.d3d_compile.ok_or_else(|| {
+            GpuError::ShaderCompilation("d3dcompiler_47.dll D3DCompile unavailable".to_string())
+        })?;
+        let c_entry = CString::new(entry).unwrap_or_else(|_| CString::new("main").unwrap());
+        let c_target = CString::new(target).unwrap_or_else(|_| CString::new("cs_5_1").unwrap());
+        let mut code_blob: ComRaw = ptr::null_mut();
+        let mut err_blob: ComRaw = ptr::null_mut();
+        let hr = compile(
+            hlsl.as_ptr(),
+            hlsl.len(),
+            b"fero_shader.hlsl\0".as_ptr(),
+            ptr::null(),
+            ptr::null(),
+            c_entry.as_ptr(),
+            c_target.as_ptr(),
+            0,
+            0,
+            &mut code_blob as *mut ComRaw,
+            &mut err_blob as *mut ComRaw,
+        );
+        let _err_guard = if !err_blob.is_null() {
+            Some(ComPtr::from_owned(err_blob))
+        } else {
+            None
+        };
+        if hr != S_OK || code_blob.is_null() {
+            let msg = if !err_blob.is_null() {
+                let bytes = unsafe { d3d_blob_bytes(err_blob) };
+                String::from_utf8_lossy(&bytes).into_owned()
+            } else {
+                format!("D3DCompile failed with HRESULT 0x{:08x}", hr as u32)
+            };
+            return Err(GpuError::ShaderCompilation(msg));
+        }
+        let code_guard = ComPtr::from_owned(code_blob);
+        let bytes = unsafe { d3d_blob_bytes(code_guard.raw()) };
+        Ok(bytes)
+    }
+
+    fn create_root_signature(
+        &self,
+        pl: Option<&crate::PipelineLayout>,
+    ) -> GpuResult<(ComPtr, Vec<(Option<u32>, Option<u32>)>)> {
+        let mut ranges: Vec<Vec<D3d12DescriptorRange>> = Vec::new();
+        let mut params: Vec<D3d12RootParameter> = Vec::new();
+        let mut group_roots: Vec<(Option<u32>, Option<u32>)> = Vec::new();
+
+        if let Some(pl) = pl {
+            for (g_idx, bgl) in pl.layouts.iter().enumerate() {
+                let mut cbv_srv_uav = Vec::new();
+                let mut samplers = Vec::new();
+                for e in bgl.entries.iter() {
+                    match e.ty {
+                        BindingType::Buffer {
+                            ty: BufferBindingType::Uniform,
+                        } => {
+                            cbv_srv_uav.push(D3d12DescriptorRange {
+                                range_type: 2, // CBV
+                                num_descriptors: 1,
+                                base_shader_register: e.binding,
+                                register_space: g_idx as u32,
+                                offset_in_descriptors_from_table_start: 0xffff_ffff,
+                            });
+                        }
+                        BindingType::Buffer {
+                            ty: BufferBindingType::Storage { read_only: true },
+                        }
+                        | BindingType::Texture { .. } => {
+                            cbv_srv_uav.push(D3d12DescriptorRange {
+                                range_type: 0, // SRV
+                                num_descriptors: 1,
+                                base_shader_register: e.binding,
+                                register_space: g_idx as u32,
+                                offset_in_descriptors_from_table_start: 0xffff_ffff,
+                            });
+                        }
+                        BindingType::Buffer {
+                            ty: BufferBindingType::Storage { read_only: false },
+                        }
+                        | BindingType::StorageTexture { .. } => {
+                            cbv_srv_uav.push(D3d12DescriptorRange {
+                                range_type: 1, // UAV
+                                num_descriptors: 1,
+                                base_shader_register: e.binding,
+                                register_space: g_idx as u32,
+                                offset_in_descriptors_from_table_start: 0xffff_ffff,
+                            });
+                        }
+                        BindingType::Sampler(_) => {
+                            samplers.push(D3d12DescriptorRange {
+                                range_type: 3, // SAMPLER
+                                num_descriptors: 1,
+                                base_shader_register: e.binding,
+                                register_space: g_idx as u32,
+                                offset_in_descriptors_from_table_start: 0xffff_ffff,
+                            });
+                        }
+                        BindingType::TextureArray { count, .. } => {
+                            cbv_srv_uav.push(D3d12DescriptorRange {
+                                range_type: 0, // SRV
+                                num_descriptors: count.max(1),
+                                base_shader_register: e.binding,
+                                register_space: g_idx as u32,
+                                offset_in_descriptors_from_table_start: 0xffff_ffff,
+                            });
+                        }
+                        BindingType::BufferArray { ty, count } => {
+                            let rty = match ty {
+                                BufferBindingType::Uniform => 2,
+                                BufferBindingType::Storage { read_only: true } => 0,
+                                BufferBindingType::Storage { read_only: false } => 1,
+                            };
+                            cbv_srv_uav.push(D3d12DescriptorRange {
+                                range_type: rty,
+                                num_descriptors: count.max(1),
+                                base_shader_register: e.binding,
+                                register_space: g_idx as u32,
+                                offset_in_descriptors_from_table_start: 0xffff_ffff,
+                            });
+                        }
+                        BindingType::AccelerationStructure => {
+                            cbv_srv_uav.push(D3d12DescriptorRange {
+                                range_type: 0, // SRV
+                                num_descriptors: 1,
+                                base_shader_register: e.binding,
+                                register_space: g_idx as u32,
+                                offset_in_descriptors_from_table_start: 0xffff_ffff,
+                            });
+                        }
+                    }
+                }
+                let cbv_idx = if !cbv_srv_uav.is_empty() {
+                    let idx = ranges.len() as u32;
+                    ranges.push(cbv_srv_uav);
+                    Some(idx)
+                } else {
+                    None
+                };
+                let smp_idx = if !samplers.is_empty() {
+                    let idx = ranges.len() as u32;
+                    ranges.push(samplers);
+                    Some(idx)
+                } else {
+                    None
+                };
+                group_roots.push((cbv_idx, smp_idx));
+            }
+        } else {
+            // Default space0 layout: 8 CBV + 8 SRV + 8 UAV, and 8 Samplers
+            ranges.push(
+                vec![
+                D3d12DescriptorRange {
+                    range_type: 2,
+                    num_descriptors: 8,
+                    base_shader_register: 0,
+                    register_space: 0,
+                    offset_in_descriptors_from_table_start: 0xffff_ffff,
+                },
+                D3d12DescriptorRange {
+                    range_type: 0,
+                    num_descriptors: 8,
+                    base_shader_register: 0,
+                    register_space: 0,
+                    offset_in_descriptors_from_table_start: 0xffff_ffff,
+                },
+                D3d12DescriptorRange {
+                    range_type: 1,
+                    num_descriptors: 8,
+                    base_shader_register: 0,
+                    register_space: 0,
+                    offset_in_descriptors_from_table_start: 0xffff_ffff,
+                },
+            ],
+            );
+            ranges.push(
+                vec![D3d12DescriptorRange {
+                range_type: 3,
+                num_descriptors: 8,
+                base_shader_register: 0,
+                register_space: 0,
+                offset_in_descriptors_from_table_start: 0xffff_ffff,
+            }],
+            );
+            group_roots.push((Some(0), Some(1)));
+        }
+
+        for rvec in ranges.iter() {
+            params.push(D3d12RootParameter {
+                parameter_type: 0, // DESCRIPTOR_TABLE
+                descriptor_table: D3d12RootDescriptorTable {
+                    num_descriptor_ranges: rvec.len() as u32,
+                    p_descriptor_ranges: rvec.as_ptr(),
+                },
+                shader_visibility: 0, // ALL
+            });
+        }
+
+        let rsd = D3d12RootSignatureDesc {
+            num_parameters: params.len() as u32,
+            p_parameters: if params.is_empty() {
+                ptr::null()
+            } else {
+                params.as_ptr()
+            },
+            num_static_samplers: 0,
+            p_static_samplers: ptr::null(),
+            flags: 0x1, // ALLOW_INPUT_ASSEMBLER_INPUT_LAYOUT
+        };
+        let mut blob: ComRaw = ptr::null_mut();
+        let mut err: ComRaw = ptr::null_mut();
+        let hr = (self.rt.serialize_root_sig)(
+            &rsd as *const D3d12RootSignatureDesc,
+            1, // D3D_ROOT_SIGNATURE_VERSION_1
+            &mut blob as *mut ComRaw,
+            &mut err as *mut ComRaw,
+        );
+        let _err_guard = if !err.is_null() {
+            Some(ComPtr::from_owned(err))
+        } else {
+            None
+        };
+        if hr != S_OK || blob.is_null() {
+            return Err(GpuError::PipelineCreation(
+                format!(
+                "D3D12SerializeRootSignature failed with HRESULT 0x{:08x}",
+                hr as u32
+            ),
+            ));
+        }
+        let blob_guard = ComPtr::from_owned(blob);
+        let bytes = unsafe { d3d_blob_bytes(blob_guard.raw()) };
+        let mut root_sig: ComRaw = ptr::null_mut();
+        unsafe {
+            let create_rs: extern "C" fn(
+                ComRaw,
+                u32,
+                *const u8,
+                usize,
+                *const Guid,
+                *mut ComRaw,
+            ) -> HResult = transmute(vtbl(self.device.raw(), 16));
+            let hr2 = create_rs(
+                self.device.raw(),
+                0,
+                bytes.as_ptr(),
+                bytes.len(),
+                &IID_ID3D12ROOTSIGNATURE as *const Guid,
+                &mut root_sig as *mut ComRaw,
+            );
+            if hr2 != S_OK || root_sig.is_null() {
+                return Err(GpuError::PipelineCreation(
+                    format!(
+                    "ID3D12Device::CreateRootSignature failed with HRESULT 0x{:08x}",
+                    hr2 as u32
+                ),
+                ));
+            }
+        }
+        Ok((ComPtr::from_owned(root_sig), group_roots))
+    }
+}
+
+impl Drop for Dx12DeviceInner {
+    fn drop(&mut self) {
+        self.wait_idle();
+        if !self.fence_event.is_null() {
+            unsafe {
+                let _ = CloseHandle(self.fence_event);
+            }
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// DX12 HAL Types
+// ---------------------------------------------------------------------------
+
+#[derive(Clone)]
+pub(crate) struct HalInstance {
+    rt: Option<Arc<Dx12Runtime>>,
+}
+
+#[derive(Clone)]
+pub(crate) struct HalAdapter {
+    rt: Arc<Dx12Runtime>,
+    adapter: Arc<ComPtr>,
+    info: AdapterInfo,
+}
+
+#[derive(Clone)]
+pub(crate) struct HalDevice {
+    inner: Arc<Dx12DeviceInner>,
+}
+
+struct Dx12BufferInner {
+    _dev: Arc<Dx12DeviceInner>,
+    resource: ComPtr,
+    size: u64,
+    cpu_accessible: bool,
+}
+
+#[derive(Clone)]
+pub(crate) struct HalBuffer {
+    inner: Arc<Dx12BufferInner>,
+}
+
+struct Dx12TextureInner {
+    dev: Arc<Dx12DeviceInner>,
+    resource: ComPtr,
+    format: TextureFormat,
+    width: u32,
+    height: u32,
+}
+
+#[derive(Clone)]
+pub(crate) struct HalTexture {
+    inner: Arc<Dx12TextureInner>,
+}
+
+struct Dx12TextureViewInner {
+    _dev: Arc<Dx12DeviceInner>,
+    resource: Arc<Dx12TextureInner>,
+    format: TextureFormat,
+    rtv_cpu: u64,
+    dsv_cpu: u64,
+}
+
+#[derive(Clone)]
+pub(crate) struct HalTextureView {
+    inner: Arc<Dx12TextureViewInner>,
+}
+
+#[derive(Clone)]
+pub(crate) struct HalSampler {
+    desc: SamplerDescriptor<'static>,
+}
+
+struct Dx12QuerySetInner {
+    _dev: Arc<Dx12DeviceInner>,
+    heap: ComPtr,
+    ty: QueryType,
+    _count: u32,
+}
+
+#[derive(Clone)]
+pub(crate) struct HalQuerySet {
+    inner: Arc<Dx12QuerySetInner>,
+}
+
+#[derive(Clone)]
+pub(crate) struct HalBlas;
+
+#[derive(Clone)]
+pub(crate) struct HalTlas;
+
+#[derive(Clone)]
+pub(crate) struct HalShaderModule {
+    hlsl: Arc<String>,
+}
+
+struct Dx12PipelineInner {
+    _dev: Arc<Dx12DeviceInner>,
+    root_sig: ComPtr,
+    pso: ComPtr,
+    topology: u32,
+    vertex_strides: Vec<u32>,
+    group_roots: Vec<(Option<u32>, Option<u32>)>,
+}
+
+#[derive(Clone)]
+pub(crate) struct HalRenderPipeline {
+    inner: Arc<Dx12PipelineInner>,
+}
+
+#[derive(Clone)]
+pub(crate) struct HalComputePipeline {
+    inner: Arc<Dx12PipelineInner>,
+}
+
+pub(crate) struct HalSurface {
+    rt: Arc<Dx12Runtime>,
+    hwnd: *mut u8,
+    dev: Option<Arc<Dx12DeviceInner>>,
+    swapchain: Option<ComPtr>,
+    buffers: Vec<Arc<Dx12TextureInner>>,
+    format: TextureFormat,
+    width: u32,
+    height: u32,
+    sync_interval: u32,
+}
+
+pub(crate) struct HalSurfaceTexture {
+    dev: Arc<Dx12DeviceInner>,
+    swapchain: ComRaw,
+    texture: Arc<Dx12TextureInner>,
+    sync_interval: u32,
+}
+
+// ---------------------------------------------------------------------------
+// Instance & Adapter
+// ---------------------------------------------------------------------------
+
+impl HalInstance {
+    pub(crate) fn new(backends: Backends) -> HalInstance {
+        if !backends.contains(Backends::DX12) {
+            return HalInstance { rt: None };
+        }
+        let rt = unsafe { Self::try_init().ok() };
+        HalInstance { rt }
+    }
+
+    unsafe fn try_init() -> GpuResult<Arc<Dx12Runtime>> {
+        let d3d12 = WinDll::load(b"d3d12.dll\0")
+            .ok_or_else(|| GpuError::NoAdapter("failed to load d3d12.dll".to_string()))?;
+        let dxgi = WinDll::load(b"dxgi.dll\0")
+            .ok_or_else(|| GpuError::NoAdapter("failed to load dxgi.dll".to_string()))?;
+        let d3dcompiler = WinDll::load(b"d3dcompiler_47.dll\0");
+
+        let cd_ptr = d3d12.sym(b"D3D12CreateDevice\0");
+        let srs_ptr = d3d12.sym(b"D3D12SerializeRootSignature\0");
+        let cfac_ptr = dxgi.sym(b"CreateDXGIFactory1\0");
+        if cd_ptr.is_null() || srs_ptr.is_null() || cfac_ptr.is_null() {
+            return Err(GpuError::NoAdapter(
+                "required D3D12/DXGI symbols not found".to_string(),
+            ));
+        }
+
+        let create_factory: extern "C" fn(*const Guid, *mut ComRaw) -> HResult =
+            transmute(cfac_ptr);
+        let mut factory_raw: ComRaw = ptr::null_mut();
+        let hr = create_factory(
+            &IID_IDXGIFACTORY1 as *const Guid,
+            &mut factory_raw as *mut ComRaw,
+        );
+        if hr != S_OK || factory_raw.is_null() {
+            return Err(GpuError::NoAdapter(
+                format!(
+                "CreateDXGIFactory1 failed with HRESULT 0x{:08x}",
+                hr as u32
+            ),
+            ));
+        }
+
+        let d3d_compile = match d3dcompiler {
+            Some(ref dll) => {
+                let p = dll.sym(b"D3DCompile\0");
+                if p.is_null() {
+                    None
+                } else {
+                    Some(transmute(p))
+                }
+            }
+            None => None,
+        };
+
+        Ok(Arc::new(Dx12Runtime {
+            _d3d12: d3d12,
+            _dxgi: dxgi,
+            _d3dcompiler: d3dcompiler,
+            factory: ComPtr::from_owned(factory_raw),
+            create_device: transmute(cd_ptr),
+            serialize_root_sig: transmute(srs_ptr),
+            d3d_compile,
+        }))
+    }
+
+    pub(crate) fn enumerate_adapters(&self) -> Vec<HalAdapter> {
+        let Some(ref rt) = self.rt else {
+            return Vec::new();
+        };
+        let mut out = Vec::new();
+        unsafe {
+            let enum_adapters1: extern "C" fn(ComRaw, u32, *mut ComRaw) -> HResult =
+                transmute(vtbl(rt.factory.raw(), 12)); // IDXGIFactory1::EnumAdapters1
+            let mut idx: u32 = 0;
+            loop {
+                let mut adapter_raw: ComRaw = ptr::null_mut();
+                let hr = enum_adapters1(rt.factory.raw(), idx, &mut adapter_raw as *mut ComRaw);
+                if hr != S_OK || adapter_raw.is_null() {
+                    break;
+                }
+                let adapter = ComPtr::from_owned(adapter_raw);
+                let mut desc: DxgiAdapterDesc1 = std::mem::zeroed();
+                let get_desc1: extern "C" fn(ComRaw, *mut DxgiAdapterDesc1) -> HResult =
+                    transmute(vtbl(adapter.raw(), 10));
+                let _ = get_desc1(adapter.raw(), &mut desc as *mut DxgiAdapterDesc1);
+
+                // Decode UTF-16LE adapter name
+                let mut end = 0usize;
+                while end < desc.description.len() && desc.description[end] != 0 {
+                    end += 1;
+                }
+                let name = String::from_utf16_lossy(&desc.description[..end]);
+                let device_type = if (desc.flags & 2) != 0 {
+                    DeviceType::Cpu // DXGI_ADAPTER_FLAG_SOFTWARE (WARP)
+                } else if desc.dedicated_video_memory > 0 {
+                    DeviceType::DiscreteGpu
+                } else {
+                    DeviceType::IntegratedGpu
+                };
+                out.push(HalAdapter {
+                    rt: rt.clone(),
+                    adapter: Arc::new(adapter),
+                    info: AdapterInfo {
+                        name,
+                        vendor: desc.vendor_id,
+                        device: desc.device_id,
+                        device_type,
+                        backend: Backend::Dx12,
+                    },
+                });
+                idx += 1;
+            }
+        }
+        out
+    }
+
+    pub(crate) fn request_adapter(
+        &self,
+        _options: &RequestAdapterOptions,
+    ) -> GpuResult<HalAdapter> {
+        let mut adapters = self.enumerate_adapters();
+        if adapters.is_empty() {
+            return Err(GpuError::NoAdapter(
+                "no Direct3D 12 adapters available".to_string(),
+            ));
+        }
+        // Prefer hardware adapter over software WARP when available
+        if let Some(pos) = adapters
+            .iter()
+            .position(|a| a.info.device_type != DeviceType::Cpu)
+        {
+            return Ok(adapters.remove(pos));
+        }
+        Ok(adapters.remove(0))
+    }
+
+    pub(crate) fn create_surface(&self, target: SurfaceTarget) -> GpuResult<HalSurface> {
+        let Some(ref rt) = self.rt else {
+            return Err(GpuError::Unsupported(
+                "Direct3D 12 runtime not initialized".to_string(),
+            ));
+        };
+        match target {
+            SurfaceTarget::Win32 { hwnd, .. } => {
+                if hwnd.is_null() {
+                    return Err(GpuError::SurfaceError(
+                        "Win32 HWND cannot be null".to_string(),
+                    ));
+                }
+                Ok(HalSurface {
+                    rt: rt.clone(),
+                    hwnd,
+                    dev: None,
+                    swapchain: None,
+                    buffers: Vec::new(),
+                    format: TextureFormat::Bgra8UnormSrgb,
+                    width: 1,
+                    height: 1,
+                    sync_interval: 1,
+                })
+            }
+            _ => Err(GpuError::Unsupported(
+                "Direct3D 12 backend requires SurfaceTarget::Win32".to_string(),
+            )),
+        }
+    }
+}
+
+impl HalAdapter {
+    pub(crate) fn get_info(&self) -> AdapterInfo {
+        self.info.clone()
+    }
+
+    pub(crate) fn limits(&self) -> Limits {
+        Limits {
+            max_texture_dimension_2d: 16384,
+            max_texture_dimension_3d: 2048,
+            max_bind_groups: 4,
+            max_buffer_size: 1024 * 1024 * 1024,
+            max_vertex_buffers: 16,
+            max_compute_workgroup_size_x: 1024,
+            max_compute_workgroup_size_y: 1024,
+            max_compute_workgroup_size_z: 64,
+        }
+    }
+
+    pub(crate) fn features(&self) -> Features {
+        Features::TIMESTAMP_QUERY
+            | Features::TEXTURE_COMPRESSION_BC
+            | Features::SUBGROUPS
+            | Features::TEXTURE_BINDING_ARRAY
+    }
+
+    pub(crate) fn request_device(&self, _desc: &DeviceDescriptor) -> GpuResult<HalDevice> {
+        unsafe {
+            let mut dev_raw: ComRaw = ptr::null_mut();
+            // D3D_FEATURE_LEVEL_11_0 = 0xb000
+            let hr = (self.rt.create_device)(
+                self.adapter.raw(),
+                0xb000,
+                &IID_ID3D12DEVICE as *const Guid,
+                &mut dev_raw as *mut ComRaw,
+            );
+            if hr != S_OK || dev_raw.is_null() {
+                return Err(GpuError::DeviceError(
+                    format!(
+                    "D3D12CreateDevice failed with HRESULT 0x{:08x}",
+                    hr as u32
+                ),
+                ));
+            }
+            let device = ComPtr::from_owned(dev_raw);
+
+            // Command Queue (DIRECT = 0)
+            let qd = D3d12CommandQueueDesc {
+                ty: 0,
+                priority: 0,
+                flags: 0,
+                node_mask: 0,
+            };
+            let mut q_raw: ComRaw = ptr::null_mut();
+            let create_q: extern "C" fn(
+                ComRaw,
+                *const D3d12CommandQueueDesc,
+                *const Guid,
+                *mut ComRaw,
+            ) -> HResult = transmute(vtbl(device.raw(), 8));
+            let hr_q = create_q(
+                device.raw(),
+                &qd as *const D3d12CommandQueueDesc,
+                &IID_ID3D12COMMANDQUEUE as *const Guid,
+                &mut q_raw as *mut ComRaw,
+            );
+            if hr_q != S_OK || q_raw.is_null() {
+                return Err(GpuError::DeviceError(
+                    "CreateCommandQueue failed".to_string(),
+                ));
+            }
+            let queue = ComPtr::from_owned(q_raw);
+
+            // Command Allocator
+            let mut ca_raw: ComRaw = ptr::null_mut();
+            let create_ca: extern "C" fn(ComRaw, u32, *const Guid, *mut ComRaw) -> HResult =
+                transmute(vtbl(device.raw(), 9));
+            let hr_ca = create_ca(
+                device.raw(),
+                0,
+                &IID_ID3D12COMMANDALLOCATOR as *const Guid,
+                &mut ca_raw as *mut ComRaw,
+            );
+            if hr_ca != S_OK || ca_raw.is_null() {
+                return Err(GpuError::DeviceError(
+                    "CreateCommandAllocator failed".to_string(),
+                ));
+            }
+            let cmd_alloc = ComPtr::from_owned(ca_raw);
+
+            // Fence + Win32 Event
+            let mut f_raw: ComRaw = ptr::null_mut();
+            let create_f: extern "C" fn(ComRaw, u64, u32, *const Guid, *mut ComRaw) -> HResult =
+                transmute(vtbl(device.raw(), 36));
+            let hr_f = create_f(
+                device.raw(),
+                0,
+                0,
+                &IID_ID3D12FENCE as *const Guid,
+                &mut f_raw as *mut ComRaw,
+            );
+            if hr_f != S_OK || f_raw.is_null() {
+                return Err(GpuError::DeviceError("CreateFence failed".to_string()));
+            }
+            let fence = ComPtr::from_owned(f_raw);
+            let fence_event = CreateEventA(ptr::null(), 0, 0, ptr::null());
+
+            // Descriptor heaps: RTV(2), DSV(3), CBV_SRV_UAV(0, shader visible), SAMPLER(1, shader
+            // visible)
+            let create_dh: extern "C" fn(
+                ComRaw,
+                *const D3d12DescriptorHeapDesc,
+                *const Guid,
+                *mut ComRaw,
+            ) -> HResult = transmute(vtbl(device.raw(), 14));
+            let get_inc: extern "C" fn(ComRaw, u32) -> u32 = transmute(vtbl(device.raw(), 15));
+
+            let make_heap = |ty: u32, count: u32, flags: u32| -> GpuResult<ComPtr> {
+                let dhd = D3d12DescriptorHeapDesc {
+                    ty,
+                    num_descriptors: count,
+                    flags,
+                    node_mask: 0,
+                };
+                let mut h: ComRaw = ptr::null_mut();
+                let r = create_dh(
+                    device.raw(),
+                    &dhd as *const D3d12DescriptorHeapDesc,
+                    &IID_ID3D12DESCRIPTORHEAP as *const Guid,
+                    &mut h as *mut ComRaw,
+                );
+                if r != S_OK || h.is_null() {
+                    return Err(GpuError::DeviceError(
+                        "CreateDescriptorHeap failed".to_string(),
+                    ));
+                }
+                Ok(ComPtr::from_owned(h))
+            };
+            let rtv_heap = make_heap(2, 256, 0)?;
+            let dsv_heap = make_heap(3, 64, 0)?;
+            let cbv_srv_uav_heap = make_heap(0, 1024, 1)?;
+            let sampler_heap = make_heap(1, 256, 1)?;
+
+            let rtv_inc = get_inc(device.raw(), 2);
+            let dsv_inc = get_inc(device.raw(), 3);
+            let cbv_inc = get_inc(device.raw(), 0);
+            let smp_inc = get_inc(device.raw(), 1);
+
+            // Command signatures for ExecuteIndirect
+            let create_csig: extern "C" fn(
+                ComRaw,
+                *const D3d12CommandSignatureDesc,
+                ComRaw,
+                *const Guid,
+                *mut ComRaw,
+            ) -> HResult = transmute(vtbl(device.raw(), 40));
+            let make_sig = |arg_ty: u32, stride: u32| -> Option<ComPtr> {
+                let arg = D3d12IndirectArgumentDesc {
+                    ty: arg_ty,
+                    _pad: [0; 3],
+                };
+                let csd = D3d12CommandSignatureDesc {
+                    byte_stride: stride,
+                    num_argument_descs: 1,
+                    p_argument_descs: &arg as *const D3d12IndirectArgumentDesc,
+                    node_mask: 0,
+                };
+                let mut s: ComRaw = ptr::null_mut();
+                if create_csig(
+                    device.raw(),
+                    &csd as *const D3d12CommandSignatureDesc,
+                    ptr::null_mut(),
+                    &IID_ID3D12COMMANDSIGNATURE as *const Guid,
+                    &mut s as *mut ComRaw,
+                ) == S_OK
+                    && !s.is_null()
+                {
+                    Some(ComPtr::from_owned(s))
+                } else {
+                    None
+                }
+            };
+            let draw_sig = make_sig(0, 16);
+            let draw_indexed_sig = make_sig(1, 20);
+            let dispatch_sig = make_sig(2, 12);
+
+            Ok(HalDevice {
+                inner: Arc::new(Dx12DeviceInner {
+                    rt: self.rt.clone(),
+                    device,
+                    queue,
+                    cmd_alloc,
+                    fence,
+                    fence_event,
+                    fence_val: Mutex::new(0),
+                    rtv_heap,
+                    dsv_heap,
+                    cbv_srv_uav_heap,
+                    sampler_heap,
+                    rtv_inc,
+                    dsv_inc,
+                    cbv_inc,
+                    smp_inc,
+                    rtv_cursor: Mutex::new(0),
+                    dsv_cursor: Mutex::new(0),
+                    draw_sig,
+                    draw_indexed_sig,
+                    dispatch_sig,
+                }),
+            })
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Device Resource Creation & Command Execution
+// ---------------------------------------------------------------------------
+
+impl HalDevice {
+    fn create_buffer_with_heap(
+        &self,
+        size: u64,
+        heap_type: u32,
+        initial_state: u32,
+        flags: u32,
+        cpu_accessible: bool,
+    ) -> GpuResult<HalBuffer> {
+        // CBV buffers require 256-byte alignment in DX12
+        let aligned_size = ((size.max(4) + 255) & !255).max(256);
+        let hp = D3d12HeapProperties {
+            ty: heap_type,
+            cpu_page_property: 0,
+            memory_pool_preference: 0,
+            creation_node_mask: 1,
+            visible_node_mask: 1,
+        };
+        let rd = D3d12ResourceDesc {
+            dimension: 1, // BUFFER
+            alignment: 0,
+            width: aligned_size,
+            height: 1,
+            depth_or_array_size: 1,
+            mip_levels: 1,
+            format: 0, // UNKNOWN
+            sample_desc: DxgiSampleDesc {
+                count: 1,
+                quality: 0,
+            },
+            layout: 1, // ROW_MAJOR
+            flags,
+        };
+        let mut res_raw: ComRaw = ptr::null_mut();
+        unsafe {
+            let create_res: extern "C" fn(
+                ComRaw,
+                *const D3d12HeapProperties,
+                u32,
+                *const D3d12ResourceDesc,
+                u32,
+                *const u8,
+                *const Guid,
+                *mut ComRaw,
+            ) -> HResult = transmute(vtbl(self.inner.device.raw(), 27));
+            let hr = create_res(
+                self.inner.device.raw(),
+                &hp as *const D3d12HeapProperties,
+                0,
+                &rd as *const D3d12ResourceDesc,
+                initial_state,
+                ptr::null(),
+                &IID_ID3D12RESOURCE as *const Guid,
+                &mut res_raw as *mut ComRaw,
+            );
+            if hr != S_OK || res_raw.is_null() {
+                return Err(GpuError::ResourceCreation(
+                    format!(
+                    "CreateCommittedResource (buffer) failed with HRESULT 0x{:08x}",
+                    hr as u32
+                ),
+                ));
+            }
+        }
+        Ok(HalBuffer {
+            inner: Arc::new(Dx12BufferInner {
+                _dev: self.inner.clone(),
+                resource: ComPtr::from_owned(res_raw),
+                size,
+                cpu_accessible,
+            }),
+        })
+    }
+
+    pub(crate) fn create_buffer(&self, desc: &BufferDescriptor) -> GpuResult<HalBuffer> {
+        let is_readback = desc.usage.contains(BufferUsages::MAP_READ);
+        let is_upload = desc.mapped_at_creation
+            || desc.usage.contains(BufferUsages::MAP_WRITE)
+            || (!is_readback
+                && !desc.usage.contains(BufferUsages::STORAGE)
+                && desc.usage.contains(BufferUsages::UNIFORM));
+        let (heap_ty, init_state, flags, cpu) = if is_readback {
+            (3u32, 0x400u32, 0u32, true) // READBACK, COPY_DEST
+        } else if is_upload {
+            (2u32, 0xac3u32, 0u32, true) // UPLOAD, GENERIC_READ
+        } else {
+            let f = if desc.usage.contains(BufferUsages::STORAGE) {
+                0x4u32 // ALLOW_UNORDERED_ACCESS
+            } else {
+                0u32
+            };
+            (1u32, 0u32, f, false) // DEFAULT, COMMON
+        };
+        self.create_buffer_with_heap(desc.size, heap_ty, init_state, flags, cpu)
+    }
+
+    pub(crate) fn create_buffer_with_data(
+        &self,
+        desc: &BufferDescriptor,
+        data: &[u8],
+    ) -> GpuResult<HalBuffer> {
+        let buf = self.create_buffer(desc)?;
+        if !data.is_empty() {
+            self.write_buffer(&buf, 0, data)?;
+        }
+        Ok(buf)
+    }
+
+    pub(crate) fn create_texture(&self, desc: &TextureDescriptor) -> GpuResult<HalTexture> {
+        if desc.size.width == 0 || desc.size.height == 0 || desc.size.depth_or_array_layers == 0 {
+            return Err(GpuError::Validation(
+                "texture dimensions must be non-zero".to_string(),
+            ));
+        }
+        let dim = match desc.dimension {
+            TextureDimension::D1 => 2u32,
+            TextureDimension::D2 => 3u32,
+            TextureDimension::D3 => 4u32,
+        };
+        let mut flags = 0u32;
+        if desc.usage.contains(TextureUsages::RENDER_ATTACHMENT) {
+            flags |= if desc.format.is_depth_stencil() {
+                0x2 // ALLOW_DEPTH_STENCIL
+            } else {
+                0x1 // ALLOW_RENDER_TARGET
+            };
+        }
+        if desc.usage.contains(TextureUsages::STORAGE_BINDING) {
+            flags |= 0x4; // ALLOW_UNORDERED_ACCESS
+        }
+        let hp = D3d12HeapProperties {
+            ty: 1, // DEFAULT
+            cpu_page_property: 0,
+            memory_pool_preference: 0,
+            creation_node_mask: 1,
+            visible_node_mask: 1,
+        };
+        let rd = D3d12ResourceDesc {
+            dimension: dim,
+            alignment: 0,
+            width: desc.size.width as u64,
+            height: desc.size.height,
+            depth_or_array_size: desc.size.depth_or_array_layers.max(1) as u16,
+            mip_levels: desc.mip_level_count.max(1) as u16,
+            format: to_dxgi_format(desc.format),
+            sample_desc: DxgiSampleDesc {
+                count: desc.sample_count.max(1),
+                quality: 0,
+            },
+            layout: 0, // UNKNOWN
+            flags,
+        };
+        let mut res_raw: ComRaw = ptr::null_mut();
+        unsafe {
+            let create_res: extern "C" fn(
+                ComRaw,
+                *const D3d12HeapProperties,
+                u32,
+                *const D3d12ResourceDesc,
+                u32,
+                *const u8,
+                *const Guid,
+                *mut ComRaw,
+            ) -> HResult = transmute(vtbl(self.inner.device.raw(), 27));
+            let hr = create_res(
+                self.inner.device.raw(),
+                &hp as *const D3d12HeapProperties,
+                0,
+                &rd as *const D3d12ResourceDesc,
+                0, // COMMON
+                ptr::null(),
+                &IID_ID3D12RESOURCE as *const Guid,
+                &mut res_raw as *mut ComRaw,
+            );
+            if hr != S_OK || res_raw.is_null() {
+                return Err(GpuError::ResourceCreation(
+                    format!(
+                    "CreateCommittedResource (texture) failed with HRESULT 0x{:08x}",
+                    hr as u32
+                ),
+                ));
+            }
+        }
+        Ok(HalTexture {
+            inner: Arc::new(Dx12TextureInner {
+                dev: self.inner.clone(),
+                resource: ComPtr::from_owned(res_raw),
+                format: desc.format,
+                width: desc.size.width,
+                height: desc.size.height,
+            }),
+        })
+    }
+
+    pub(crate) fn create_sampler(&self, desc: &SamplerDescriptor) -> GpuResult<HalSampler> {
+        Ok(HalSampler {
+            desc: SamplerDescriptor {
+                label: None,
+                address_mode_u: desc.address_mode_u,
+                address_mode_v: desc.address_mode_v,
+                address_mode_w: desc.address_mode_w,
+                mag_filter: desc.mag_filter,
+                min_filter: desc.min_filter,
+                mipmap_filter: desc.mipmap_filter,
+                lod_min_clamp: desc.lod_min_clamp,
+                lod_max_clamp: desc.lod_max_clamp,
+                compare: desc.compare,
+                anisotropy_clamp: desc.anisotropy_clamp,
+            },
+        })
+    }
+
+    pub(crate) fn create_query_set(&self, desc: &QuerySetDescriptor) -> GpuResult<HalQuerySet> {
+        if desc.count == 0 {
+            return Err(GpuError::Validation(
+                "query set count must be at least 1".to_string(),
+            ));
+        }
+        let qhd = D3d12QueryHeapDesc {
+            ty: match desc.ty {
+                QueryType::Occlusion => 0, // D3D12_QUERY_HEAP_TYPE_OCCLUSION
+                QueryType::Timestamp => 1, // D3D12_QUERY_HEAP_TYPE_TIMESTAMP
+            },
+            count: desc.count,
+            node_mask: 0,
+        };
+        let mut heap_raw: ComRaw = ptr::null_mut();
+        unsafe {
+            let create_qh: extern "C" fn(
+                ComRaw,
+                *const D3d12QueryHeapDesc,
+                *const Guid,
+                *mut ComRaw,
+            ) -> HResult = transmute(vtbl(self.inner.device.raw(), 39));
+            let hr = create_qh(
+                self.inner.device.raw(),
+                &qhd as *const D3d12QueryHeapDesc,
+                &IID_ID3D12QUERYHEAP as *const Guid,
+                &mut heap_raw as *mut ComRaw,
+            );
+            if hr != S_OK || heap_raw.is_null() {
+                return Err(GpuError::ResourceCreation(
+                    format!(
+                    "ID3D12Device::CreateQueryHeap failed (0x{:08x})",
+                    hr as u32
+                ),
+                ));
+            }
+        }
+        Ok(HalQuerySet {
+            inner: Arc::new(Dx12QuerySetInner {
+                _dev: self.inner.clone(),
+                heap: ComPtr::from_owned(heap_raw),
+                ty: desc.ty,
+                _count: desc.count,
+            }),
+        })
+    }
+
+    pub(crate) fn create_blas(&self, _desc: &BlasDescriptor) -> GpuResult<HalBlas> {
+        Err(GpuError::Unsupported(
+            "Direct3D 12 ray tracing (DXR) requires ID3D12Device5 hardware support".to_string(),
+        ))
+    }
+
+    pub(crate) fn create_tlas(&self, _desc: &TlasDescriptor) -> GpuResult<HalTlas> {
+        Err(GpuError::Unsupported(
+            "Direct3D 12 ray tracing (DXR) requires ID3D12Device5 hardware support".to_string(),
+        ))
+    }
+
+    pub(crate) fn create_shader_module(
+        &self,
+        _label: Option<&str>,
+        source: &ShaderSource,
+    ) -> GpuResult<HalShaderModule> {
+        let hlsl = match source {
+            ShaderSource::Hlsl(s) => (*s).to_string(),
+            ShaderSource::Wgsl(wgsl) => crate::shader::wgsl_to_hlsl(wgsl)?,
+            ShaderSource::Msl(_) | ShaderSource::SpirV(_) => {
+                return Err(GpuError::Unsupported(
+                    "Direct3D 12 backend accepts ShaderSource::Wgsl or ShaderSource::Hlsl"
+                        .to_string(),
+                ));
+            }
+        };
+        Ok(HalShaderModule {
+            hlsl: Arc::new(hlsl),
+        })
+    }
+
+    pub(crate) fn create_compute_pipeline(
+        &self,
+        desc: &ComputePipelineDescriptor,
+    ) -> GpuResult<HalComputePipeline> {
+        let hlsl = match &desc.module.inner {
+            crate::hal::HalShaderModule::Dx12(m) => m.hlsl.as_str(),
+            _ => {
+                return Err(GpuError::PipelineCreation(
+                    "mismatched shader module backend".to_string(),
+                ));
+            }
+        };
+        let cs_bytes = self.inner.compile_hlsl(hlsl, desc.entry_point, "cs_5_1")?;
+        let (root_sig, group_roots) = self.inner.create_root_signature(desc.layout)?;
+        let cpd = D3d12ComputePipelineStateDesc {
+            p_root_signature: root_sig.raw(),
+            cs: D3d12ShaderBytecode {
+                p_shader_bytecode: cs_bytes.as_ptr(),
+                bytecode_length: cs_bytes.len(),
+            },
+            node_mask: 0,
+            cached_pso_blob: ptr::null(),
+            cached_pso_size: 0,
+            flags: 0,
+        };
+        let mut pso_raw: ComRaw = ptr::null_mut();
+        unsafe {
+            let create_cp: extern "C" fn(
+                ComRaw,
+                *const D3d12ComputePipelineStateDesc,
+                *const Guid,
+                *mut ComRaw,
+            ) -> HResult = transmute(vtbl(self.inner.device.raw(), 11));
+            let hr = create_cp(
+                self.inner.device.raw(),
+                &cpd as *const D3d12ComputePipelineStateDesc,
+                &IID_ID3D12PIPELINESTATE as *const Guid,
+                &mut pso_raw as *mut ComRaw,
+            );
+            if hr != S_OK || pso_raw.is_null() {
+                return Err(GpuError::PipelineCreation(
+                    format!(
+                    "CreateComputePipelineState failed with HRESULT 0x{:08x}",
+                    hr as u32
+                ),
+                ));
+            }
+        }
+        Ok(HalComputePipeline {
+            inner: Arc::new(Dx12PipelineInner {
+                _dev: self.inner.clone(),
+                root_sig,
+                pso: ComPtr::from_owned(pso_raw),
+                topology: 0,
+                vertex_strides: Vec::new(),
+                group_roots,
+            }),
+        })
+    }
+
+    pub(crate) fn create_render_pipeline(
+        &self,
+        desc: &RenderPipelineDescriptor,
+    ) -> GpuResult<HalRenderPipeline> {
+        let vs_hlsl = match &desc.vertex.module.inner {
+            crate::hal::HalShaderModule::Dx12(m) => m.hlsl.as_str(),
+            _ => {
+                return Err(GpuError::PipelineCreation(
+                    "mismatched vertex shader module backend".to_string(),
+                ));
+            }
+        };
+        let vs_bytes = self
+            .inner
+            .compile_hlsl(vs_hlsl, desc.vertex.entry_point, "vs_5_1")?;
+        let ps_bytes = if let Some(ref frag) = desc.fragment {
+            let ps_hlsl = match &frag.module.inner {
+                crate::hal::HalShaderModule::Dx12(m) => m.hlsl.as_str(),
+                _ => {
+                    return Err(GpuError::PipelineCreation(
+                        "mismatched fragment shader module backend".to_string(),
+                    ));
+                }
+            };
+            Some(
+                self.inner
+                    .compile_hlsl(ps_hlsl, frag.entry_point, "ps_5_1")?,
+            )
+        } else {
+            None
+        };
+        let (root_sig, group_roots) = self.inner.create_root_signature(desc.layout)?;
+
+        let mut input_elems = Vec::new();
+        let mut vertex_strides = Vec::with_capacity(desc.vertex.buffers.len());
+        for (slot, vb) in desc.vertex.buffers.iter().enumerate() {
+            vertex_strides.push(vb.array_stride as u32);
+            let (slot_cls, step_rate) = match vb.step_mode {
+                VertexStepMode::Vertex => (0u32, 0u32),
+                VertexStepMode::Instance => (1u32, 1u32),
+            };
+            for a in vb.attributes.iter() {
+                input_elems.push(D3d12InputElementDesc {
+                    semantic_name: b"TEXCOORD\0".as_ptr(),
+                    semantic_index: a.shader_location,
+                    format: to_dxgi_vertex_format(a.format),
+                    input_slot: slot as u32,
+                    aligned_byte_offset: a.offset as u32,
+                    input_slot_class: slot_cls,
+                    instance_data_step_rate: step_rate,
+                });
+            }
+        }
+
+        let default_rt = D3d12RenderTargetBlendDesc {
+            blend_enable: 0,
+            logic_op_enable: 0,
+            src_blend: 2,
+            dest_blend: 1,
+            blend_op: 1,
+            src_blend_alpha: 2,
+            dest_blend_alpha: 1,
+            blend_op_alpha: 1,
+            logic_op: 4,
+            render_target_write_mask: 0x0f,
+        };
+        let mut rt_blends = [default_rt; 8];
+        let mut rtv_formats = [0u32; 8];
+        let mut num_rtvs = 0u32;
+        if let Some(ref frag) = desc.fragment {
+            num_rtvs = frag.targets.len().min(8) as u32;
+            for (i, t) in frag.targets.iter().take(8).enumerate() {
+                rtv_formats[i] = to_dxgi_format(t.format);
+                let mask = to_d3d12_write_mask(t.write_mask);
+                if let Some(b) = t.blend {
+                    rt_blends[i] = D3d12RenderTargetBlendDesc {
+                        blend_enable: 1,
+                        logic_op_enable: 0,
+                        src_blend: to_d3d12_blend(b.color.src_factor),
+                        dest_blend: to_d3d12_blend(b.color.dst_factor),
+                        blend_op: to_d3d12_blend_op(b.color.operation),
+                        src_blend_alpha: to_d3d12_blend(b.alpha.src_factor),
+                        dest_blend_alpha: to_d3d12_blend(b.alpha.dst_factor),
+                        blend_op_alpha: to_d3d12_blend_op(b.alpha.operation),
+                        logic_op: 4,
+                        render_target_write_mask: mask,
+                    };
+                } else {
+                    rt_blends[i].render_target_write_mask = mask;
+                }
+            }
+        }
+
+        let mk_stencil = |f: StencilFaceState| D3d12DepthStencilOpDesc {
+            stencil_fail_op: to_d3d12_stencil_op(f.fail_op),
+            stencil_depth_fail_op: to_d3d12_stencil_op(f.depth_fail_op),
+            stencil_pass_op: to_d3d12_stencil_op(f.pass_op),
+            stencil_func: to_d3d12_compare(f.compare),
+        };
+        let (ds_desc, dsv_format) = if let Some(ds) = desc.depth_stencil {
+            (
+                D3d12DepthStencilDesc {
+                    depth_enable: if ds.depth_compare != CompareFunction::Always
+                        || ds.depth_write_enabled
+                    {
+                        1
+                    } else {
+                        0
+                    },
+                    depth_write_mask: if ds.depth_write_enabled { 1 } else { 0 },
+                    depth_func: to_d3d12_compare(ds.depth_compare),
+                    stencil_enable: if ds.stencil.is_enabled() { 1 } else { 0 },
+                    stencil_read_mask: ds.stencil.read_mask as u8,
+                    stencil_write_mask: ds.stencil.write_mask as u8,
+                    front_face: mk_stencil(ds.stencil.front),
+                    back_face: mk_stencil(ds.stencil.back),
+                },
+                to_dxgi_format(ds.format),
+            )
+        } else {
+            let ign = mk_stencil(StencilFaceState::IGNORE);
+            (
+                D3d12DepthStencilDesc {
+                    depth_enable: 0,
+                    depth_write_mask: 0,
+                    depth_func: 8,
+                    stencil_enable: 0,
+                    stencil_read_mask: 0xff,
+                    stencil_write_mask: 0xff,
+                    front_face: ign,
+                    back_face: ign,
+                },
+                0u32,
+            )
+        };
+
+        let empty_bc = D3d12ShaderBytecode {
+            p_shader_bytecode: ptr::null(),
+            bytecode_length: 0,
+        };
+        let gpd = D3d12GraphicsPipelineStateDesc {
+            p_root_signature: root_sig.raw(),
+            vs: D3d12ShaderBytecode {
+                p_shader_bytecode: vs_bytes.as_ptr(),
+                bytecode_length: vs_bytes.len(),
+            },
+            ps: match ps_bytes {
+                Some(ref b) => D3d12ShaderBytecode {
+                    p_shader_bytecode: b.as_ptr(),
+                    bytecode_length: b.len(),
+                },
+                None => empty_bc,
+            },
+            ds: empty_bc,
+            hs: empty_bc,
+            gs: empty_bc,
+            stream_output: D3d12StreamOutputDesc {
+                p_so_declaration: ptr::null(),
+                num_entries: 0,
+                p_buffer_strides: ptr::null(),
+                num_strides: 0,
+                rasterized_stream: 0,
+            },
+            blend_state: D3d12BlendDesc {
+                alpha_to_coverage_enable: if desc.multisample.alpha_to_coverage_enabled {
+                    1
+                } else {
+                    0
+                },
+                independent_blend_enable: 1,
+                render_target: rt_blends,
+            },
+            sample_mask: desc.multisample.mask as u32,
+            rasterizer_state: D3d12RasterizerDesc {
+                fill_mode: 3, // SOLID
+                cull_mode: to_d3d12_cull_mode(desc.primitive.cull_mode),
+                front_counter_clockwise: if desc.primitive.front_face == FrontFace::Ccw {
+                    1
+                } else {
+                    0
+                },
+                depth_bias: 0,
+                depth_bias_clamp: 0.0,
+                slope_scaled_depth_bias: 0.0,
+                depth_clip_enable: 1,
+                multisample_enable: if desc.multisample.count > 1 { 1 } else { 0 },
+                antialiased_line_enable: 0,
+                forced_sample_count: 0,
+                conservative_raster: 0,
+            },
+            depth_stencil_state: ds_desc,
+            input_layout: D3d12InputLayoutDesc {
+                p_input_element_descs: if input_elems.is_empty() {
+                    ptr::null()
+                } else {
+                    input_elems.as_ptr()
+                },
+                num_elements: input_elems.len() as u32,
+            },
+            ib_strip_cut_value: 0,
+            primitive_topology_type: to_d3d12_topology_type(desc.primitive.topology),
+            num_render_targets: num_rtvs,
+            rtv_formats,
+            dsv_format,
+            sample_desc: DxgiSampleDesc {
+                count: desc.multisample.count.max(1),
+                quality: 0,
+            },
+            node_mask: 0,
+            cached_pso_blob: ptr::null(),
+            cached_pso_size: 0,
+            flags: 0,
+        };
+
+        let mut pso_raw: ComRaw = ptr::null_mut();
+        unsafe {
+            let create_gp: extern "C" fn(
+                ComRaw,
+                *const D3d12GraphicsPipelineStateDesc,
+                *const Guid,
+                *mut ComRaw,
+            ) -> HResult = transmute(vtbl(self.inner.device.raw(), 10));
+            let hr = create_gp(
+                self.inner.device.raw(),
+                &gpd as *const D3d12GraphicsPipelineStateDesc,
+                &IID_ID3D12PIPELINESTATE as *const Guid,
+                &mut pso_raw as *mut ComRaw,
+            );
+            if hr != S_OK || pso_raw.is_null() {
+                return Err(GpuError::PipelineCreation(
+                    format!(
+                    "CreateGraphicsPipelineState failed with HRESULT 0x{:08x}",
+                    hr as u32
+                ),
+                ));
+            }
+        }
+
+        Ok(HalRenderPipeline {
+            inner: Arc::new(Dx12PipelineInner {
+                _dev: self.inner.clone(),
+                root_sig,
+                pso: ComPtr::from_owned(pso_raw),
+                topology: to_d3d12_primitive_topology(desc.primitive.topology),
+                vertex_strides,
+                group_roots,
+            }),
+        })
+    }
+
+    pub(crate) fn write_buffer(
+        &self,
+        buffer: &HalBuffer,
+        offset: u64,
+        data: &[u8],
+    ) -> GpuResult<()> {
+        if offset + data.len() as u64 > buffer.inner.size {
+            return Err(GpuError::Validation(
+                "write_buffer out of bounds".to_string(),
+            ));
+        }
+        if data.is_empty() {
+            return Ok(());
+        }
+        if buffer.inner.cpu_accessible {
+            return buffer.write_mapped(offset, data);
+        }
+        let staging = self.create_buffer_with_heap(data.len() as u64, 2, 0xac3, 0, true)?;
+        staging.write_mapped(0, data)?;
+        self.submit(&[vec![RecordedCommand::CopyBufferToBuffer {
+            src: crate::hal::HalBuffer::Dx12(staging),
+            src_offset: 0,
+            dst: crate::hal::HalBuffer::Dx12(buffer.clone()),
+            dst_offset: offset,
+            size: data.len() as u64,
+        }]])
+    }
+
+    pub(crate) fn write_texture(
+        &self,
+        dst: &HalTexture,
+        mip_level: u32,
+        origin: Origin3d,
+        data: &[u8],
+        layout: TexelCopyBufferLayout,
+        size: Extent3d,
+    ) -> GpuResult<()> {
+        if data.is_empty() {
+            return Ok(());
+        }
+        // D3D12 requires RowPitch to be a multiple of 256 bytes
+        // (D3D12_TEXTURE_DATA_PITCH_ALIGNMENT).
+        let bpp = dst.inner.format.bytes_per_pixel();
+        let row_bytes = (size.width * bpp) as usize;
+        let src_bpr = layout.bytes_per_row.map_or(row_bytes, |v| v as usize);
+        let padded_bpr = (src_bpr + 255) & !255;
+        let rows = (size.height * size.depth_or_array_layers.max(1)) as usize;
+        let src_off = layout.offset as usize;
+
+        let (upload_bytes, upload_layout) = if (src_bpr % 256) == 0 && src_off == 0 {
+            (data.to_vec(), layout)
+        } else {
+            let mut padded = vec![0u8; padded_bpr * rows.max(1)];
+            for r in 0..rows {
+                let s0 = src_off + r * src_bpr;
+                let s1 = (s0 + row_bytes).min(data.len());
+                if s0 < s1 {
+                    let d0 = r * padded_bpr;
+                    padded[d0..d0 + (s1 - s0)].copy_from_slice(&data[s0..s1]);
+                }
+            }
+            (
+                padded,
+                TexelCopyBufferLayout {
+                    offset: 0,
+                    bytes_per_row: Some(padded_bpr as u32),
+                    rows_per_image: Some(size.height),
+                },
+            )
+        };
+
+        let staging = self.create_buffer_with_heap(upload_bytes.len() as u64, 2, 0xac3, 0, true)?;
+        staging.write_mapped(0, &upload_bytes)?;
+        self.submit(&[vec![RecordedCommand::CopyBufferToTexture {
+            src: crate::hal::HalBuffer::Dx12(staging),
+            src_layout: upload_layout,
+            dst: crate::hal::HalTexture::Dx12(dst.clone()),
+            dst_mip: mip_level,
+            dst_origin: origin,
+            size,
+        }]])
+    }
+
+    pub(crate) fn read_buffer_blocking(
+        &self,
+        buffer: &HalBuffer,
+        offset: u64,
+        size: u64,
+    ) -> GpuResult<Vec<u8>> {
+        if offset + size > buffer.inner.size {
+            return Err(GpuError::Validation(
+                "read_buffer_blocking out of bounds".to_string(),
+            ));
+        }
+        self.poll_wait();
+        let mut out = vec![0u8; size as usize];
+        if size == 0 {
+            return Ok(out);
+        }
+        if !buffer.inner.cpu_accessible {
+            return Err(GpuError::Validation(
+                "buffer must include BufferUsages::MAP_READ to read back on CPU".to_string(),
+            ));
+        }
+        let read_range = D3d12Range {
+            begin: offset as usize,
+            end: (offset + size) as usize,
+        };
+        let empty_range = D3d12Range { begin: 0, end: 0 };
+        let mut mapped: *mut u8 = ptr::null_mut();
+        unsafe {
+            let map: extern "C" fn(ComRaw, u32, *const D3d12Range, *mut *mut u8) -> HResult =
+                transmute(vtbl(buffer.inner.resource.raw(), 8));
+            let unmap: extern "C" fn(ComRaw, u32, *const D3d12Range) =
+                transmute(vtbl(buffer.inner.resource.raw(), 9));
+            let hr = map(
+                buffer.inner.resource.raw(),
+                0,
+                &read_range as *const D3d12Range,
+                &mut mapped as *mut *mut u8,
+            );
+            if hr != S_OK || mapped.is_null() {
+                return Err(GpuError::DeviceError(
+                    format!(
+                    "ID3D12Resource::Map failed with HRESULT 0x{:08x}",
+                    hr as u32
+                ),
+                ));
+            }
+            ptr::copy_nonoverlapping(mapped.add(offset as usize), out.as_mut_ptr(), size as usize);
+            unmap(
+                buffer.inner.resource.raw(),
+                0,
+                &empty_range as *const D3d12Range,
+            );
+        }
+        Ok(out)
+    }
+
+    pub(crate) fn poll_wait(&self) {
+        self.inner.wait_idle();
+    }
+
+    unsafe fn bind_dx12_group(
+        &self,
+        cmd_list: ComRaw,
+        is_compute: bool,
+        root_slots: (Option<u32>, Option<u32>),
+        entries: &[BoundEntry],
+        dynamic_offsets: &[u32],
+        cbv_cursor: &mut u32,
+        smp_cursor: &mut u32,
+    ) {
+        let cbv_cpu_base = cpu_heap_start(self.inner.cbv_srv_uav_heap.raw());
+        let cbv_gpu_base = gpu_heap_start(self.inner.cbv_srv_uav_heap.raw());
+        let smp_cpu_base = cpu_heap_start(self.inner.sampler_heap.raw());
+        let smp_gpu_base = gpu_heap_start(self.inner.sampler_heap.raw());
+
+        let create_cbv: extern "C" fn(ComRaw, *const D3d12ConstantBufferViewDesc, u64) =
+            transmute(vtbl(self.inner.device.raw(), 17));
+        let create_srv: extern "C" fn(ComRaw, ComRaw, *const D3d12ShaderResourceViewDesc, u64) =
+            transmute(vtbl(self.inner.device.raw(), 18));
+        let create_uav: extern "C" fn(
+            ComRaw,
+            ComRaw,
+            ComRaw,
+            *const D3d12UnorderedAccessViewDesc,
+            u64,
+        ) = transmute(vtbl(self.inner.device.raw(), 19));
+        let create_smp: extern "C" fn(ComRaw, *const D3d12SamplerDesc, u64) =
+            transmute(vtbl(self.inner.device.raw(), 22));
+
+        let cbv_start_slot = *cbv_cursor;
+        let smp_start_slot = *smp_cursor;
+        let mut wrote_cbv = false;
+        let mut wrote_smp = false;
+        let mut dyn_idx = 0usize;
+
+        for e in entries.iter() {
+            match &e.resource {
+                BoundResource::Buffer {
+                    buffer,
+                    offset,
+                    size,
+                } => {
+                    let crate::hal::HalBuffer::Dx12(b) = buffer else {
+                        continue;
+                    };
+                    let extra = if dyn_idx < dynamic_offsets.len() {
+                        let v = dynamic_offsets[dyn_idx] as u64;
+                        dyn_idx += 1;
+                        v
+                    } else {
+                        0
+                    };
+                    let cpu_h = cbv_cpu_base + (*cbv_cursor as u64) * (self.inner.cbv_inc as u64);
+                    *cbv_cursor += 1;
+                    wrote_cbv = true;
+                    let byte_size = size.unwrap_or(b.inner.size.saturating_sub(*offset + extra));
+                    match e.ty {
+                        BindingType::Buffer {
+                            ty: BufferBindingType::Uniform,
+                        } => {
+                            let aligned = ((byte_size.max(4) + 255) & !255) as u32;
+                            let desc = D3d12ConstantBufferViewDesc {
+                                buffer_location: resource_gpu_va(b.inner.resource.raw())
+                                    + *offset
+                                    + extra,
+                                size_in_bytes: aligned,
+                            };
+                            create_cbv(
+                                self.inner.device.raw(),
+                                &desc as *const D3d12ConstantBufferViewDesc,
+                                cpu_h,
+                            );
+                        }
+                        BindingType::Buffer {
+                            ty: BufferBindingType::Storage { read_only: true },
+                        } => {
+                            let desc = D3d12ShaderResourceViewDesc {
+                                format: 0,
+                                view_dimension: 1, // BUFFER
+                                shader_4_component_mapping: 5768,
+                                buffer: D3d12BufferSrv {
+                                    first_element: (*offset + extra) / 4,
+                                    num_elements: (byte_size / 4).max(1) as u32,
+                                    structure_byte_stride: 4,
+                                    flags: 0,
+                                },
+                                _pad: 0,
+                            };
+                            create_srv(
+                                self.inner.device.raw(),
+                                b.inner.resource.raw(),
+                                &desc as *const D3d12ShaderResourceViewDesc,
+                                cpu_h,
+                            );
+                        }
+                        _ => {
+                            let desc = D3d12UnorderedAccessViewDesc {
+                                format: 0,
+                                view_dimension: 1, // BUFFER
+                                buffer: D3d12BufferUav {
+                                    first_element: (*offset + extra) / 4,
+                                    num_elements: (byte_size / 4).max(1) as u32,
+                                    structure_byte_stride: 4,
+                                    counter_offset_in_bytes: 0,
+                                    flags: 0,
+                                },
+                            };
+                            create_uav(
+                                self.inner.device.raw(),
+                                b.inner.resource.raw(),
+                                ptr::null_mut(),
+                                &desc as *const D3d12UnorderedAccessViewDesc,
+                                cpu_h,
+                            );
+                        }
+                    }
+                }
+                BoundResource::TextureView(tv) => {
+                    let crate::hal::HalTextureView::Dx12(v) = tv else {
+                        continue;
+                    };
+                    let cpu_h = cbv_cpu_base + (*cbv_cursor as u64) * (self.inner.cbv_inc as u64);
+                    *cbv_cursor += 1;
+                    wrote_cbv = true;
+                    match e.ty {
+                        BindingType::StorageTexture { .. } => {
+                            create_uav(
+                                self.inner.device.raw(),
+                                v.inner.resource.resource.raw(),
+                                ptr::null_mut(),
+                                ptr::null(),
+                                cpu_h,
+                            );
+                        }
+                        _ => {
+                            create_srv(
+                                self.inner.device.raw(),
+                                v.inner.resource.resource.raw(),
+                                ptr::null(),
+                                cpu_h,
+                            );
+                        }
+                    }
+                }
+                BoundResource::Sampler(s) => {
+                    let crate::hal::HalSampler::Dx12(smp) = s else {
+                        continue;
+                    };
+                    let cpu_h = smp_cpu_base + (*smp_cursor as u64) * (self.inner.smp_inc as u64);
+                    *smp_cursor += 1;
+                    wrote_smp = true;
+                    let linear = smp.desc.min_filter == FilterMode::Linear
+                        || smp.desc.mag_filter == FilterMode::Linear;
+                    let filter: u32 = if smp.desc.compare.is_some() {
+                        if linear { 0x95 } else { 0x80 }
+                    } else if linear {
+                        0x15 // MIN_MAG_MIP_LINEAR
+                    } else {
+                        0x00 // MIN_MAG_MIP_POINT
+                    };
+                    let sd = D3d12SamplerDesc {
+                        filter,
+                        address_u: to_d3d12_address(smp.desc.address_mode_u),
+                        address_v: to_d3d12_address(smp.desc.address_mode_v),
+                        address_w: to_d3d12_address(smp.desc.address_mode_w),
+                        mip_lod_bias: 0.0,
+                        max_anisotropy: smp.desc.anisotropy_clamp.max(1) as u32,
+                        comparison_func: smp.desc.compare.map_or(8, to_d3d12_compare),
+                        border_color: [0.0, 0.0, 0.0, 0.0],
+                        min_lod: smp.desc.lod_min_clamp,
+                        max_lod: smp.desc.lod_max_clamp,
+                    };
+                    create_smp(
+                        self.inner.device.raw(),
+                        &sd as *const D3d12SamplerDesc,
+                        cpu_h,
+                    );
+                }
+                BoundResource::TextureViewArray(views) => {
+                    for tv in views.iter() {
+                        let crate::hal::HalTextureView::Dx12(v) = tv else {
+                            continue;
+                        };
+                        let cpu_h =
+                            cbv_cpu_base + (*cbv_cursor as u64) * (self.inner.cbv_inc as u64);
+                        *cbv_cursor += 1;
+                        wrote_cbv = true;
+                        create_srv(
+                            self.inner.device.raw(),
+                            v.inner.resource.resource.raw(),
+                            ptr::null(),
+                            cpu_h,
+                        );
+                    }
+                }
+                BoundResource::BufferArray(bufs) => {
+                    for b in bufs.iter() {
+                        let crate::hal::HalBuffer::Dx12(buf) = b else {
+                            continue;
+                        };
+                        let cpu_h =
+                            cbv_cpu_base + (*cbv_cursor as u64) * (self.inner.cbv_inc as u64);
+                        *cbv_cursor += 1;
+                        wrote_cbv = true;
+                        let sz = buf.inner.size;
+                        let desc = D3d12ShaderResourceViewDesc {
+                            format: 0,
+                            view_dimension: 1, // BUFFER
+                            shader_4_component_mapping: 5768,
+                            buffer: D3d12BufferSrv {
+                                first_element: 0,
+                                num_elements: (sz / 4).max(1) as u32,
+                                structure_byte_stride: 4,
+                                flags: 0,
+                            },
+                            _pad: 0,
+                        };
+                        create_srv(
+                            self.inner.device.raw(),
+                            buf.inner.resource.raw(),
+                            &desc as *const D3d12ShaderResourceViewDesc,
+                            cpu_h,
+                        );
+                    }
+                }
+                BoundResource::AccelerationStructure(_) => {}
+            }
+        }
+
+        let set_table: extern "C" fn(ComRaw, u32, u64) =
+            transmute(vtbl(cmd_list, if is_compute { 31 } else { 32 }));
+        if wrote_cbv {
+            if let Some(cbv_idx) = root_slots.0 {
+                let gpu_h = cbv_gpu_base + (cbv_start_slot as u64) * (self.inner.cbv_inc as u64);
+                set_table(cmd_list, cbv_idx, gpu_h);
+            }
+        }
+        if wrote_smp {
+            if let Some(smp_idx) = root_slots.1 {
+                let gpu_h = smp_gpu_base + (smp_start_slot as u64) * (self.inner.smp_inc as u64);
+                set_table(cmd_list, smp_idx, gpu_h);
+            }
+        }
+    }
+
+    pub(crate) fn submit(&self, command_buffers: &[Vec<RecordedCommand>]) -> GpuResult<()> {
+        self.poll_wait();
+        unsafe {
+            let reset_ca: extern "C" fn(ComRaw) -> HResult =
+                transmute(vtbl(self.inner.cmd_alloc.raw(), 8));
+            let _ = reset_ca(self.inner.cmd_alloc.raw());
+
+            let create_cl: extern "C" fn(
+                ComRaw,
+                u32,
+                u32,
+                ComRaw,
+                ComRaw,
+                *const Guid,
+                *mut ComRaw,
+            ) -> HResult = transmute(vtbl(self.inner.device.raw(), 12));
+            let mut cl_raw: ComRaw = ptr::null_mut();
+            let hr = create_cl(
+                self.inner.device.raw(),
+                0,
+                0, // DIRECT
+                self.inner.cmd_alloc.raw(),
+                ptr::null_mut(),
+                &IID_ID3D12GRAPHICSCOMMANDLIST as *const Guid,
+                &mut cl_raw as *mut ComRaw,
+            );
+            if hr != S_OK || cl_raw.is_null() {
+                return Err(GpuError::DeviceError(
+                    "CreateCommandList failed".to_string(),
+                ));
+            }
+            let cmd_list = ComPtr::from_owned(cl_raw);
+            let cl = cmd_list.raw();
+
+            let set_heaps: extern "C" fn(ComRaw, u32, *const ComRaw) = transmute(vtbl(cl, 28));
+            let heaps: [ComRaw; 2] = [
+                self.inner.cbv_srv_uav_heap.raw(),
+                self.inner.sampler_heap.raw(),
+            ];
+            set_heaps(cl, 2, heaps.as_ptr());
+
+            let mut cbv_cursor: u32 = 0;
+            let mut smp_cursor: u32 = 0;
+            let mut temp_buffers: Vec<HalBuffer> = Vec::new();
+            let barrier_fn: extern "C" fn(ComRaw, u32, *const D3d12ResourceBarrier) =
+                transmute(vtbl(cl, 26));
+            let copy_buf_fn: extern "C" fn(ComRaw, ComRaw, u64, ComRaw, u64, u64) =
+                transmute(vtbl(cl, 15));
+
+            for batch in command_buffers.iter() {
+                for cmd in batch.iter() {
+                    match cmd {
+                        RecordedCommand::CopyBufferToBuffer {
+                            src,
+                            src_offset,
+                            dst,
+                            dst_offset,
+                            size,
+                        } => {
+                            if let (crate::hal::HalBuffer::Dx12(s), crate::hal::HalBuffer::Dx12(d)) =
+                                (src, dst)
+                            {
+                                copy_buf_fn(
+                                    cl,
+                                    d.inner.resource.raw(),
+                                    *dst_offset,
+                                    s.inner.resource.raw(),
+                                    *src_offset,
+                                    *size,
+                                );
+                            }
+                        }
+                        RecordedCommand::CopyBufferToTexture {
+                            src,
+                            src_layout,
+                            dst,
+                            dst_mip,
+                            dst_origin,
+                            size,
+                        } => {
+                            if let (crate::hal::HalBuffer::Dx12(s), crate::hal::HalTexture::Dx12(d)) =
+                                (src, dst)
+                            {
+                                let (bw, bh) = d.inner.format.block_dimensions();
+                                let blocks_x = (size.width + bw - 1) / bw;
+                                let blocks_y = (size.height + bh - 1) / bh;
+                                let row_bytes = blocks_x * d.inner.format.block_copy_size();
+                                let src_bpr = src_layout.bytes_per_row.unwrap_or(row_bytes);
+                                let padded_bpr = (src_bpr + 255) & !255;
+                                let rows = blocks_y * size.depth_or_array_layers.max(1);
+
+                                let (copy_src_raw, copy_src_off) = if (src_bpr % 256) == 0 {
+                                    (s.inner.resource.raw(), src_layout.offset)
+                                } else {
+                                    let tmp_sz = (padded_bpr as u64) * (rows.max(1) as u64);
+                                    let tmp =
+                                        self.create_buffer_with_heap(tmp_sz, 1, 0, 0, false)?;
+                                    let raw = tmp.inner.resource.raw();
+                                    for r in 0..rows {
+                                        copy_buf_fn(
+                                            cl,
+                                            raw,
+                                            (r as u64) * (padded_bpr as u64),
+                                            s.inner.resource.raw(),
+                                            src_layout.offset + (r as u64) * (src_bpr as u64),
+                                            row_bytes as u64,
+                                        );
+                                    }
+                                    temp_buffers.push(tmp);
+                                    (raw, 0u64)
+                                };
+
+                                let b_in = D3d12ResourceBarrier {
+                                    ty: 0,
+                                    flags: 0,
+                                    transition: D3d12ResourceTransitionBarrier {
+                                        p_resource: d.inner.resource.raw(),
+                                        subresource: 0xffff_ffff,
+                                        state_before: 0,    // COMMON
+                                        state_after: 0x400, // COPY_DEST
+                                    },
+                                };
+                                barrier_fn(cl, 1, &b_in as *const D3d12ResourceBarrier);
+
+                                let dst_loc = D3d12TextureCopyLocationSubresource {
+                                    p_resource: d.inner.resource.raw(),
+                                    ty: 0, // SUBRESOURCE_INDEX
+                                    subresource_index: *dst_mip,
+                                    _pad: [0; 7],
+                                };
+                                let src_loc = D3d12TextureCopyLocationFootprint {
+                                    p_resource: copy_src_raw,
+                                    ty: 1, // PLACED_FOOTPRINT
+                                    placed_footprint: D3d12PlacedSubresourceFootprint {
+                                        offset: copy_src_off,
+                                        footprint: D3d12SubresourceFootprint {
+                                            format: to_dxgi_format(d.inner.format),
+                                            width: size.width,
+                                            height: size.height,
+                                            depth: size.depth_or_array_layers.max(1),
+                                            row_pitch: padded_bpr,
+                                        },
+                                    },
+                                };
+                                let copy_tex: extern "C" fn(
+                                    ComRaw,
+                                    *const D3d12TextureCopyLocationSubresource,
+                                    u32,
+                                    u32,
+                                    u32,
+                                    *const D3d12TextureCopyLocationFootprint,
+                                    *const u8,
+                                ) = transmute(vtbl(cl, 16));
+                                copy_tex(
+                                    cl,
+                                    &dst_loc as *const D3d12TextureCopyLocationSubresource,
+                                    dst_origin.x,
+                                    dst_origin.y,
+                                    dst_origin.z,
+                                    &src_loc as *const D3d12TextureCopyLocationFootprint,
+                                    ptr::null(),
+                                );
+
+                                let b_out = D3d12ResourceBarrier {
+                                    ty: 0,
+                                    flags: 0,
+                                    transition: D3d12ResourceTransitionBarrier {
+                                        p_resource: d.inner.resource.raw(),
+                                        subresource: 0xffff_ffff,
+                                        state_before: 0x400, // COPY_DEST
+                                        state_after: 0,      // COMMON
+                                    },
+                                };
+                                barrier_fn(cl, 1, &b_out as *const D3d12ResourceBarrier);
+                            }
+                        }
+                        RecordedCommand::CopyTextureToBuffer {
+                            src,
+                            src_mip,
+                            dst,
+                            dst_layout,
+                            size,
+                            ..
+                        } => {
+                            if let (crate::hal::HalTexture::Dx12(s), crate::hal::HalBuffer::Dx12(d)) =
+                                (src, dst)
+                            {
+                                let (bw, bh) = s.inner.format.block_dimensions();
+                                let blocks_x = (size.width + bw - 1) / bw;
+                                let blocks_y = (size.height + bh - 1) / bh;
+                                let row_bytes = blocks_x * s.inner.format.block_copy_size();
+                                let dst_bpr = dst_layout.bytes_per_row.unwrap_or(row_bytes);
+                                let padded_bpr = (dst_bpr + 255) & !255;
+                                let rows = blocks_y * size.depth_or_array_layers.max(1);
+
+                                let b_in = D3d12ResourceBarrier {
+                                    ty: 0,
+                                    flags: 0,
+                                    transition: D3d12ResourceTransitionBarrier {
+                                        p_resource: s.inner.resource.raw(),
+                                        subresource: 0xffff_ffff,
+                                        state_before: 0,    // COMMON
+                                        state_after: 0x800, // COPY_SOURCE
+                                    },
+                                };
+                                barrier_fn(cl, 1, &b_in as *const D3d12ResourceBarrier);
+
+                                let needs_unpack = (dst_bpr % 256) != 0;
+                                let (copy_dst_raw, copy_dst_off) = if !needs_unpack {
+                                    (d.inner.resource.raw(), dst_layout.offset)
+                                } else {
+                                    let tmp_sz = (padded_bpr as u64) * (rows.max(1) as u64);
+                                    let tmp =
+                                        self.create_buffer_with_heap(tmp_sz, 1, 0, 0, false)?;
+                                    let raw = tmp.inner.resource.raw();
+                                    temp_buffers.push(tmp);
+                                    (raw, 0u64)
+                                };
+
+                                let dst_loc = D3d12TextureCopyLocationFootprint {
+                                    p_resource: copy_dst_raw,
+                                    ty: 1, // PLACED_FOOTPRINT
+                                    placed_footprint: D3d12PlacedSubresourceFootprint {
+                                        offset: copy_dst_off,
+                                        footprint: D3d12SubresourceFootprint {
+                                            format: to_dxgi_format(s.inner.format),
+                                            width: size.width,
+                                            height: size.height,
+                                            depth: size.depth_or_array_layers.max(1),
+                                            row_pitch: padded_bpr,
+                                        },
+                                    },
+                                };
+                                let src_loc = D3d12TextureCopyLocationSubresource {
+                                    p_resource: s.inner.resource.raw(),
+                                    ty: 0,
+                                    subresource_index: *src_mip,
+                                    _pad: [0; 7],
+                                };
+                                let copy_tex: extern "C" fn(
+                                    ComRaw,
+                                    *const D3d12TextureCopyLocationFootprint,
+                                    u32,
+                                    u32,
+                                    u32,
+                                    *const D3d12TextureCopyLocationSubresource,
+                                    *const u8,
+                                ) = transmute(vtbl(cl, 16));
+                                copy_tex(
+                                    cl,
+                                    &dst_loc as *const D3d12TextureCopyLocationFootprint,
+                                    0,
+                                    0,
+                                    0,
+                                    &src_loc as *const D3d12TextureCopyLocationSubresource,
+                                    ptr::null(),
+                                );
+
+                                if needs_unpack {
+                                    let b_tmp = D3d12ResourceBarrier {
+                                        ty: 0,
+                                        flags: 0,
+                                        transition: D3d12ResourceTransitionBarrier {
+                                            p_resource: copy_dst_raw,
+                                            subresource: 0xffff_ffff,
+                                            state_before: 0x400, // COPY_DEST
+                                            state_after: 0x800,  // COPY_SOURCE
+                                        },
+                                    };
+                                    barrier_fn(cl, 1, &b_tmp as *const D3d12ResourceBarrier);
+                                    for r in 0..rows {
+                                        copy_buf_fn(
+                                            cl,
+                                            d.inner.resource.raw(),
+                                            dst_layout.offset + (r as u64) * (dst_bpr as u64),
+                                            copy_dst_raw,
+                                            (r as u64) * (padded_bpr as u64),
+                                            row_bytes as u64,
+                                        );
+                                    }
+                                }
+
+                                let b_out = D3d12ResourceBarrier {
+                                    ty: 0,
+                                    flags: 0,
+                                    transition: D3d12ResourceTransitionBarrier {
+                                        p_resource: s.inner.resource.raw(),
+                                        subresource: 0xffff_ffff,
+                                        state_before: 0x800, // COPY_SOURCE
+                                        state_after: 0,      // COMMON
+                                    },
+                                };
+                                barrier_fn(cl, 1, &b_out as *const D3d12ResourceBarrier);
+                            }
+                        }
+                        RecordedCommand::CopyTextureToTexture { src, dst, .. } => {
+                            if let (
+                                crate::hal::HalTexture::Dx12(s),
+                                crate::hal::HalTexture::Dx12(d),
+                            ) = (src, dst)
+                            {
+                                let bs = [
+                                    D3d12ResourceBarrier {
+                                        ty: 0,
+                                        flags: 0,
+                                        transition: D3d12ResourceTransitionBarrier {
+                                            p_resource: s.inner.resource.raw(),
+                                            subresource: 0xffff_ffff,
+                                            state_before: 0,
+                                            state_after: 0x800, // COPY_SOURCE
+                                        },
+                                    },
+                                    D3d12ResourceBarrier {
+                                        ty: 0,
+                                        flags: 0,
+                                        transition: D3d12ResourceTransitionBarrier {
+                                            p_resource: d.inner.resource.raw(),
+                                            subresource: 0xffff_ffff,
+                                            state_before: 0,
+                                            state_after: 0x400, // COPY_DEST
+                                        },
+                                    },
+                                ];
+                                barrier_fn(cl, 2, bs.as_ptr());
+                                let copy_res: extern "C" fn(ComRaw, ComRaw, ComRaw) =
+                                    transmute(vtbl(cl, 17));
+                                copy_res(cl, d.inner.resource.raw(), s.inner.resource.raw());
+                                let bs_back = [
+                                    D3d12ResourceBarrier {
+                                        ty: 0,
+                                        flags: 0,
+                                        transition: D3d12ResourceTransitionBarrier {
+                                            p_resource: s.inner.resource.raw(),
+                                            subresource: 0xffff_ffff,
+                                            state_before: 0x800,
+                                            state_after: 0,
+                                        },
+                                    },
+                                    D3d12ResourceBarrier {
+                                        ty: 0,
+                                        flags: 0,
+                                        transition: D3d12ResourceTransitionBarrier {
+                                            p_resource: d.inner.resource.raw(),
+                                            subresource: 0xffff_ffff,
+                                            state_before: 0x400,
+                                            state_after: 0,
+                                        },
+                                    },
+                                ];
+                                barrier_fn(cl, 2, bs_back.as_ptr());
+                            }
+                        }
+                        RecordedCommand::ComputePass { commands } => {
+                            let mut cur_roots: Vec<(Option<u32>, Option<u32>)> = Vec::new();
+                            for c in commands.iter() {
+                                match c {
+                                    ComputeCmd::SetPipeline(pipe) => {
+                                        if let crate::hal::HalComputePipeline::Dx12(p) = pipe {
+                                            let set_rs: extern "C" fn(ComRaw, ComRaw) =
+                                                transmute(vtbl(cl, 29));
+                                            let set_pso: extern "C" fn(ComRaw, ComRaw) =
+                                                transmute(vtbl(cl, 25));
+                                            set_rs(cl, p.inner.root_sig.raw());
+                                            set_pso(cl, p.inner.pso.raw());
+                                            cur_roots = p.inner.group_roots.clone();
+                                        }
+                                    }
+                                    ComputeCmd::SetBindGroup {
+                                        group,
+                                        entries,
+                                        dynamic_offsets,
+                                    } => {
+                                        let slots = cur_roots
+                                            .get(*group as usize)
+                                            .copied()
+                                            .unwrap_or((Some(*group), None));
+                                        self.bind_dx12_group(
+                                            cl,
+                                            true,
+                                            slots,
+                                            entries,
+                                            dynamic_offsets,
+                                            &mut cbv_cursor,
+                                            &mut smp_cursor,
+                                        );
+                                    }
+                                    ComputeCmd::DispatchWorkgroups { x, y, z } => {
+                                        let disp: extern "C" fn(ComRaw, u32, u32, u32) =
+                                            transmute(vtbl(cl, 14));
+                                        disp(cl, *x, *y, *z);
+                                    }
+                                    ComputeCmd::DispatchWorkgroupsIndirect {
+                                        indirect_buffer,
+                                        indirect_offset,
+                                    } => {
+                                        if let (Some(ref sig), crate::hal::HalBuffer::Dx12(ib)) =
+                                            (&self.inner.dispatch_sig, indirect_buffer)
+                                        {
+                                            let exec_ind: extern "C" fn(
+                                                ComRaw,
+                                                ComRaw,
+                                                u32,
+                                                ComRaw,
+                                                u64,
+                                                ComRaw,
+                                                u64,
+                                            ) = transmute(vtbl(cl, 58));
+                                            exec_ind(
+                                                cl,
+                                                sig.raw(),
+                                                1,
+                                                ib.inner.resource.raw(),
+                                                *indirect_offset,
+                                                ptr::null_mut(),
+                                                0,
+                                            );
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                        RecordedCommand::RenderPass {
+                            color_attachments,
+                            depth_stencil_attachment,
+                            commands,
+                        } => {
+                            let barrier_fn: extern "C" fn(
+                                ComRaw,
+                                u32,
+                                *const D3d12ResourceBarrier,
+                            ) = transmute(vtbl(cl, 26));
+                            let mut rtv_handles = Vec::with_capacity(color_attachments.len());
+                            let mut rt_width = 1u32;
+                            let mut rt_height = 1u32;
+
+                            for att in color_attachments.iter() {
+                                if let crate::hal::HalTextureView::Dx12(v) = &att.view {
+                                    rt_width = v.inner.resource.width.max(1);
+                                    rt_height = v.inner.resource.height.max(1);
+                                    let b = D3d12ResourceBarrier {
+                                        ty: 0,
+                                        flags: 0,
+                                        transition: D3d12ResourceTransitionBarrier {
+                                            p_resource: v.inner.resource.resource.raw(),
+                                            subresource: 0xffff_ffff,
+                                            state_before: 0, // COMMON/PRESENT
+                                            state_after: 4,  // RENDER_TARGET
+                                        },
+                                    };
+                                    barrier_fn(cl, 1, &b as *const D3d12ResourceBarrier);
+                                    rtv_handles.push(v.inner.rtv_cpu);
+                                    if let LoadOp::Clear(Color { r, g, b, a }) = att.load_op {
+                                        let clear_rtv: extern "C" fn(
+                                            ComRaw,
+                                            u64,
+                                            *const f32,
+                                            u32,
+                                            *const D3d12Rect,
+                                        ) = transmute(vtbl(cl, 48));
+                                        let rgba = [r as f32, g as f32, b as f32, a as f32];
+                                        clear_rtv(
+                                            cl,
+                                            v.inner.rtv_cpu,
+                                            rgba.as_ptr(),
+                                            0,
+                                            ptr::null(),
+                                        );
+                                    }
+                                }
+                            }
+                            let dsv_handle = if let Some(ref ds) = *depth_stencil_attachment {
+                                if let crate::hal::HalTextureView::Dx12(v) = &ds.view {
+                                    let b_ds = D3d12ResourceBarrier {
+                                        ty: 0,
+                                        flags: 0,
+                                        transition: D3d12ResourceTransitionBarrier {
+                                            p_resource: v.inner.resource.resource.raw(),
+                                            subresource: 0xffff_ffff,
+                                            state_before: 0,   // COMMON
+                                            state_after: 0x10, // DEPTH_WRITE
+                                        },
+                                    };
+                                    barrier_fn(cl, 1, &b_ds as *const D3d12ResourceBarrier);
+                                    let mut clear_flags = 0u32;
+                                    let dval = match ds.depth_load_op {
+                                        Some(LoadOp::Clear(x)) => {
+                                            clear_flags |= 1;
+                                            x
+                                        }
+                                        _ => 1.0,
+                                    };
+                                    let sval = match ds.stencil_load_op {
+                                        Some(LoadOp::Clear(x)) => {
+                                            clear_flags |= 2;
+                                            x as u8
+                                        }
+                                        _ => 0u8,
+                                    };
+                                    if clear_flags != 0 && v.inner.dsv_cpu != 0 {
+                                        let clear_dsv: extern "C" fn(
+                                            ComRaw,
+                                            u64,
+                                            u32,
+                                            f32,
+                                            u8,
+                                            u32,
+                                            *const D3d12Rect,
+                                        ) = transmute(vtbl(cl, 47));
+                                        clear_dsv(
+                                            cl,
+                                            v.inner.dsv_cpu,
+                                            clear_flags,
+                                            dval,
+                                            sval,
+                                            0,
+                                            ptr::null(),
+                                        );
+                                    }
+                                    Some(v.inner.dsv_cpu)
+                                } else {
+                                    None
+                                }
+                            } else {
+                                None
+                            };
+
+                            let set_rt: extern "C" fn(ComRaw, u32, *const u64, i32, *const u64) =
+                                transmute(vtbl(cl, 46));
+                            let dsv_val = dsv_handle.unwrap_or(0);
+                            set_rt(
+                                cl,
+                                rtv_handles.len() as u32,
+                                if rtv_handles.is_empty() {
+                                    ptr::null()
+                                } else {
+                                    rtv_handles.as_ptr()
+                                },
+                                0,
+                                if dsv_handle.is_some() {
+                                    &dsv_val as *const u64
+                                } else {
+                                    ptr::null()
+                                },
+                            );
+
+                            // Default full-target viewport & scissor
+                            let set_vp: extern "C" fn(ComRaw, u32, *const D3d12Viewport) =
+                                transmute(vtbl(cl, 21));
+                            let vp = D3d12Viewport {
+                                top_left_x: 0.0,
+                                top_left_y: 0.0,
+                                width: rt_width as f32,
+                                height: rt_height as f32,
+                                min_depth: 0.0,
+                                max_depth: 1.0,
+                            };
+                            set_vp(cl, 1, &vp as *const D3d12Viewport);
+                            let set_sc: extern "C" fn(ComRaw, u32, *const D3d12Rect) =
+                                transmute(vtbl(cl, 22));
+                            let sc = D3d12Rect {
+                                left: 0,
+                                top: 0,
+                                right: rt_width as i32,
+                                bottom: rt_height as i32,
+                            };
+                            set_sc(cl, 1, &sc as *const D3d12Rect);
+
+                            let mut cur_strides: Vec<u32> = Vec::new();
+                            let mut cur_roots: Vec<(Option<u32>, Option<u32>)> = Vec::new();
+                            let mut active_occ_query: Option<(ComRaw, u32)> = None;
+                            for rc in commands.iter() {
+                                match rc {
+                                    RenderCmd::SetPipeline(pipe) => {
+                                        if let crate::hal::HalRenderPipeline::Dx12(p) = pipe {
+                                            let set_rs: extern "C" fn(ComRaw, ComRaw) =
+                                                transmute(vtbl(cl, 30));
+                                            let set_pso: extern "C" fn(ComRaw, ComRaw) =
+                                                transmute(vtbl(cl, 25));
+                                            let set_topo: extern "C" fn(ComRaw, u32) =
+                                                transmute(vtbl(cl, 20));
+                                            set_rs(cl, p.inner.root_sig.raw());
+                                            set_pso(cl, p.inner.pso.raw());
+                                            set_topo(cl, p.inner.topology);
+                                            cur_strides = p.inner.vertex_strides.clone();
+                                            cur_roots = p.inner.group_roots.clone();
+                                        }
+                                    }
+                                    RenderCmd::SetBindGroup {
+                                        group,
+                                        entries,
+                                        dynamic_offsets,
+                                    } => {
+                                        let slots = cur_roots
+                                            .get(*group as usize)
+                                            .copied()
+                                            .unwrap_or((Some(*group), None));
+                                        self.bind_dx12_group(
+                                            cl,
+                                            false,
+                                            slots,
+                                            entries,
+                                            dynamic_offsets,
+                                            &mut cbv_cursor,
+                                            &mut smp_cursor,
+                                        );
+                                    }
+                                    RenderCmd::SetVertexBuffer {
+                                        slot,
+                                        buffer,
+                                        offset,
+                                    } => {
+                                        if let crate::hal::HalBuffer::Dx12(b) = buffer {
+                                            let stride = cur_strides
+                                                .get(*slot as usize)
+                                                .copied()
+                                                .unwrap_or(0);
+                                            let vbv = D3d12VertexBufferView {
+                                                buffer_location: resource_gpu_va(
+                                                    b.inner.resource.raw(),
+                                                ) + *offset,
+                                                size_in_bytes: b.inner.size.saturating_sub(*offset)
+                                                    as u32,
+                                                stride_in_bytes: stride,
+                                            };
+                                            let set_vb: extern "C" fn(
+                                                ComRaw,
+                                                u32,
+                                                u32,
+                                                *const D3d12VertexBufferView,
+                                            ) = transmute(vtbl(cl, 44));
+                                            set_vb(
+                                                cl,
+                                                *slot,
+                                                1,
+                                                &vbv as *const D3d12VertexBufferView,
+                                            );
+                                        }
+                                    }
+                                    RenderCmd::SetIndexBuffer {
+                                        buffer,
+                                        format,
+                                        offset,
+                                    } => {
+                                        if let crate::hal::HalBuffer::Dx12(b) = buffer {
+                                            let ibv = D3d12IndexBufferView {
+                                                buffer_location: resource_gpu_va(
+                                                    b.inner.resource.raw(),
+                                                ) + *offset,
+                                                size_in_bytes: b.inner.size.saturating_sub(*offset)
+                                                    as u32,
+                                                format: match format {
+                                                    IndexFormat::Uint16 => 57, // R16_UINT
+                                                    IndexFormat::Uint32 => 42, // R32_UINT
+                                                },
+                                            };
+                                            let set_ib: extern "C" fn(
+                                                ComRaw,
+                                                *const D3d12IndexBufferView,
+                                            ) = transmute(vtbl(cl, 43));
+                                            set_ib(cl, &ibv as *const D3d12IndexBufferView);
+                                        }
+                                    }
+                                    RenderCmd::SetViewport {
+                                        x,
+                                        y,
+                                        width,
+                                        height,
+                                        min_depth,
+                                        max_depth,
+                                    } => {
+                                        let v = D3d12Viewport {
+                                            top_left_x: *x,
+                                            top_left_y: *y,
+                                            width: *width,
+                                            height: *height,
+                                            min_depth: *min_depth,
+                                            max_depth: *max_depth,
+                                        };
+                                        set_vp(cl, 1, &v as *const D3d12Viewport);
+                                    }
+                                    RenderCmd::SetScissorRect {
+                                        x,
+                                        y,
+                                        width,
+                                        height,
+                                    } => {
+                                        let r = D3d12Rect {
+                                            left: *x as i32,
+                                            top: *y as i32,
+                                            right: (*x + *width) as i32,
+                                            bottom: (*y + *height) as i32,
+                                        };
+                                        set_sc(cl, 1, &r as *const D3d12Rect);
+                                    }
+                                    RenderCmd::SetStencilReference(ref_val) => {
+                                        let ssr: extern "C" fn(ComRaw, u32) =
+                                            transmute(vtbl(cl, 24));
+                                        ssr(cl, *ref_val);
+                                    }
+                                    RenderCmd::SetBlendConstant(c) => {
+                                        let sbf: extern "C" fn(ComRaw, *const f32) =
+                                            transmute(vtbl(cl, 23));
+                                        let vals = [c.r as f32, c.g as f32, c.b as f32, c.a as f32];
+                                        sbf(cl, vals.as_ptr());
+                                    }
+                                    RenderCmd::BeginOcclusionQuery {
+                                        query_set,
+                                        query_index,
+                                    } => {
+                                        if let crate::hal::HalQuerySet::Dx12(q) = query_set {
+                                            let bq: extern "C" fn(ComRaw, ComRaw, u32, u32) =
+                                                transmute(vtbl(cl, 54));
+                                            bq(cl, q.inner.heap.raw(), 0, *query_index);
+                                            active_occ_query =
+                                                Some((q.inner.heap.raw(), *query_index));
+                                        }
+                                    }
+                                    RenderCmd::EndOcclusionQuery => {
+                                        if let Some((heap, idx)) = active_occ_query.take() {
+                                            let eq: extern "C" fn(ComRaw, ComRaw, u32, u32) =
+                                                transmute(vtbl(cl, 55));
+                                            eq(cl, heap, 0, idx);
+                                        }
+                                    }
+                                    RenderCmd::Draw {
+                                        vertex_count,
+                                        instance_count,
+                                        first_vertex,
+                                        first_instance,
+                                    } => {
+                                        let draw: extern "C" fn(ComRaw, u32, u32, u32, u32) =
+                                            transmute(vtbl(cl, 12));
+                                        draw(
+                                            cl,
+                                            *vertex_count,
+                                            *instance_count,
+                                            *first_vertex,
+                                            *first_instance,
+                                        );
+                                    }
+                                    RenderCmd::DrawIndexed {
+                                        index_count,
+                                        instance_count,
+                                        first_index,
+                                        base_vertex,
+                                        first_instance,
+                                    } => {
+                                        let di: extern "C" fn(ComRaw, u32, u32, u32, i32, u32) =
+                                            transmute(vtbl(cl, 13));
+                                        di(
+                                            cl,
+                                            *index_count,
+                                            *instance_count,
+                                            *first_index,
+                                            *base_vertex,
+                                            *first_instance,
+                                        );
+                                    }
+                                    RenderCmd::DrawIndirect {
+                                        indirect_buffer,
+                                        indirect_offset,
+                                    } => {
+                                        if let (Some(ref sig), crate::hal::HalBuffer::Dx12(ib)) =
+                                            (&self.inner.draw_sig, indirect_buffer)
+                                        {
+                                            let exec_ind: extern "C" fn(
+                                                ComRaw,
+                                                ComRaw,
+                                                u32,
+                                                ComRaw,
+                                                u64,
+                                                ComRaw,
+                                                u64,
+                                            ) = transmute(vtbl(cl, 58));
+                                            exec_ind(
+                                                cl,
+                                                sig.raw(),
+                                                1,
+                                                ib.inner.resource.raw(),
+                                                *indirect_offset,
+                                                ptr::null_mut(),
+                                                0,
+                                            );
+                                        }
+                                    }
+                                    RenderCmd::DrawIndexedIndirect {
+                                        indirect_buffer,
+                                        indirect_offset,
+                                    } => {
+                                        if let (Some(ref sig), crate::hal::HalBuffer::Dx12(ib)) =
+                                            (&self.inner.draw_indexed_sig, indirect_buffer)
+                                        {
+                                            let exec_ind: extern "C" fn(
+                                                ComRaw,
+                                                ComRaw,
+                                                u32,
+                                                ComRaw,
+                                                u64,
+                                                ComRaw,
+                                                u64,
+                                            ) = transmute(vtbl(cl, 58));
+                                            exec_ind(
+                                                cl,
+                                                sig.raw(),
+                                                1,
+                                                ib.inner.resource.raw(),
+                                                *indirect_offset,
+                                                ptr::null_mut(),
+                                                0,
+                                            );
+                                        }
+                                    }
+                                }
+                            }
+
+                            // Transition color & depth targets back to PRESENT/COMMON
+                            for att in color_attachments.iter() {
+                                if let crate::hal::HalTextureView::Dx12(v) = &att.view {
+                                    let b = D3d12ResourceBarrier {
+                                        ty: 0,
+                                        flags: 0,
+                                        transition: D3d12ResourceTransitionBarrier {
+                                            p_resource: v.inner.resource.resource.raw(),
+                                            subresource: 0xffff_ffff,
+                                            state_before: 4, // RENDER_TARGET
+                                            state_after: 0,  // PRESENT/COMMON
+                                        },
+                                    };
+                                    barrier_fn(cl, 1, &b as *const D3d12ResourceBarrier);
+                                }
+                            }
+                            if let Some(ref ds) = *depth_stencil_attachment {
+                                if let crate::hal::HalTextureView::Dx12(v) = &ds.view {
+                                    let b = D3d12ResourceBarrier {
+                                        ty: 0,
+                                        flags: 0,
+                                        transition: D3d12ResourceTransitionBarrier {
+                                            p_resource: v.inner.resource.resource.raw(),
+                                            subresource: 0xffff_ffff,
+                                            state_before: 0x10, // DEPTH_WRITE
+                                            state_after: 0,     // COMMON
+                                        },
+                                    };
+                                    barrier_fn(cl, 1, &b as *const D3d12ResourceBarrier);
+                                }
+                            }
+                        }
+                        RecordedCommand::WriteTimestamp {
+                            query_set,
+                            query_index,
+                        } => {
+                            if let crate::hal::HalQuerySet::Dx12(q) = query_set {
+                                // D3D12_QUERY_TYPE_TIMESTAMP = 2
+                                let eq: extern "C" fn(ComRaw, ComRaw, u32, u32) =
+                                    transmute(vtbl(cl, 55));
+                                eq(cl, q.inner.heap.raw(), 2, *query_index);
+                            }
+                        }
+                        RecordedCommand::ResolveQuerySet {
+                            query_set,
+                            first_query,
+                            query_count,
+                            destination,
+                            destination_offset,
+                        } => {
+                            if let (
+                                crate::hal::HalQuerySet::Dx12(q),
+                                crate::hal::HalBuffer::Dx12(dst),
+                            ) = (query_set, destination)
+                            {
+                                let qtype = match q.inner.ty {
+                                    QueryType::Occlusion => 0u32,
+                                    QueryType::Timestamp => 2u32,
+                                };
+                                let resolve: extern "C" fn(
+                                    ComRaw,
+                                    ComRaw,
+                                    u32,
+                                    u32,
+                                    u32,
+                                    ComRaw,
+                                    u64,
+                                ) = transmute(vtbl(cl, 56));
+                                resolve(
+                                    cl,
+                                    q.inner.heap.raw(),
+                                    qtype,
+                                    *first_query,
+                                    *query_count,
+                                    dst.inner.resource.raw(),
+                                    *destination_offset,
+                                );
+                            }
+                        }
+                        RecordedCommand::BuildAccelerationStructures { .. } => {}
+                    }
+                }
+            }
+
+            let close: extern "C" fn(ComRaw) -> HResult = transmute(vtbl(cl, 9));
+            let _ = close(cl);
+
+            let exec: extern "C" fn(ComRaw, u32, *const ComRaw) =
+                transmute(vtbl(self.inner.queue.raw(), 10));
+            let lists: [ComRaw; 1] = [cl];
+            exec(self.inner.queue.raw(), 1, lists.as_ptr());
+            self.poll_wait();
+            drop(temp_buffers);
+        }
+        Ok(())
+    }
+}
+
+impl HalBuffer {
+    pub(crate) fn write_mapped(&self, offset: u64, data: &[u8]) -> GpuResult<()> {
+        if offset + data.len() as u64 > self.inner.size {
+            return Err(GpuError::Validation(
+                "write_mapped out of bounds".to_string(),
+            ));
+        }
+        if !self.inner.cpu_accessible {
+            return Err(GpuError::Validation(
+                "cannot map default-heap DX12 buffer directly".to_string(),
+            ));
+        }
+        if data.is_empty() {
+            return Ok(());
+        }
+        let read_none = D3d12Range { begin: 0, end: 0 };
+        let written = D3d12Range {
+            begin: offset as usize,
+            end: (offset as usize) + data.len(),
+        };
+        let mut mapped: *mut u8 = ptr::null_mut();
+        unsafe {
+            let map: extern "C" fn(ComRaw, u32, *const D3d12Range, *mut *mut u8) -> HResult =
+                transmute(vtbl(self.inner.resource.raw(), 8));
+            let unmap: extern "C" fn(ComRaw, u32, *const D3d12Range) =
+                transmute(vtbl(self.inner.resource.raw(), 9));
+            let hr = map(
+                self.inner.resource.raw(),
+                0,
+                &read_none as *const D3d12Range,
+                &mut mapped as *mut *mut u8,
+            );
+            if hr != S_OK || mapped.is_null() {
+                return Err(GpuError::DeviceError(
+                    format!(
+                    "ID3D12Resource::Map failed with HRESULT 0x{:08x}",
+                    hr as u32
+                ),
+                ));
+            }
+            ptr::copy_nonoverlapping(data.as_ptr(), mapped.add(offset as usize), data.len());
+            unmap(self.inner.resource.raw(), 0, &written as *const D3d12Range);
+        }
+        Ok(())
+    }
+}
+
+impl HalTexture {
+    pub(crate) fn create_view(&self, desc: &TextureViewDescriptor) -> GpuResult<HalTextureView> {
+        let fmt = desc.format.unwrap_or(self.inner.format);
+        let mut rtv_cpu = 0u64;
+        let mut dsv_cpu = 0u64;
+        unsafe {
+            if fmt.is_depth_stencil() {
+                let mut cur = self.inner.dev.dsv_cursor.lock().unwrap();
+                let slot = *cur % 64;
+                *cur = cur.wrapping_add(1);
+                dsv_cpu = cpu_heap_start(self.inner.dev.dsv_heap.raw())
+                    + (slot as u64) * (self.inner.dev.dsv_inc as u64);
+                let create_dsv: extern "C" fn(ComRaw, ComRaw, *const u8, u64) =
+                    transmute(vtbl(self.inner.dev.device.raw(), 21));
+                create_dsv(
+                    self.inner.dev.device.raw(),
+                    self.inner.resource.raw(),
+                    ptr::null(),
+                    dsv_cpu,
+                );
+            } else {
+                let mut cur = self.inner.dev.rtv_cursor.lock().unwrap();
+                let slot = *cur % 256;
+                *cur = cur.wrapping_add(1);
+                rtv_cpu = cpu_heap_start(self.inner.dev.rtv_heap.raw())
+                    + (slot as u64) * (self.inner.dev.rtv_inc as u64);
+                let create_rtv: extern "C" fn(ComRaw, ComRaw, *const u8, u64) =
+                    transmute(vtbl(self.inner.dev.device.raw(), 20));
+                create_rtv(
+                    self.inner.dev.device.raw(),
+                    self.inner.resource.raw(),
+                    ptr::null(),
+                    rtv_cpu,
+                );
+            }
+        }
+        Ok(HalTextureView {
+            inner: Arc::new(Dx12TextureViewInner {
+                _dev: self.inner.dev.clone(),
+                resource: self.inner.clone(),
+                format: fmt,
+                rtv_cpu,
+                dsv_cpu,
+            }),
+        })
+    }
+}
+
+impl HalSurface {
+    pub(crate) fn get_capabilities(&self, _adapter: &HalAdapter) -> SurfaceCapabilities {
+        SurfaceCapabilities {
+            formats: vec![
+                TextureFormat::Bgra8UnormSrgb,
+                TextureFormat::Bgra8Unorm,
+                TextureFormat::Rgba8UnormSrgb,
+                TextureFormat::Rgba8Unorm,
+            ],
+            present_modes: vec![
+                PresentMode::Fifo,
+                PresentMode::Mailbox,
+                PresentMode::Immediate,
+            ],
+            alpha_modes: vec![CompositeAlphaMode::Opaque],
+        }
+    }
+
+    pub(crate) fn configure(
+        &mut self,
+        device: &HalDevice,
+        config: &SurfaceConfiguration,
+    ) -> GpuResult<()> {
+        if config.width == 0 || config.height == 0 {
+            return Err(GpuError::SurfaceError(
+                "surface width and height must be non-zero".to_string(),
+            ));
+        }
+        unsafe {
+            // DXGI flip-model swapchains use non-sRGB underlying format (RTV applies sRGB view)
+            let dxgi_fmt = match config.format {
+                TextureFormat::Bgra8UnormSrgb => 87u32,
+                TextureFormat::Rgba8UnormSrgb => 28u32,
+                other => to_dxgi_format(other),
+            };
+            let sc3 = if let Some(existing) = self.swapchain.take() {
+                device.inner.wait_idle();
+                self.buffers.clear();
+                let resize: extern "C" fn(ComRaw, u32, u32, u32, u32, u32) -> HResult =
+                    transmute(vtbl(existing.raw(), 13));
+                let hr = resize(existing.raw(), 2, config.width, config.height, dxgi_fmt, 0);
+                if hr != S_OK {
+                    return Err(GpuError::SurfaceError(
+                        format!(
+                        "IDXGISwapChain::ResizeBuffers failed with HRESULT 0x{:08x}",
+                        hr as u32
+                    ),
+                    ));
+                }
+                existing
+            } else {
+                let fac2 = self
+                    .rt
+                    .factory
+                    .query_interface(&IID_IDXGIFACTORY2)
+                    .ok_or_else(|| {
+                        GpuError::SurfaceError(
+                            "IDXGIFactory2 not supported for swapchain creation".to_string(),
+                        )
+                    })?;
+                let scd = DxgiSwapChainDesc1 {
+                    width: config.width,
+                    height: config.height,
+                    format: dxgi_fmt,
+                    stereo: 0,
+                    sample_desc: DxgiSampleDesc {
+                        count: 1,
+                        quality: 0,
+                    },
+                    buffer_usage: 0x20, // DXGI_USAGE_RENDER_TARGET_OUTPUT
+                    buffer_count: 2,
+                    scaling: 0,
+                    swap_effect: 4, // DXGI_SWAP_EFFECT_FLIP_DISCARD
+                    alpha_mode: 0,
+                    flags: 0,
+                };
+                let create_sc: extern "C" fn(
+                    ComRaw,
+                    ComRaw,
+                    *mut u8,
+                    *const DxgiSwapChainDesc1,
+                    *const u8,
+                    ComRaw,
+                    *mut ComRaw,
+                ) -> HResult = transmute(vtbl(fac2.raw(), 15));
+                let mut sc1_raw: ComRaw = ptr::null_mut();
+                let hr = create_sc(
+                    fac2.raw(),
+                    device.inner.queue.raw(),
+                    self.hwnd,
+                    &scd as *const DxgiSwapChainDesc1,
+                    ptr::null(),
+                    ptr::null_mut(),
+                    &mut sc1_raw as *mut ComRaw,
+                );
+                if hr != S_OK || sc1_raw.is_null() {
+                    return Err(GpuError::SurfaceError(
+                        format!(
+                        "CreateSwapChainForHwnd failed with HRESULT 0x{:08x}",
+                        hr as u32
+                    ),
+                    ));
+                }
+                let sc1 = ComPtr::from_owned(sc1_raw);
+                sc1.query_interface(&IID_IDXGISWAPCHAIN3).ok_or_else(|| {
+                    GpuError::SurfaceError("IDXGISwapChain3 not supported".to_string())
+                })?
+            };
+
+            let get_buf: extern "C" fn(ComRaw, u32, *const Guid, *mut ComRaw) -> HResult =
+                transmute(vtbl(sc3.raw(), 9));
+            let mut buffers = Vec::with_capacity(2);
+            for i in 0..2u32 {
+                let mut res_raw: ComRaw = ptr::null_mut();
+                if get_buf(
+                    sc3.raw(),
+                    i,
+                    &IID_ID3D12RESOURCE as *const Guid,
+                    &mut res_raw as *mut ComRaw,
+                ) == S_OK
+                    && !res_raw.is_null()
+                {
+                    buffers.push(Arc::new(Dx12TextureInner {
+                        dev: device.inner.clone(),
+                        resource: ComPtr::from_owned(res_raw),
+                        format: config.format,
+                        width: config.width,
+                        height: config.height,
+                    }));
+                }
+            }
+            self.dev = Some(device.inner.clone());
+            self.swapchain = Some(sc3);
+            self.buffers = buffers;
+            self.format = config.format;
+            self.width = config.width;
+            self.height = config.height;
+            self.sync_interval = if config.present_mode == PresentMode::Immediate {
+                0
+            } else {
+                1
+            };
+        }
+        Ok(())
+    }
+
+    pub(crate) fn get_current_texture(&self) -> GpuResult<HalSurfaceTexture> {
+        let (Some(ref dev), Some(ref sc)) = (&self.dev, &self.swapchain) else {
+            return Err(GpuError::SurfaceError(
+                "DX12 surface must be configured before acquiring a frame".to_string(),
+            ));
+        };
+        let idx = unsafe {
+            let get_idx: extern "C" fn(ComRaw) -> u32 = transmute(vtbl(sc.raw(), 36));
+            get_idx(sc.raw())
+        };
+        let tex = self.buffers.get(idx as usize).cloned().ok_or_else(|| {
+            GpuError::SurfaceError("swapchain backbuffer index out of range".to_string())
+        })?;
+        Ok(HalSurfaceTexture {
+            dev: dev.clone(),
+            swapchain: sc.raw(),
+            texture: tex,
+            sync_interval: self.sync_interval,
+        })
+    }
+}
+
+impl HalSurfaceTexture {
+    pub(crate) fn create_view(&self, format: TextureFormat) -> HalTextureView {
+        let tex = HalTexture {
+            inner: self.texture.clone(),
+        };
+        tex.create_view(&TextureViewDescriptor {
+            format: Some(format),
+            ..TextureViewDescriptor::default()
+        })
+        .unwrap_or_else(|_| HalTextureView {
+            inner: Arc::new(Dx12TextureViewInner {
+                _dev: self.dev.clone(),
+                resource: self.texture.clone(),
+                format,
+                rtv_cpu: 0,
+                dsv_cpu: 0,
+            }),
+        })
+    }
+
+    pub(crate) fn present(self) -> GpuResult<()> {
+        unsafe {
+            let pres: extern "C" fn(ComRaw, u32, u32) -> HResult =
+                transmute(vtbl(self.swapchain, 8));
+            let hr = pres(self.swapchain, self.sync_interval, 0);
+            if hr != S_OK {
+                return Err(GpuError::SurfaceError(
+                    format!(
+                    "IDXGISwapChain::Present failed with HRESULT 0x{:08x}",
+                    hr as u32
+                ),
+                ));
+            }
+        }
+        Ok(())
+    }
+}

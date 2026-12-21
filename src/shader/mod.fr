@@ -1,0 +1,93 @@
+//! Pure-Fero WGSL shader compiler targeting Apple MSL, Khronos SPIR-V, and Direct3D HLSL.
+
+mod hlsl;
+mod lexer;
+mod msl;
+mod parser;
+mod spirv;
+
+pub(crate) use msl::MslTranslation;
+
+use crate::{
+    error::GpuResult,
+    shader::parser::{AddressSpace, parse_u32_lit},
+};
+
+/// Reflected resource binding extracted from WGSL `@group/@binding` declarations.
+#[allow(dead_code)]
+#[derive(Copy, Clone, Debug)]
+pub(crate) struct ReflectedBinding {
+    pub group: u32,
+    pub binding: u32,
+    /// Vulkan `VkDescriptorType` numeric value (0=SAMPLER, 2=SAMPLED_IMAGE, 3=STORAGE_IMAGE,
+    /// 6=UNIFORM_BUFFER, 7=STORAGE_BUFFER).
+    pub vk_desc_type: u32,
+}
+
+/// Parses WGSL source code and compiles it to Apple Metal Shading Language (MSL).
+pub fn wgsl_to_msl(wgsl: &str) -> GpuResult<String> {
+    let module = parser::parse_wgsl(wgsl)?;
+    Ok(msl::emit_msl(&module)?.source)
+}
+
+/// Parses WGSL source code and returns both MSL source and `@workgroup_size` metadata.
+pub(crate) fn compile_wgsl_to_msl(wgsl: &str) -> GpuResult<MslTranslation> {
+    let module = parser::parse_wgsl(wgsl)?;
+    msl::emit_msl(&module)
+}
+
+/// Parses WGSL source code and compiles it to Khronos SPIR-V 1.3 binary words.
+pub fn wgsl_to_spirv(wgsl: &str) -> GpuResult<Vec<u32>> {
+    let module = parser::parse_wgsl(wgsl)?;
+    spirv::emit_spirv(&module)
+}
+
+/// Parses WGSL source code and returns both SPIR-V 1.3 words and reflected `@group/@binding`
+/// layout metadata for automatic Vulkan pipeline layout synthesis.
+#[allow(dead_code)]
+pub(crate) fn compile_wgsl_to_spirv_with_bindings(
+    wgsl: &str,
+) -> GpuResult<(Vec<u32>, Vec<ReflectedBinding>)> {
+    let module = parser::parse_wgsl(wgsl)?;
+    let mut bindings = Vec::new();
+    for g in module.globals.iter() {
+        let mut group = 0u32;
+        let mut binding: Option<u32> = None;
+        for a in g.attrs.iter() {
+            if a.name == "group" {
+                if let Some(arg) = a.args.first().and_then(|s| parse_u32_lit(s)) {
+                    group = arg;
+                }
+            } else if a.name == "binding" {
+                binding = a.args.first().and_then(|s| parse_u32_lit(s));
+            }
+        }
+        let Some(b) = binding else {
+            continue;
+        };
+        let vk_desc_type = if g.ty.name == "sampler" || g.ty.name == "sampler_comparison" {
+            0u32 // SAMPLER
+        } else if g.ty.name == "texture_storage_2d" {
+            3u32 // STORAGE_IMAGE
+        } else if g.ty.name.starts_with("texture_") {
+            2u32 // SAMPLED_IMAGE
+        } else if g.space == AddressSpace::Uniform {
+            6u32 // UNIFORM_BUFFER
+        } else {
+            7u32 // STORAGE_BUFFER
+        };
+        bindings.push(ReflectedBinding {
+            group,
+            binding: b,
+            vk_desc_type,
+        });
+    }
+    let words = spirv::emit_spirv(&module)?;
+    Ok((words, bindings))
+}
+
+/// Parses WGSL source code and compiles it to Microsoft HLSL (Shader Model 5.1) for Direct3D 12.
+pub fn wgsl_to_hlsl(wgsl: &str) -> GpuResult<String> {
+    let module = parser::parse_wgsl(wgsl)?;
+    hlsl::emit_hlsl(&module)
+}

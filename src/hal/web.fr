@@ -1,0 +1,1372 @@
+//! Full Browser WebGPU backend for `js-wasm32` targets via `std::js` (`navigator.gpu`).
+//!
+//! Supports `createBuffer`, `createTexture`, `createSampler`, `createShaderModule` (native WGSL),
+//! `createRenderPipeline`, `createComputePipeline`, `writeBuffer`, `writeTexture`,
+//! `beginRenderPass` / `beginComputePass`, indirect draws/dispatches, and `<canvas>` swapchains.
+
+use std::js::{FromJs, Promise, Type, Value, copy_bytes_to_fero, copy_bytes_to_js, global};
+
+use crate::{
+    error::{GpuError, GpuResult},
+    hal::{BoundEntry, BoundResource, ComputeCmd, RecordedCommand, RenderCmd},
+    types::{
+        AdapterInfo, AddressMode, Backend, Backends, BlasDescriptor, BlendFactor, BlendOperation,
+        BufferDescriptor, BufferUsages, Color, CompareFunction, CompositeAlphaMode,
+        ComputePipelineDescriptor, DeviceDescriptor, DeviceType, Extent3d, Face, Features,
+        FilterMode, FrontFace, IndexFormat, Limits, LoadOp, Origin3d, PowerPreference, PresentMode,
+        PrimitiveTopology, QuerySetDescriptor, QueryType, RenderPipelineDescriptor,
+        RequestAdapterOptions, SamplerDescriptor, ShaderSource, StencilOperation, StoreOp,
+        SurfaceCapabilities, SurfaceConfiguration, SurfaceTarget, TexelCopyBufferLayout,
+        TextureDescriptor, TextureFormat, TextureUsages, TextureViewDescriptor, TlasDescriptor,
+        VertexFormat, VertexStepMode,
+    },
+};
+
+fn js_obj() -> Value {
+    global().get("Object").new(&[])
+}
+
+fn js_arr() -> Value {
+    global().get("Array").new(&[])
+}
+
+fn to_webgpu_format(fmt: TextureFormat) -> &'static str {
+    match fmt {
+        TextureFormat::R8Unorm => "r8unorm",
+        TextureFormat::Rg8Unorm => "rg8unorm",
+        TextureFormat::Rgba8Unorm => "rgba8unorm",
+        TextureFormat::Rgba8UnormSrgb => "rgba8unorm-srgb",
+        TextureFormat::Bgra8Unorm => "bgra8unorm",
+        TextureFormat::Bgra8UnormSrgb => "bgra8unorm-srgb",
+        TextureFormat::R16Float => "r16float",
+        TextureFormat::Rg16Float => "rg16float",
+        TextureFormat::Rgba16Float => "rgba16float",
+        TextureFormat::R32Uint => "r32uint",
+        TextureFormat::R32Sint => "r32sint",
+        TextureFormat::R32Float => "r32float",
+        TextureFormat::Rg32Float => "rg32float",
+        TextureFormat::Rgba32Float => "rgba32float",
+        TextureFormat::Depth16Unorm => "depth16unorm",
+        TextureFormat::Depth32Float => "depth32float",
+        TextureFormat::Depth24PlusStencil8 => "depth24plus-stencil8",
+        TextureFormat::Depth32FloatStencil8 => "depth32float-stencil8",
+        TextureFormat::Bc1RgbaUnorm => "bc1-rgba-unorm",
+        TextureFormat::Bc1RgbaUnormSrgb => "bc1-rgba-unorm-srgb",
+        TextureFormat::Bc3RgbaUnorm => "bc3-rgba-unorm",
+        TextureFormat::Bc3RgbaUnormSrgb => "bc3-rgba-unorm-srgb",
+        TextureFormat::Bc4RUnorm => "bc4-r-unorm",
+        TextureFormat::Bc5RgUnorm => "bc5-rg-unorm",
+        TextureFormat::Bc7RgbaUnorm => "bc7-rgba-unorm",
+        TextureFormat::Bc7RgbaUnormSrgb => "bc7-rgba-unorm-srgb",
+        TextureFormat::Etc2Rgb8Unorm => "etc2-rgb8unorm",
+        TextureFormat::Etc2Rgba8Unorm => "etc2-rgba8unorm",
+        TextureFormat::Astc4x4Unorm => "astc-4x4-unorm",
+        TextureFormat::Astc4x4UnormSrgb => "astc-4x4-unorm-srgb",
+    }
+}
+
+fn to_webgpu_vertex_format(f: VertexFormat) -> &'static str {
+    match f {
+        VertexFormat::Float32 => "float32",
+        VertexFormat::Float32x2 => "float32x2",
+        VertexFormat::Float32x3 => "float32x3",
+        VertexFormat::Float32x4 => "float32x4",
+        VertexFormat::Uint32 => "uint32",
+        VertexFormat::Uint32x2 => "uint32x2",
+        VertexFormat::Uint32x3 => "uint32x3",
+        VertexFormat::Uint32x4 => "uint32x4",
+        VertexFormat::Sint32 => "sint32",
+        VertexFormat::Sint32x2 => "sint32x2",
+        VertexFormat::Sint32x3 => "sint32x3",
+        VertexFormat::Sint32x4 => "sint32x4",
+        VertexFormat::Unorm8x4 => "unorm8x4",
+    }
+}
+
+fn to_webgpu_topology(t: PrimitiveTopology) -> &'static str {
+    match t {
+        PrimitiveTopology::PointList => "point-list",
+        PrimitiveTopology::LineList => "line-list",
+        PrimitiveTopology::LineStrip => "line-strip",
+        PrimitiveTopology::TriangleList => "triangle-list",
+        PrimitiveTopology::TriangleStrip => "triangle-strip",
+    }
+}
+
+fn to_webgpu_compare(c: CompareFunction) -> &'static str {
+    match c {
+        CompareFunction::Never => "never",
+        CompareFunction::Less => "less",
+        CompareFunction::Equal => "equal",
+        CompareFunction::LessEqual => "less-equal",
+        CompareFunction::Greater => "greater",
+        CompareFunction::NotEqual => "not-equal",
+        CompareFunction::GreaterEqual => "greater-equal",
+        CompareFunction::Always => "always",
+    }
+}
+
+fn to_webgpu_filter(f: FilterMode) -> &'static str {
+    match f {
+        FilterMode::Nearest => "nearest",
+        FilterMode::Linear => "linear",
+    }
+}
+
+fn to_webgpu_address(a: AddressMode) -> &'static str {
+    match a {
+        AddressMode::ClampToEdge => "clamp-to-edge",
+        AddressMode::Repeat => "repeat",
+        AddressMode::MirrorRepeat => "mirror-repeat",
+    }
+}
+
+fn to_webgpu_blend_factor(f: BlendFactor) -> &'static str {
+    match f {
+        BlendFactor::Zero => "zero",
+        BlendFactor::One => "one",
+        BlendFactor::Src => "src",
+        BlendFactor::OneMinusSrc => "one-minus-src",
+        BlendFactor::SrcAlpha => "src-alpha",
+        BlendFactor::OneMinusSrcAlpha => "one-minus-src-alpha",
+        BlendFactor::Dst => "dst",
+        BlendFactor::OneMinusDst => "one-minus-dst",
+        BlendFactor::DstAlpha => "dst-alpha",
+        BlendFactor::OneMinusDstAlpha => "one-minus-dst-alpha",
+        BlendFactor::Constant => "constant",
+        BlendFactor::OneMinusConstant => "one-minus-constant",
+    }
+}
+
+fn to_webgpu_blend_op(op: BlendOperation) -> &'static str {
+    match op {
+        BlendOperation::Add => "add",
+        BlendOperation::Subtract => "subtract",
+        BlendOperation::ReverseSubtract => "reverse-subtract",
+        BlendOperation::Min => "min",
+        BlendOperation::Max => "max",
+    }
+}
+
+fn to_webgpu_stencil_op(op: StencilOperation) -> &'static str {
+    match op {
+        StencilOperation::Keep => "keep",
+        StencilOperation::Zero => "zero",
+        StencilOperation::Replace => "replace",
+        StencilOperation::Invert => "invert",
+        StencilOperation::IncrementClamp => "increment-clamp",
+        StencilOperation::DecrementClamp => "decrement-clamp",
+        StencilOperation::IncrementWrap => "increment-wrap",
+        StencilOperation::DecrementWrap => "decrement-wrap",
+    }
+}
+
+fn to_webgpu_buffer_usage(u: BufferUsages) -> u32 {
+    let mut out = 0u32;
+    if u.contains(BufferUsages::MAP_READ) {
+        out |= 0x0001;
+    }
+    if u.contains(BufferUsages::MAP_WRITE) {
+        out |= 0x0002;
+    }
+    if u.contains(BufferUsages::COPY_SRC) {
+        out |= 0x0004;
+    }
+    if u.contains(BufferUsages::COPY_DST) {
+        out |= 0x0008;
+    }
+    if u.contains(BufferUsages::INDEX) {
+        out |= 0x0010;
+    }
+    if u.contains(BufferUsages::VERTEX) {
+        out |= 0x0020;
+    }
+    if u.contains(BufferUsages::UNIFORM) {
+        out |= 0x0040;
+    }
+    if u.contains(BufferUsages::STORAGE) {
+        out |= 0x0080;
+    }
+    if u.contains(BufferUsages::INDIRECT) {
+        out |= 0x0100;
+    }
+    out
+}
+
+fn to_webgpu_texture_usage(u: TextureUsages) -> u32 {
+    let mut out = 0u32;
+    if u.contains(TextureUsages::COPY_SRC) {
+        out |= 0x01;
+    }
+    if u.contains(TextureUsages::COPY_DST) {
+        out |= 0x02;
+    }
+    if u.contains(TextureUsages::TEXTURE_BINDING) {
+        out |= 0x04;
+    }
+    if u.contains(TextureUsages::STORAGE_BINDING) {
+        out |= 0x08;
+    }
+    if u.contains(TextureUsages::RENDER_ATTACHMENT) {
+        out |= 0x10;
+    }
+    out
+}
+
+#[derive(Clone)]
+pub(crate) struct HalInstance {
+    gpu: Option<Value>,
+}
+
+#[derive(Clone)]
+pub(crate) struct HalAdapter {
+    adapter: Option<Value>,
+    info: AdapterInfo,
+}
+
+#[derive(Clone)]
+pub(crate) struct HalDevice {
+    device: Value,
+    queue: Value,
+}
+
+#[derive(Clone)]
+pub(crate) struct HalBuffer {
+    buffer: Value,
+    size: u64,
+}
+
+#[derive(Clone)]
+pub(crate) struct HalTexture {
+    texture: Value,
+    format: TextureFormat,
+}
+
+#[derive(Clone)]
+pub(crate) struct HalTextureView {
+    view: Value,
+}
+
+#[derive(Clone)]
+pub(crate) struct HalSampler {
+    sampler: Value,
+}
+
+#[derive(Clone)]
+pub(crate) struct HalQuerySet {
+    query_set: Value,
+}
+
+#[derive(Clone)]
+pub(crate) struct HalBlas;
+
+#[derive(Clone)]
+pub(crate) struct HalTlas;
+
+#[derive(Clone)]
+pub(crate) struct HalShaderModule {
+    module: Value,
+}
+
+#[derive(Clone)]
+pub(crate) struct HalRenderPipeline {
+    pipeline: Value,
+}
+
+#[derive(Clone)]
+pub(crate) struct HalComputePipeline {
+    pipeline: Value,
+}
+
+pub(crate) struct HalSurface {
+    ctx: Value,
+}
+
+pub(crate) struct HalSurfaceTexture {
+    texture: Value,
+}
+
+impl HalInstance {
+    pub(crate) fn new(backends: Backends) -> HalInstance {
+        if !backends.contains(Backends::BROWSER_WEBGPU) {
+            return HalInstance { gpu: None };
+        }
+        let nav = global().get("navigator");
+        if nav.type_of() == Type::Object {
+            let gpu = nav.get("gpu");
+            if gpu.type_of() == Type::Object {
+                return HalInstance { gpu: Some(gpu) };
+            }
+        }
+        HalInstance { gpu: None }
+    }
+
+    pub(crate) fn enumerate_adapters(&self) -> Vec<HalAdapter> {
+        if self.gpu.is_none() {
+            return Vec::new();
+        }
+        vec![HalAdapter {
+            adapter: None,
+            info: AdapterInfo {
+                name: "Browser WebGPU".to_string(),
+                vendor: 0,
+                device: 0,
+                device_type: DeviceType::Other,
+                backend: Backend::BrowserWebGpu,
+            },
+        }]
+    }
+
+    pub(crate) fn request_adapter(&self, options: &RequestAdapterOptions) -> GpuResult<HalAdapter> {
+        let Some(ref gpu) = self.gpu else {
+            return Err(GpuError::NoAdapter(
+                "navigator.gpu is not available in this browser context".to_string(),
+            ));
+        };
+        let opts = js_obj();
+        match options.power_preference {
+            PowerPreference::LowPower => opts.set("powerPreference", "low-power"),
+            PowerPreference::HighPerformance => opts.set("powerPreference", "high-performance"),
+            PowerPreference::None => {}
+        }
+        let prom_val = gpu.call("requestAdapter", &[opts]);
+        let prom =
+            Promise::<Value>::from_js(prom_val).map_err(|e| GpuError::NoAdapter(e.message()))?;
+        let adapter = prom.wait().map_err(|e| GpuError::NoAdapter(e.message()))?;
+        if adapter.type_of() != Type::Object {
+            return Err(GpuError::NoAdapter(
+                "navigator.gpu.requestAdapter() resolved to null".to_string(),
+            ));
+        }
+        Ok(HalAdapter {
+            adapter: Some(adapter),
+            info: AdapterInfo {
+                name: "Browser WebGPU".to_string(),
+                vendor: 0,
+                device: 0,
+                device_type: DeviceType::Other,
+                backend: Backend::BrowserWebGpu,
+            },
+        })
+    }
+
+    pub(crate) fn create_surface(&self, target: SurfaceTarget) -> GpuResult<HalSurface> {
+        match target {
+            SurfaceTarget::WebCanvas(_) => {
+                let doc = global().get("document");
+                let canvas = doc.call("querySelector", &[Value::from("canvas")]);
+                if canvas.type_of() != Type::Object {
+                    return Err(GpuError::SurfaceError(
+                        "no <canvas> element found in document".to_string(),
+                    ));
+                }
+                let ctx = canvas.call("getContext", &[Value::from("webgpu")]);
+                if ctx.type_of() != Type::Object {
+                    return Err(GpuError::SurfaceError(
+                        "canvas.getContext('webgpu') returned null".to_string(),
+                    ));
+                }
+                Ok(HalSurface { ctx })
+            }
+            _ => Err(GpuError::Unsupported(
+                "WebGPU backend requires SurfaceTarget::WebCanvas".to_string(),
+            )),
+        }
+    }
+}
+
+impl HalAdapter {
+    pub(crate) fn get_info(&self) -> AdapterInfo {
+        self.info.clone()
+    }
+
+    pub(crate) fn limits(&self) -> Limits {
+        Limits::default()
+    }
+
+    pub(crate) fn features(&self) -> Features {
+        Features::TIMESTAMP_QUERY | Features::SUBGROUPS
+    }
+
+    pub(crate) fn request_device(&self, _desc: &DeviceDescriptor) -> GpuResult<HalDevice> {
+        if let Some(ref adapter) = self.adapter {
+            let prom_val = adapter.call("requestDevice", &[]);
+            let prom = Promise::<Value>::from_js(prom_val)
+                .map_err(|e| GpuError::DeviceError(e.message()))?;
+            let dev = prom
+                .wait()
+                .map_err(|e| GpuError::DeviceError(e.message()))?;
+            if dev.type_of() == Type::Object {
+                let queue = dev.get("queue");
+                return Ok(HalDevice { device: dev, queue });
+            }
+        }
+        let dev = global().get("__fero_webgpu_device");
+        if dev.type_of() != Type::Object {
+            return Err(GpuError::DeviceError(
+                "GPUAdapter.requestDevice() failed and globalThis.__fero_webgpu_device is unset"
+                    .to_string(),
+            ));
+        }
+        let queue = dev.get("queue");
+        Ok(HalDevice { device: dev, queue })
+    }
+}
+
+impl HalDevice {
+    pub(crate) fn create_buffer(&self, desc: &BufferDescriptor) -> GpuResult<HalBuffer> {
+        let obj = js_obj();
+        obj.set("size", desc.size as f64);
+        obj.set("usage", to_webgpu_buffer_usage(desc.usage) as f64);
+        obj.set("mappedAtCreation", desc.mapped_at_creation);
+        let buffer = self.device.call("createBuffer", &[obj]);
+        Ok(HalBuffer {
+            buffer,
+            size: desc.size,
+        })
+    }
+
+    pub(crate) fn create_buffer_with_data(
+        &self,
+        desc: &BufferDescriptor,
+        data: &[u8],
+    ) -> GpuResult<HalBuffer> {
+        let mut d = desc.clone();
+        d.usage |= BufferUsages::COPY_DST;
+        d.mapped_at_creation = false;
+        let buf = self.create_buffer(&d)?;
+        self.write_buffer(&buf, 0, data)?;
+        Ok(buf)
+    }
+
+    pub(crate) fn create_texture(&self, desc: &TextureDescriptor) -> GpuResult<HalTexture> {
+        let obj = js_obj();
+        let sz = js_obj();
+        sz.set("width", desc.size.width as f64);
+        sz.set("height", desc.size.height as f64);
+        sz.set("depthOrArrayLayers", desc.size.depth_or_array_layers as f64);
+        obj.set("size", sz);
+        obj.set("format", to_webgpu_format(desc.format));
+        obj.set("usage", to_webgpu_texture_usage(desc.usage) as f64);
+        obj.set("mipLevelCount", desc.mip_level_count.max(1) as f64);
+        obj.set("sampleCount", desc.sample_count.max(1) as f64);
+        let texture = self.device.call("createTexture", &[obj]);
+        Ok(HalTexture {
+            texture,
+            format: desc.format,
+        })
+    }
+
+    pub(crate) fn create_sampler(&self, desc: &SamplerDescriptor) -> GpuResult<HalSampler> {
+        let obj = js_obj();
+        obj.set("addressModeU", to_webgpu_address(desc.address_mode_u));
+        obj.set("addressModeV", to_webgpu_address(desc.address_mode_v));
+        obj.set("addressModeW", to_webgpu_address(desc.address_mode_w));
+        obj.set("magFilter", to_webgpu_filter(desc.mag_filter));
+        obj.set("minFilter", to_webgpu_filter(desc.min_filter));
+        obj.set("mipmapFilter", to_webgpu_filter(desc.mipmap_filter));
+        obj.set("lodMinClamp", desc.lod_min_clamp as f64);
+        obj.set("lodMaxClamp", desc.lod_max_clamp as f64);
+        obj.set("maxAnisotropy", desc.anisotropy_clamp.max(1) as f64);
+        if let Some(cmp) = desc.compare {
+            obj.set("compare", to_webgpu_compare(cmp));
+        }
+        let sampler = self.device.call("createSampler", &[obj]);
+        Ok(HalSampler { sampler })
+    }
+
+    pub(crate) fn create_query_set(&self, desc: &QuerySetDescriptor) -> GpuResult<HalQuerySet> {
+        if desc.count == 0 {
+            return Err(GpuError::Validation(
+                "query set count must be at least 1".to_string(),
+            ));
+        }
+        let obj = js_obj();
+        obj.set(
+            "type",
+            match desc.ty {
+                QueryType::Occlusion => "occlusion",
+                QueryType::Timestamp => "timestamp",
+            },
+        );
+        obj.set("count", desc.count as f64);
+        let query_set = self.device.call("createQuerySet", &[obj]);
+        Ok(HalQuerySet { query_set })
+    }
+
+    pub(crate) fn create_blas(&self, _desc: &BlasDescriptor) -> GpuResult<HalBlas> {
+        Err(GpuError::Unsupported(
+            "WebGPU does not expose hardware ray tracing acceleration structures".to_string(),
+        ))
+    }
+
+    pub(crate) fn create_tlas(&self, _desc: &TlasDescriptor) -> GpuResult<HalTlas> {
+        Err(GpuError::Unsupported(
+            "WebGPU does not expose hardware ray tracing acceleration structures".to_string(),
+        ))
+    }
+
+    pub(crate) fn create_shader_module(
+        &self,
+        _label: Option<&str>,
+        source: &ShaderSource,
+    ) -> GpuResult<HalShaderModule> {
+        match source {
+            ShaderSource::Wgsl(code) => {
+                let obj = js_obj();
+                obj.set("code", *code);
+                let module = self.device.call("createShaderModule", &[obj]);
+                Ok(HalShaderModule { module })
+            }
+            _ => Err(GpuError::Unsupported(
+                "WebGPU backend requires ShaderSource::Wgsl".to_string(),
+            )),
+        }
+    }
+
+    pub(crate) fn create_render_pipeline(
+        &self,
+        desc: &RenderPipelineDescriptor,
+    ) -> GpuResult<HalRenderPipeline> {
+        let rpd = js_obj();
+        rpd.set("layout", "auto");
+
+        // Vertex state
+        let vs = js_obj();
+        vs.set("module", desc.vertex.module.inner.module.clone());
+        vs.set("entryPoint", desc.vertex.entry_point);
+        let bufs = js_arr();
+        for vb in desc.vertex.buffers.iter() {
+            let b = js_obj();
+            b.set("arrayStride", vb.array_stride as f64);
+            b.set(
+                "stepMode",
+                match vb.step_mode {
+                    VertexStepMode::Vertex => "vertex",
+                    VertexStepMode::Instance => "instance",
+                },
+            );
+            let attrs = js_arr();
+            for a in vb.attributes.iter() {
+                let ao = js_obj();
+                ao.set("format", to_webgpu_vertex_format(a.format));
+                ao.set("offset", a.offset as f64);
+                ao.set("shaderLocation", a.shader_location as f64);
+                let _ = attrs.call("push", &[ao]);
+            }
+            b.set("attributes", attrs);
+            let _ = bufs.call("push", &[b]);
+        }
+        vs.set("buffers", bufs);
+        rpd.set("vertex", vs);
+
+        // Primitive state
+        let prim = js_obj();
+        prim.set("topology", to_webgpu_topology(desc.primitive.topology));
+        prim.set(
+            "frontFace",
+            match desc.primitive.front_face {
+                FrontFace::Ccw => "ccw",
+                FrontFace::Cw => "cw",
+            },
+        );
+        prim.set(
+            "cullMode",
+            match desc.primitive.cull_mode {
+                None => "none",
+                Some(Face::Front) => "front",
+                Some(Face::Back) => "back",
+            },
+        );
+        rpd.set("primitive", prim);
+
+        // Depth-stencil state
+        if let Some(ds) = desc.depth_stencil {
+            let dso = js_obj();
+            dso.set("format", to_webgpu_format(ds.format));
+            dso.set("depthWriteEnabled", ds.depth_write_enabled);
+            dso.set("depthCompare", to_webgpu_compare(ds.depth_compare));
+            if ds.stencil.is_enabled() {
+                let mk_face = |f: crate::types::StencilFaceState| -> Value {
+                    let fo = js_obj();
+                    fo.set("compare", to_webgpu_compare(f.compare));
+                    fo.set("failOp", to_webgpu_stencil_op(f.fail_op));
+                    fo.set("depthFailOp", to_webgpu_stencil_op(f.depth_fail_op));
+                    fo.set("passOp", to_webgpu_stencil_op(f.pass_op));
+                    fo
+                };
+                dso.set("stencilFront", mk_face(ds.stencil.front));
+                dso.set("stencilBack", mk_face(ds.stencil.back));
+                dso.set("stencilReadMask", ds.stencil.read_mask as f64);
+                dso.set("stencilWriteMask", ds.stencil.write_mask as f64);
+            }
+            rpd.set("depthStencil", dso);
+        }
+
+        // Multisample state
+        let ms = js_obj();
+        ms.set("count", desc.multisample.count.max(1) as f64);
+        rpd.set("multisample", ms);
+
+        // Fragment state
+        if let Some(ref frag) = desc.fragment {
+            let fs = js_obj();
+            fs.set("module", frag.module.inner.module.clone());
+            fs.set("entryPoint", frag.entry_point);
+            let targets = js_arr();
+            for t in frag.targets.iter() {
+                let to = js_obj();
+                to.set("format", to_webgpu_format(t.format));
+                to.set("writeMask", t.write_mask.bits() as f64);
+                if let Some(b) = t.blend {
+                    let bo = js_obj();
+                    let co = js_obj();
+                    co.set("srcFactor", to_webgpu_blend_factor(b.color.src_factor));
+                    co.set("dstFactor", to_webgpu_blend_factor(b.color.dst_factor));
+                    co.set("operation", to_webgpu_blend_op(b.color.operation));
+                    let ao = js_obj();
+                    ao.set("srcFactor", to_webgpu_blend_factor(b.alpha.src_factor));
+                    ao.set("dstFactor", to_webgpu_blend_factor(b.alpha.dst_factor));
+                    ao.set("operation", to_webgpu_blend_op(b.alpha.operation));
+                    bo.set("color", co);
+                    bo.set("alpha", ao);
+                    to.set("blend", bo);
+                }
+                let _ = targets.call("push", &[to]);
+            }
+            fs.set("targets", targets);
+            rpd.set("fragment", fs);
+        }
+
+        let pipeline = self.device.call("createRenderPipeline", &[rpd]);
+        Ok(HalRenderPipeline { pipeline })
+    }
+
+    pub(crate) fn create_compute_pipeline(
+        &self,
+        desc: &ComputePipelineDescriptor,
+    ) -> GpuResult<HalComputePipeline> {
+        let cpd = js_obj();
+        cpd.set("layout", "auto");
+        let comp = js_obj();
+        comp.set("module", desc.module.inner.module.clone());
+        comp.set("entryPoint", desc.entry_point);
+        cpd.set("compute", comp);
+        let pipeline = self.device.call("createComputePipeline", &[cpd]);
+        Ok(HalComputePipeline { pipeline })
+    }
+
+    pub(crate) fn write_buffer(
+        &self,
+        buffer: &HalBuffer,
+        offset: u64,
+        data: &[u8],
+    ) -> GpuResult<()> {
+        if offset + data.len() as u64 > buffer.size {
+            return Err(GpuError::Validation(
+                "write_buffer out of bounds".to_string(),
+            ));
+        }
+        let arr = global()
+            .get("Uint8Array")
+            .new(&[Value::from(data.len() as f64)]);
+        let _ = copy_bytes_to_js(&arr, data);
+        let _ = self.queue.call(
+            "writeBuffer",
+            &[buffer.buffer.clone(), Value::from(offset as f64), arr],
+        );
+        Ok(())
+    }
+
+    pub(crate) fn write_texture(
+        &self,
+        dst: &HalTexture,
+        mip_level: u32,
+        origin: Origin3d,
+        data: &[u8],
+        layout: TexelCopyBufferLayout,
+        size: Extent3d,
+    ) -> GpuResult<()> {
+        let dst_obj = js_obj();
+        dst_obj.set("texture", dst.texture.clone());
+        dst_obj.set("mipLevel", mip_level as f64);
+        let orig = js_obj();
+        orig.set("x", origin.x as f64);
+        orig.set("y", origin.y as f64);
+        orig.set("z", origin.z as f64);
+        dst_obj.set("origin", orig);
+
+        let arr = global()
+            .get("Uint8Array")
+            .new(&[Value::from(data.len() as f64)]);
+        let _ = copy_bytes_to_js(&arr, data);
+
+        let lay = js_obj();
+        lay.set("offset", layout.offset as f64);
+        if let Some(bpr) = layout.bytes_per_row {
+            lay.set("bytesPerRow", bpr as f64);
+        }
+        if let Some(rpi) = layout.rows_per_image {
+            lay.set("rowsPerImage", rpi as f64);
+        }
+
+        let sz = js_obj();
+        sz.set("width", size.width as f64);
+        sz.set("height", size.height as f64);
+        sz.set("depthOrArrayLayers", size.depth_or_array_layers as f64);
+
+        let _ = self.queue.call("writeTexture", &[dst_obj, arr, lay, sz]);
+        Ok(())
+    }
+
+    pub(crate) fn read_buffer_blocking(
+        &self,
+        buffer: &HalBuffer,
+        offset: u64,
+        size: u64,
+    ) -> GpuResult<Vec<u8>> {
+        if offset + size > buffer.size {
+            return Err(GpuError::Validation(
+                "read_buffer_blocking out of bounds".to_string(),
+            ));
+        }
+        if size == 0 {
+            return Ok(Vec::new());
+        }
+        // GPUMapMode.READ = 0x0001
+        let map_prom = buffer.buffer.call(
+            "mapAsync",
+            &[
+                Value::from(1.0),
+                Value::from(offset as f64),
+                Value::from(size as f64),
+            ],
+        );
+        let prom =
+            Promise::<Value>::from_js(map_prom).map_err(|e| GpuError::DeviceError(e.message()))?;
+        let _ = prom
+            .wait()
+            .map_err(|e| GpuError::DeviceError(e.message()))?;
+        let range = buffer.buffer.call(
+            "getMappedRange",
+            &[Value::from(offset as f64), Value::from(size as f64)],
+        );
+        let u8view = global().get("Uint8Array").new(&[range]);
+        let mut out = vec![0u8; size as usize];
+        let _ = copy_bytes_to_fero(&mut out, &u8view);
+        let _ = buffer.buffer.call("unmap", &[]);
+        Ok(out)
+    }
+
+    fn bind_webgpu_group(
+        &self,
+        pass: &Value,
+        pipeline: &Value,
+        group: u32,
+        entries: &[BoundEntry],
+        dynamic_offsets: &[u32],
+    ) {
+        let layout = pipeline.call("getBindGroupLayout", &[Value::from(group as f64)]);
+        let bg_entries = js_arr();
+        for e in entries.iter() {
+            let eo = js_obj();
+            eo.set("binding", e.binding as f64);
+            match &e.resource {
+                BoundResource::Buffer {
+                    buffer,
+                    offset,
+                    size,
+                } => {
+                    let res = js_obj();
+                    res.set("buffer", buffer.buffer.clone());
+                    res.set("offset", *offset as f64);
+                    if let Some(sz) = size {
+                        res.set("size", *sz as f64);
+                    }
+                    eo.set("resource", res);
+                }
+                BoundResource::TextureView(tv) => {
+                    eo.set("resource", tv.view.clone());
+                }
+                BoundResource::Sampler(s) => {
+                    eo.set("resource", s.sampler.clone());
+                }
+                BoundResource::TextureViewArray(views) => {
+                    if let Some(first) = views.first() {
+                        eo.set("resource", first.view.clone());
+                    }
+                }
+                BoundResource::BufferArray(bufs) => {
+                    if let Some(first) = bufs.first() {
+                        let res = js_obj();
+                        res.set("buffer", first.buffer.clone());
+                        res.set("offset", 0.0);
+                        eo.set("resource", res);
+                    }
+                }
+                BoundResource::AccelerationStructure(_) => {}
+            }
+            let _ = bg_entries.call("push", &[eo]);
+        }
+        let desc = js_obj();
+        desc.set("layout", layout);
+        desc.set("entries", bg_entries);
+        let bg = self.device.call("createBindGroup", &[desc]);
+        if dynamic_offsets.is_empty() {
+            let _ = pass.call("setBindGroup", &[Value::from(group as f64), bg]);
+        } else {
+            let offs = js_arr();
+            for &o in dynamic_offsets.iter() {
+                let _ = offs.call("push", &[Value::from(o as f64)]);
+            }
+            let _ = pass.call("setBindGroup", &[Value::from(group as f64), bg, offs]);
+        }
+    }
+
+    pub(crate) fn submit(&self, command_buffers: &[Vec<RecordedCommand>]) -> GpuResult<()> {
+        let enc = self.device.call("createCommandEncoder", &[]);
+        for batch in command_buffers.iter() {
+            for cmd in batch.iter() {
+                match cmd {
+                    RecordedCommand::CopyBufferToBuffer {
+                        src,
+                        src_offset,
+                        dst,
+                        dst_offset,
+                        size,
+                    } => {
+                        let _ = enc.call(
+                            "copyBufferToBuffer",
+                            &[
+                                src.buffer.clone(),
+                                Value::from(*src_offset as f64),
+                                dst.buffer.clone(),
+                                Value::from(*dst_offset as f64),
+                                Value::from(*size as f64),
+                            ],
+                        );
+                    }
+                    RecordedCommand::CopyBufferToTexture {
+                        src,
+                        src_layout,
+                        dst,
+                        dst_mip,
+                        dst_origin,
+                        size,
+                    } => {
+                        let s = js_obj();
+                        s.set("buffer", src.buffer.clone());
+                        s.set("offset", src_layout.offset as f64);
+                        if let Some(bpr) = src_layout.bytes_per_row {
+                            s.set("bytesPerRow", bpr as f64);
+                        }
+                        if let Some(rpi) = src_layout.rows_per_image {
+                            s.set("rowsPerImage", rpi as f64);
+                        }
+                        let d = js_obj();
+                        d.set("texture", dst.texture.clone());
+                        d.set("mipLevel", *dst_mip as f64);
+                        let orig = js_obj();
+                        orig.set("x", dst_origin.x as f64);
+                        orig.set("y", dst_origin.y as f64);
+                        orig.set("z", dst_origin.z as f64);
+                        d.set("origin", orig);
+                        let sz = js_obj();
+                        sz.set("width", size.width as f64);
+                        sz.set("height", size.height as f64);
+                        sz.set("depthOrArrayLayers", size.depth_or_array_layers as f64);
+                        let _ = enc.call("copyBufferToTexture", &[s, d, sz]);
+                    }
+                    RecordedCommand::CopyTextureToBuffer {
+                        src,
+                        src_mip,
+                        src_origin,
+                        dst,
+                        dst_layout,
+                        size,
+                    } => {
+                        let s = js_obj();
+                        s.set("texture", src.texture.clone());
+                        s.set("mipLevel", *src_mip as f64);
+                        let orig = js_obj();
+                        orig.set("x", src_origin.x as f64);
+                        orig.set("y", src_origin.y as f64);
+                        orig.set("z", src_origin.z as f64);
+                        s.set("origin", orig);
+                        let d = js_obj();
+                        d.set("buffer", dst.buffer.clone());
+                        d.set("offset", dst_layout.offset as f64);
+                        if let Some(bpr) = dst_layout.bytes_per_row {
+                            d.set("bytesPerRow", bpr as f64);
+                        }
+                        if let Some(rpi) = dst_layout.rows_per_image {
+                            d.set("rowsPerImage", rpi as f64);
+                        }
+                        let sz = js_obj();
+                        sz.set("width", size.width as f64);
+                        sz.set("height", size.height as f64);
+                        sz.set("depthOrArrayLayers", size.depth_or_array_layers as f64);
+                        let _ = enc.call("copyTextureToBuffer", &[s, d, sz]);
+                    }
+                    RecordedCommand::CopyTextureToTexture {
+                        src,
+                        src_mip,
+                        src_origin,
+                        dst,
+                        dst_mip,
+                        dst_origin,
+                        size,
+                    } => {
+                        let s = js_obj();
+                        s.set("texture", src.texture.clone());
+                        s.set("mipLevel", *src_mip as f64);
+                        let so = js_obj();
+                        so.set("x", src_origin.x as f64);
+                        so.set("y", src_origin.y as f64);
+                        so.set("z", src_origin.z as f64);
+                        s.set("origin", so);
+                        let d = js_obj();
+                        d.set("texture", dst.texture.clone());
+                        d.set("mipLevel", *dst_mip as f64);
+                        let do_ = js_obj();
+                        do_.set("x", dst_origin.x as f64);
+                        do_.set("y", dst_origin.y as f64);
+                        do_.set("z", dst_origin.z as f64);
+                        d.set("origin", do_);
+                        let sz = js_obj();
+                        sz.set("width", size.width as f64);
+                        sz.set("height", size.height as f64);
+                        sz.set("depthOrArrayLayers", size.depth_or_array_layers as f64);
+                        let _ = enc.call("copyTextureToTexture", &[s, d, sz]);
+                    }
+                    RecordedCommand::ComputePass { commands } => {
+                        let pass = enc.call("beginComputePass", &[]);
+                        let mut cur_pipe: Option<Value> = None;
+                        for c in commands.iter() {
+                            match c {
+                                ComputeCmd::SetPipeline(p) => {
+                                    let _ = pass.call("setPipeline", &[p.pipeline.clone()]);
+                                    cur_pipe = Some(p.pipeline.clone());
+                                }
+                                ComputeCmd::SetBindGroup {
+                                    group,
+                                    entries,
+                                    dynamic_offsets,
+                                } => {
+                                    if let Some(ref p) = cur_pipe {
+                                        self.bind_webgpu_group(
+                                            &pass,
+                                            p,
+                                            *group,
+                                            entries,
+                                            dynamic_offsets,
+                                        );
+                                    }
+                                }
+                                ComputeCmd::DispatchWorkgroups { x, y, z } => {
+                                    let _ = pass.call(
+                                        "dispatchWorkgroups",
+                                        &[
+                                            Value::from(*x as f64),
+                                            Value::from(*y as f64),
+                                            Value::from(*z as f64),
+                                        ],
+                                    );
+                                }
+                                ComputeCmd::DispatchWorkgroupsIndirect {
+                                    indirect_buffer,
+                                    indirect_offset,
+                                } => {
+                                    let _ = pass.call(
+                                        "dispatchWorkgroupsIndirect",
+                                        &[
+                                            indirect_buffer.buffer.clone(),
+                                            Value::from(*indirect_offset as f64),
+                                        ],
+                                    );
+                                }
+                            }
+                        }
+                        let _ = pass.call("end", &[]);
+                    }
+                    RecordedCommand::RenderPass {
+                        color_attachments,
+                        depth_stencil_attachment,
+                        commands,
+                    } => {
+                        let rpd = js_obj();
+                        for rc in commands.iter() {
+                            if let RenderCmd::BeginOcclusionQuery { query_set, .. } = rc {
+                                rpd.set("occlusionQuerySet", query_set.query_set.clone());
+                                break;
+                            }
+                        }
+                        let atts = js_arr();
+                        for a in color_attachments.iter() {
+                            let ca = js_obj();
+                            ca.set("view", a.view.view.clone());
+                            if let Some(ref rt) = a.resolve_target {
+                                ca.set("resolveTarget", rt.view.clone());
+                            }
+                            match a.load_op {
+                                LoadOp::Clear(Color { r, g, b, a }) => {
+                                    ca.set("loadOp", "clear");
+                                    let cv = js_obj();
+                                    cv.set("r", r);
+                                    cv.set("g", g);
+                                    cv.set("b", b);
+                                    cv.set("a", a);
+                                    ca.set("clearValue", cv);
+                                }
+                                LoadOp::Load => ca.set("loadOp", "load"),
+                            }
+                            ca.set(
+                                "storeOp",
+                                match a.store_op {
+                                    StoreOp::Store => "store",
+                                    StoreOp::Discard => "discard",
+                                },
+                            );
+                            let _ = atts.call("push", &[ca]);
+                        }
+                        rpd.set("colorAttachments", atts);
+                        if let Some(ref ds) = *depth_stencil_attachment {
+                            let dso = js_obj();
+                            dso.set("view", ds.view.view.clone());
+                            if let Some(op) = ds.depth_load_op {
+                                match op {
+                                    LoadOp::Clear(v) => {
+                                        dso.set("depthLoadOp", "clear");
+                                        dso.set("depthClearValue", v as f64);
+                                    }
+                                    LoadOp::Load => dso.set("depthLoadOp", "load"),
+                                }
+                            }
+                            if let Some(sop) = ds.depth_store_op {
+                                dso.set(
+                                    "depthStoreOp",
+                                    match sop {
+                                        StoreOp::Store => "store",
+                                        StoreOp::Discard => "discard",
+                                    },
+                                );
+                            }
+                            if let Some(op) = ds.stencil_load_op {
+                                match op {
+                                    LoadOp::Clear(v) => {
+                                        dso.set("stencilLoadOp", "clear");
+                                        dso.set("stencilClearValue", v as f64);
+                                    }
+                                    LoadOp::Load => dso.set("stencilLoadOp", "load"),
+                                }
+                            }
+                            if let Some(sop) = ds.stencil_store_op {
+                                dso.set(
+                                    "stencilStoreOp",
+                                    match sop {
+                                        StoreOp::Store => "store",
+                                        StoreOp::Discard => "discard",
+                                    },
+                                );
+                            }
+                            rpd.set("depthStencilAttachment", dso);
+                        }
+
+                        let pass = enc.call("beginRenderPass", &[rpd]);
+                        let mut cur_pipe: Option<Value> = None;
+                        for rc in commands.iter() {
+                            match rc {
+                                RenderCmd::SetPipeline(p) => {
+                                    let _ = pass.call("setPipeline", &[p.pipeline.clone()]);
+                                    cur_pipe = Some(p.pipeline.clone());
+                                }
+                                RenderCmd::SetBindGroup {
+                                    group,
+                                    entries,
+                                    dynamic_offsets,
+                                } => {
+                                    if let Some(ref p) = cur_pipe {
+                                        self.bind_webgpu_group(
+                                            &pass,
+                                            p,
+                                            *group,
+                                            entries,
+                                            dynamic_offsets,
+                                        );
+                                    }
+                                }
+                                RenderCmd::SetVertexBuffer {
+                                    slot,
+                                    buffer,
+                                    offset,
+                                } => {
+                                    let _ = pass.call(
+                                        "setVertexBuffer",
+                                        &[
+                                            Value::from(*slot as f64),
+                                            buffer.buffer.clone(),
+                                            Value::from(*offset as f64),
+                                        ],
+                                    );
+                                }
+                                RenderCmd::SetIndexBuffer {
+                                    buffer,
+                                    format,
+                                    offset,
+                                } => {
+                                    let fmt_str = match format {
+                                        IndexFormat::Uint16 => "uint16",
+                                        IndexFormat::Uint32 => "uint32",
+                                    };
+                                    let _ = pass.call(
+                                        "setIndexBuffer",
+                                        &[
+                                            buffer.buffer.clone(),
+                                            Value::from(fmt_str),
+                                            Value::from(*offset as f64),
+                                        ],
+                                    );
+                                }
+                                RenderCmd::SetViewport {
+                                    x,
+                                    y,
+                                    width,
+                                    height,
+                                    min_depth,
+                                    max_depth,
+                                } => {
+                                    let _ = pass.call(
+                                        "setViewport",
+                                        &[
+                                            Value::from(*x as f64),
+                                            Value::from(*y as f64),
+                                            Value::from(*width as f64),
+                                            Value::from(*height as f64),
+                                            Value::from(*min_depth as f64),
+                                            Value::from(*max_depth as f64),
+                                        ],
+                                    );
+                                }
+                                RenderCmd::SetScissorRect {
+                                    x,
+                                    y,
+                                    width,
+                                    height,
+                                } => {
+                                    let _ = pass.call(
+                                        "setScissorRect",
+                                        &[
+                                            Value::from(*x as f64),
+                                            Value::from(*y as f64),
+                                            Value::from(*width as f64),
+                                            Value::from(*height as f64),
+                                        ],
+                                    );
+                                }
+                                RenderCmd::SetStencilReference(ref_val) => {
+                                    let _ = pass.call(
+                                        "setStencilReference",
+                                        &[Value::from(*ref_val as f64)],
+                                    );
+                                }
+                                RenderCmd::SetBlendConstant(c) => {
+                                    let co = js_obj();
+                                    co.set("r", c.r);
+                                    co.set("g", c.g);
+                                    co.set("b", c.b);
+                                    co.set("a", c.a);
+                                    let _ = pass.call("setBlendConstant", &[co]);
+                                }
+                                RenderCmd::BeginOcclusionQuery { query_index, .. } => {
+                                    let _ = pass.call(
+                                        "beginOcclusionQuery",
+                                        &[Value::from(*query_index as f64)],
+                                    );
+                                }
+                                RenderCmd::EndOcclusionQuery => {
+                                    let _ = pass.call("endOcclusionQuery", &[]);
+                                }
+                                RenderCmd::Draw {
+                                    vertex_count,
+                                    instance_count,
+                                    first_vertex,
+                                    first_instance,
+                                } => {
+                                    let _ = pass.call(
+                                        "draw",
+                                        &[
+                                            Value::from(*vertex_count as f64),
+                                            Value::from(*instance_count as f64),
+                                            Value::from(*first_vertex as f64),
+                                            Value::from(*first_instance as f64),
+                                        ],
+                                    );
+                                }
+                                RenderCmd::DrawIndexed {
+                                    index_count,
+                                    instance_count,
+                                    first_index,
+                                    base_vertex,
+                                    first_instance,
+                                } => {
+                                    let _ = pass.call(
+                                        "drawIndexed",
+                                        &[
+                                            Value::from(*index_count as f64),
+                                            Value::from(*instance_count as f64),
+                                            Value::from(*first_index as f64),
+                                            Value::from(*base_vertex as f64),
+                                            Value::from(*first_instance as f64),
+                                        ],
+                                    );
+                                }
+                                RenderCmd::DrawIndirect {
+                                    indirect_buffer,
+                                    indirect_offset,
+                                } => {
+                                    let _ = pass.call(
+                                        "drawIndirect",
+                                        &[
+                                            indirect_buffer.buffer.clone(),
+                                            Value::from(*indirect_offset as f64),
+                                        ],
+                                    );
+                                }
+                                RenderCmd::DrawIndexedIndirect {
+                                    indirect_buffer,
+                                    indirect_offset,
+                                } => {
+                                    let _ = pass.call(
+                                        "drawIndexedIndirect",
+                                        &[
+                                            indirect_buffer.buffer.clone(),
+                                            Value::from(*indirect_offset as f64),
+                                        ],
+                                    );
+                                }
+                            }
+                        }
+                        let _ = pass.call("end", &[]);
+                    }
+                    RecordedCommand::WriteTimestamp {
+                        query_set,
+                        query_index,
+                    } => {
+                        let _ = enc.call(
+                            "writeTimestamp",
+                            &[
+                                query_set.query_set.clone(),
+                                Value::from(*query_index as f64),
+                            ],
+                        );
+                    }
+                    RecordedCommand::ResolveQuerySet {
+                        query_set,
+                        first_query,
+                        query_count,
+                        destination,
+                        destination_offset,
+                    } => {
+                        let _ = enc.call(
+                            "resolveQuerySet",
+                            &[
+                                query_set.query_set.clone(),
+                                Value::from(*first_query as f64),
+                                Value::from(*query_count as f64),
+                                destination.buffer.clone(),
+                                Value::from(*destination_offset as f64),
+                            ],
+                        );
+                    }
+                    RecordedCommand::BuildAccelerationStructures { .. } => {}
+                }
+            }
+        }
+        let cb = enc.call("finish", &[]);
+        let arr = js_arr();
+        let _ = arr.call("push", &[cb]);
+        let _ = self.queue.call("submit", &[arr]);
+        Ok(())
+    }
+
+    pub(crate) fn poll_wait(&self) {
+        let prom_val = self.queue.call("onSubmittedWorkDone", &[]);
+        if let Ok(p) = Promise::<Value>::from_js(prom_val) {
+            let _ = p.wait();
+        }
+    }
+}
+
+impl HalBuffer {
+    pub(crate) fn write_mapped(&self, offset: u64, data: &[u8]) -> GpuResult<()> {
+        if offset + data.len() as u64 > self.size {
+            return Err(GpuError::Validation(
+                "write_mapped out of bounds".to_string(),
+            ));
+        }
+        if data.is_empty() {
+            return Ok(());
+        }
+        let range = self.buffer.call(
+            "getMappedRange",
+            &[Value::from(offset as f64), Value::from(data.len() as f64)],
+        );
+        let u8view = global().get("Uint8Array").new(&[range]);
+        let _ = copy_bytes_to_js(&u8view, data);
+        Ok(())
+    }
+}
+
+impl HalTexture {
+    pub(crate) fn create_view(&self, desc: &TextureViewDescriptor) -> GpuResult<HalTextureView> {
+        let obj = js_obj();
+        obj.set(
+            "format",
+            to_webgpu_format(desc.format.unwrap_or(self.format)),
+        );
+        let view = self.texture.call("createView", &[obj]);
+        Ok(HalTextureView { view })
+    }
+}
+
+impl HalSurface {
+    pub(crate) fn get_capabilities(&self, _adapter: &HalAdapter) -> SurfaceCapabilities {
+        SurfaceCapabilities {
+            formats: vec![TextureFormat::Bgra8Unorm, TextureFormat::Rgba8Unorm],
+            present_modes: vec![PresentMode::Fifo],
+            alpha_modes: vec![
+                CompositeAlphaMode::Opaque,
+                CompositeAlphaMode::PreMultiplied,
+            ],
+        }
+    }
+
+    pub(crate) fn configure(
+        &mut self,
+        device: &HalDevice,
+        config: &SurfaceConfiguration,
+    ) -> GpuResult<()> {
+        let obj = js_obj();
+        obj.set("device", device.device.clone());
+        obj.set("format", to_webgpu_format(config.format));
+        obj.set("usage", to_webgpu_texture_usage(config.usage) as f64);
+        let _ = self.ctx.call("configure", &[obj]);
+        Ok(())
+    }
+
+    pub(crate) fn get_current_texture(&self) -> GpuResult<HalSurfaceTexture> {
+        let texture = self.ctx.call("getCurrentTexture", &[]);
+        Ok(HalSurfaceTexture { texture })
+    }
+}
+
+impl HalSurfaceTexture {
+    pub(crate) fn create_view(&self, _format: TextureFormat) -> HalTextureView {
+        let view = self.texture.call("createView", &[]);
+        HalTextureView { view }
+    }
+
+    pub(crate) fn present(self) -> GpuResult<()> {
+        Ok(())
+    }
+}

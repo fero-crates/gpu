@@ -1,0 +1,200 @@
+use std::bench::{Bencher, black_box};
+
+use gpu::{
+    Backends, BufferDescriptor, BufferInitDescriptor, BufferUsages, CommandEncoderDescriptor,
+    DeviceDescriptor, Instance, RequestAdapterOptions,
+};
+#[cfg(target_os = "macos")]
+use gpu::{
+    BindGroupDescriptor, BindGroupEntry, BindGroupLayoutDescriptor, BindGroupLayoutEntry,
+    BindingResource, BindingType, BufferBindingType, ComputePipelineDescriptor,
+    ShaderModuleDescriptor, ShaderSource, ShaderStages,
+};
+
+#[bench]
+fn gpu_buffer_copy_64k(b: &mut Bencher) {
+    let instance = Instance::new(Backends::PRIMARY);
+    let adapter = match instance.request_adapter(&RequestAdapterOptions::default()) {
+        Ok(a) => a,
+        Err(_) => return,
+    };
+    let (device, queue) = adapter
+        .request_device(&DeviceDescriptor::default())
+        .unwrap();
+    let size = 64 * 1024u64;
+    let payload = vec![0x5au8; size as usize];
+    let src = device
+        .create_buffer_init(&BufferInitDescriptor {
+            label: None,
+            contents: &payload,
+            usage: BufferUsages::COPY_SRC,
+        })
+        .unwrap();
+    let dst = device
+        .create_buffer(&BufferDescriptor {
+            label: None,
+            size,
+            usage: BufferUsages::COPY_DST | BufferUsages::MAP_READ,
+            mapped_at_creation: false,
+        })
+        .unwrap();
+
+    b.set_bytes(size);
+    b.iter(|| {
+        let mut enc = device.create_command_encoder(&CommandEncoderDescriptor::default());
+        enc.copy_buffer_to_buffer(&src, 0, &dst, 0, size);
+        queue.submit(vec![enc.finish()]).unwrap();
+        device.poll_wait();
+        black_box(dst.size())
+    });
+}
+
+#[cfg(target_os = "macos")]
+#[bench]
+fn metal_compute_65536_floats(b: &mut Bencher) {
+    let instance = Instance::new(Backends::METAL);
+    let adapter = instance
+        .request_adapter(&RequestAdapterOptions::default())
+        .unwrap();
+    let (device, queue) = adapter
+        .request_device(&DeviceDescriptor::default())
+        .unwrap();
+
+    let msl = r#"
+#include <metal_stdlib>
+using namespace metal;
+kernel void saxpy(
+    device const float* x [[buffer(0)]],
+    device float* y [[buffer(1)]],
+    uint gid [[thread_position_in_grid]])
+{
+    y[gid] = 2.5f * x[gid] + 1.0f;
+}
+"#;
+    let shader = device
+        .create_shader_module(&ShaderModuleDescriptor {
+            label: None,
+            source: ShaderSource::Msl(msl),
+        })
+        .unwrap();
+    let bgl = device.create_bind_group_layout(&BindGroupLayoutDescriptor {
+        label: None,
+        entries: &[
+            BindGroupLayoutEntry {
+                binding: 0,
+                visibility: ShaderStages::COMPUTE,
+                ty: BindingType::Buffer {
+                    ty: BufferBindingType::Storage { read_only: true },
+                },
+            },
+            BindGroupLayoutEntry {
+                binding: 1,
+                visibility: ShaderStages::COMPUTE,
+                ty: BindingType::Buffer {
+                    ty: BufferBindingType::Storage { read_only: false },
+                },
+            },
+        ],
+    });
+    let pipeline = device
+        .create_compute_pipeline(&ComputePipelineDescriptor {
+            label: None,
+            layout: None,
+            module: &shader,
+            entry_point: "saxpy",
+            workgroup_size: [256, 1, 1],
+        })
+        .unwrap();
+
+    let n = 65536usize;
+    let bytes = (n * 4) as u64;
+    let x_buf = device
+        .create_buffer(&BufferDescriptor {
+            label: None,
+            size: bytes,
+            usage: BufferUsages::STORAGE | BufferUsages::COPY_DST,
+            mapped_at_creation: true,
+        })
+        .unwrap();
+    let y_buf = device
+        .create_buffer(&BufferDescriptor {
+            label: None,
+            size: bytes,
+            usage: BufferUsages::STORAGE | BufferUsages::MAP_READ,
+            mapped_at_creation: false,
+        })
+        .unwrap();
+    let bg = device
+        .create_bind_group(&BindGroupDescriptor {
+            label: None,
+            layout: &bgl,
+            entries: &[
+                BindGroupEntry {
+                    binding: 0,
+                    resource: BindingResource::Buffer {
+                        buffer: &x_buf,
+                        offset: 0,
+                        size: None,
+                    },
+                },
+                BindGroupEntry {
+                    binding: 1,
+                    resource: BindingResource::Buffer {
+                        buffer: &y_buf,
+                        offset: 0,
+                        size: None,
+                    },
+                },
+            ],
+        })
+        .unwrap();
+
+    b.set_bytes(bytes);
+    b.iter(|| {
+        let mut enc = device.create_command_encoder(&CommandEncoderDescriptor::default());
+        {
+            let mut pass = enc.begin_compute_pass();
+            pass.set_pipeline(&pipeline);
+            pass.set_bind_group(0, &bg);
+            pass.dispatch_workgroups(256, 1, 1);
+        }
+        queue.submit(vec![enc.finish()]).unwrap();
+        device.poll_wait();
+        black_box(y_buf.size())
+    });
+}
+
+#[bench]
+fn wgsl_compile_to_msl_bench(b: &mut Bencher) {
+    let wgsl = r#"
+struct VertexIn {
+    @location(0) pos: vec3<f32>,
+    @location(1) uv: vec2<f32>,
+};
+struct VertexOut {
+    @builtin(position) pos: vec4<f32>,
+    @location(0) uv: vec2<f32>,
+};
+@group(0) @binding(0) var<uniform> mvp: mat4x4<f32>;
+@group(0) @binding(1) var tex: texture_2d<f32>;
+@group(0) @binding(2) var smp: sampler;
+
+@vertex
+fn vs_main(v: VertexIn) -> VertexOut {
+    var out: VertexOut;
+    out.pos = mvp * vec4<f32>(v.pos, 1.0);
+    out.uv = v.uv;
+    return out;
+}
+
+@fragment
+fn fs_main(in: VertexOut) -> @location(0) vec4<f32> {
+    return textureSample(tex, smp, in.uv);
+}
+"#;
+    b.set_bytes(wgsl.len() as u64);
+    b.iter(|| {
+        let msl = gpu::wgsl_to_msl(black_box(wgsl)).unwrap();
+        black_box(msl.len())
+    });
+}

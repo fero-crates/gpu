@@ -1,0 +1,3651 @@
+#[cfg(target_os = "macos")]
+use gpu::{
+    AccelerationStructureFlags, AccelerationStructureGeometryFlags, AddressMode, BlasDescriptor,
+    BlasTriangleGeometry, BlasTriangleGeometrySizeDescriptor, Features, FilterMode, IndexFormat,
+    SamplerBindingType, SamplerDescriptor, StorageTextureAccess, TextureSampleType,
+    TextureViewDimension, TlasDescriptor, TlasInstance,
+};
+use gpu::{
+    Backends, BindGroupDescriptor, BindGroupEntry, BindGroupLayoutDescriptor, BindGroupLayoutEntry,
+    BindingResource, BindingType, BlendComponent, BlendFactor, BlendOperation, BlendState,
+    BufferBindingType, BufferDescriptor, BufferInitDescriptor, BufferUsages, Color,
+    ColorTargetState, ColorWrites, CommandEncoderDescriptor, CompareFunction,
+    ComputePipelineDescriptor, DepthStencilState, Device, DeviceDescriptor, Extent3d,
+    FragmentState, GpuError, Instance, LoadOp, MultisampleState, Origin3d,
+    PipelineLayoutDescriptor, PrimitiveState, QuerySetDescriptor, QueryType, Queue,
+    RenderBundleDescriptor, RenderBundleEncoderDescriptor, RenderPassColorAttachment,
+    RenderPassDepthStencilAttachment, RenderPassDescriptor, RenderPipelineDescriptor,
+    RequestAdapterOptions, ShaderModuleDescriptor, ShaderSource, ShaderStages, StencilFaceState,
+    StencilOperation, StencilState, StoreOp, TexelCopyBufferInfo, TexelCopyBufferLayout,
+    TexelCopyTextureInfo, TextureAspect, TextureDescriptor, TextureDimension, TextureFormat,
+    TextureUsages, TextureViewDescriptor, VertexAttribute, VertexBufferLayout, VertexFormat,
+    VertexState, VertexStepMode, wgsl_to_hlsl, wgsl_to_msl, wgsl_to_spirv,
+};
+
+fn f32_slice_to_bytes(vals: &[f32]) -> Vec<u8> {
+    let mut out = Vec::with_capacity(vals.len() * 4);
+    for &v in vals.iter() {
+        out.extend_from_slice(&v.to_le_bytes());
+    }
+    out
+}
+
+fn bytes_to_f32_vec(bytes: &[u8]) -> Vec<f32> {
+    let mut out = Vec::with_capacity(bytes.len() / 4);
+    let mut i = 0;
+    while i + 4 <= bytes.len() {
+        let bits = u32::from_le_bytes([bytes[i], bytes[i + 1], bytes[i + 2], bytes[i + 3]]);
+        out.push(f32::from_bits(bits));
+        i += 4;
+    }
+    out
+}
+
+/// Requests the primary GPU device for cross-platform hardware/software tests.
+///
+/// When `FERO_GPU_REQUIRE_DEVICE` is set in the environment (e.g. CI with Mesa Lavapipe
+/// Vulkan or DX12 WARP), missing adapters fail the test instead of skipping.
+fn try_request_gpu() -> Option<(Device, Queue)> {
+    let instance = Instance::new(Backends::PRIMARY);
+    let require = std::env::var("FERO_GPU_REQUIRE_DEVICE").is_ok();
+    let adapter = match instance.request_adapter(&RequestAdapterOptions::default()) {
+        Ok(a) => a,
+        Err(e) => {
+            if require {
+                panic!(
+                    "FERO_GPU_REQUIRE_DEVICE is set, but request_adapter failed: {}",
+                    e
+                );
+            }
+            return None;
+        }
+    };
+    let info = adapter.get_info();
+    assert!(!info.name.is_empty());
+    match adapter.request_device(&DeviceDescriptor::default()) {
+        Ok(pair) => Some(pair),
+        Err(e) => {
+            if require {
+                panic!(
+                    "FERO_GPU_REQUIRE_DEVICE is set, but request_device failed: {}",
+                    e
+                );
+            }
+            None
+        }
+    }
+}
+
+#[cfg(target_os = "macos")]
+fn u16_slice_to_bytes(vals: &[u16]) -> Vec<u8> {
+    let mut out = Vec::with_capacity(vals.len() * 2);
+    for &v in vals.iter() {
+        out.extend_from_slice(&v.to_le_bytes());
+    }
+    out
+}
+
+#[test]
+fn types_and_bitflags() {
+    let u = BufferUsages::VERTEX | BufferUsages::COPY_DST;
+    assert!(u.contains(BufferUsages::VERTEX));
+    assert!(u.contains(BufferUsages::COPY_DST));
+    assert!(!u.contains(BufferUsages::INDEX));
+    assert_eq!(TextureFormat::Rgba8Unorm.bytes_per_pixel(), 4);
+    assert_eq!(TextureFormat::Rgba32Float.bytes_per_pixel(), 16);
+    assert!(TextureFormat::Depth32Float.is_depth_stencil());
+    assert!(!TextureFormat::Bgra8UnormSrgb.is_depth_stencil());
+}
+
+#[test]
+fn gpu_buffer_copy_and_readback() {
+    let Some((device, queue)) = try_request_gpu() else {
+        return;
+    };
+
+    let payload: Vec<u8> = (0u8..=255u8).collect();
+    let src = device
+        .create_buffer_init(&BufferInitDescriptor {
+            label: Some("src"),
+            contents: &payload,
+            usage: BufferUsages::COPY_SRC,
+        })
+        .unwrap();
+    let dst = device
+        .create_buffer(&BufferDescriptor {
+            label: Some("dst"),
+            size: 256,
+            usage: BufferUsages::COPY_DST | BufferUsages::MAP_READ,
+            mapped_at_creation: false,
+        })
+        .unwrap();
+
+    let mut enc = device.create_command_encoder(&CommandEncoderDescriptor::default());
+    enc.copy_buffer_to_buffer(&src, 0, &dst, 0, 256);
+    queue.submit(vec![enc.finish()]).unwrap();
+
+    let got = dst.read_blocking(&device, 0, 256).unwrap();
+    assert_eq!(got, payload);
+
+    // Out-of-bounds write validation
+    assert!(matches!(
+        queue.write_buffer(&dst, 250, &[1, 2, 3, 4, 5, 6, 7]),
+        Err(GpuError::Validation(_))
+    ));
+}
+
+#[cfg(target_os = "macos")]
+#[test]
+fn metal_compute_shader_vector_add() {
+    let instance = Instance::new(Backends::METAL);
+    let adapter = instance
+        .request_adapter(&RequestAdapterOptions::default())
+        .unwrap();
+    let (device, queue) = adapter
+        .request_device(&DeviceDescriptor::default())
+        .unwrap();
+
+    let msl = r#"
+#include <metal_stdlib>
+using namespace metal;
+
+kernel void add_arrays(
+    device const float* a [[buffer(0)]],
+    device const float* b [[buffer(1)]],
+    device float* out [[buffer(2)]],
+    uint gid [[thread_position_in_grid]])
+{
+    out[gid] = a[gid] + b[gid] * 2.0f;
+}
+"#;
+
+    let shader = device
+        .create_shader_module(&ShaderModuleDescriptor {
+            label: Some("add_arrays"),
+            source: ShaderSource::Msl(msl),
+        })
+        .unwrap();
+
+    let bgl = device.create_bind_group_layout(&BindGroupLayoutDescriptor {
+        label: Some("compute_bgl"),
+        entries: &[
+            BindGroupLayoutEntry {
+                binding: 0,
+                visibility: ShaderStages::COMPUTE,
+                ty: BindingType::Buffer {
+                    ty: BufferBindingType::Storage { read_only: true },
+                },
+            },
+            BindGroupLayoutEntry {
+                binding: 1,
+                visibility: ShaderStages::COMPUTE,
+                ty: BindingType::Buffer {
+                    ty: BufferBindingType::Storage { read_only: true },
+                },
+            },
+            BindGroupLayoutEntry {
+                binding: 2,
+                visibility: ShaderStages::COMPUTE,
+                ty: BindingType::Buffer {
+                    ty: BufferBindingType::Storage { read_only: false },
+                },
+            },
+        ],
+    });
+
+    let layout = device.create_pipeline_layout(&PipelineLayoutDescriptor {
+        label: Some("compute_pl"),
+        bind_group_layouts: &[&bgl],
+    });
+
+    let pipeline = device
+        .create_compute_pipeline(&ComputePipelineDescriptor {
+            label: Some("add_pipeline"),
+            layout: Some(&layout),
+            module: &shader,
+            entry_point: "add_arrays",
+            workgroup_size: [64, 1, 1],
+        })
+        .unwrap();
+
+    let n = 256usize;
+    let mut a_vals = Vec::with_capacity(n);
+    let mut b_vals = Vec::with_capacity(n);
+    for i in 0..n {
+        a_vals.push(i as f32);
+        b_vals.push((i as f32) * 0.5 + 1.0);
+    }
+
+    let a_buf = device
+        .create_buffer_init(&BufferInitDescriptor {
+            label: Some("a"),
+            contents: &f32_slice_to_bytes(&a_vals),
+            usage: BufferUsages::STORAGE,
+        })
+        .unwrap();
+    let b_buf = device
+        .create_buffer_init(&BufferInitDescriptor {
+            label: Some("b"),
+            contents: &f32_slice_to_bytes(&b_vals),
+            usage: BufferUsages::STORAGE,
+        })
+        .unwrap();
+    let out_buf = device
+        .create_buffer(&BufferDescriptor {
+            label: Some("out"),
+            size: (n * 4) as u64,
+            usage: BufferUsages::STORAGE | BufferUsages::MAP_READ,
+            mapped_at_creation: false,
+        })
+        .unwrap();
+
+    let bg = device
+        .create_bind_group(&BindGroupDescriptor {
+            label: Some("compute_bg"),
+            layout: &bgl,
+            entries: &[
+                BindGroupEntry {
+                    binding: 0,
+                    resource: BindingResource::Buffer {
+                        buffer: &a_buf,
+                        offset: 0,
+                        size: None,
+                    },
+                },
+                BindGroupEntry {
+                    binding: 1,
+                    resource: BindingResource::Buffer {
+                        buffer: &b_buf,
+                        offset: 0,
+                        size: None,
+                    },
+                },
+                BindGroupEntry {
+                    binding: 2,
+                    resource: BindingResource::Buffer {
+                        buffer: &out_buf,
+                        offset: 0,
+                        size: None,
+                    },
+                },
+            ],
+        })
+        .unwrap();
+
+    let mut enc = device.create_command_encoder(&CommandEncoderDescriptor::default());
+    {
+        let mut pass = enc.begin_compute_pass();
+        pass.set_pipeline(&pipeline);
+        pass.set_bind_group(0, &bg);
+        pass.dispatch_workgroups(4, 1, 1); // 4 * 64 = 256 threads
+    }
+    queue.submit(vec![enc.finish()]).unwrap();
+
+    let bytes = out_buf.read_blocking(&device, 0, (n * 4) as u64).unwrap();
+    let results = bytes_to_f32_vec(&bytes);
+    assert_eq!(results.len(), n);
+    for i in 0..n {
+        let expected = a_vals[i] + b_vals[i] * 2.0;
+        assert!((results[i] - expected).abs() < 1e-4);
+    }
+
+    // Invalid MSL shader must return ShaderCompilation error
+    let bad = device.create_shader_module(&ShaderModuleDescriptor {
+        label: Some("bad"),
+        source: ShaderSource::Msl("this is not valid metal syntax !!!"),
+    });
+    assert!(matches!(bad, Err(GpuError::ShaderCompilation(_))));
+}
+
+#[cfg(target_os = "macos")]
+#[test]
+fn metal_offscreen_render_triangle_and_readback() {
+    let instance = Instance::new(Backends::METAL);
+    let adapter = instance
+        .request_adapter(&RequestAdapterOptions::default())
+        .unwrap();
+    let (device, queue) = adapter
+        .request_device(&DeviceDescriptor::default())
+        .unwrap();
+
+    let msl = r#"
+#include <metal_stdlib>
+using namespace metal;
+
+struct VertexIn {
+    float2 pos [[attribute(0)]];
+    float4 color [[attribute(1)]];
+};
+
+struct VertexOut {
+    float4 pos [[position]];
+    float4 color;
+};
+
+vertex VertexOut vs_main(VertexIn in [[stage_in]]) {
+    VertexOut out;
+    out.pos = float4(in.pos, 0.0, 1.0);
+    out.color = in.color;
+    return out;
+}
+
+fragment float4 fs_main(VertexOut in [[stage_in]]) {
+    return in.color;
+}
+"#;
+
+    let shader = device
+        .create_shader_module(&ShaderModuleDescriptor {
+            label: Some("tri_shader"),
+            source: ShaderSource::Msl(msl),
+        })
+        .unwrap();
+
+    let attrs = [
+        VertexAttribute {
+            format: VertexFormat::Float32x2,
+            offset: 0,
+            shader_location: 0,
+        },
+        VertexAttribute {
+            format: VertexFormat::Float32x4,
+            offset: 8,
+            shader_location: 1,
+        },
+    ];
+    let vb_layouts = [VertexBufferLayout {
+        array_stride: 24,
+        step_mode: VertexStepMode::Vertex,
+        attributes: &attrs,
+    }];
+    let targets = [ColorTargetState::opaque(TextureFormat::Rgba8Unorm)];
+
+    let pipeline = device
+        .create_render_pipeline(&RenderPipelineDescriptor {
+            label: Some("tri_pipeline"),
+            layout: None,
+            vertex: VertexState {
+                module: &shader,
+                entry_point: "vs_main",
+                buffers: &vb_layouts,
+            },
+            primitive: PrimitiveState::default(),
+            depth_stencil: None,
+            multisample: MultisampleState::default(),
+            fragment: Some(FragmentState {
+                module: &shader,
+                entry_point: "fs_main",
+                targets: &targets,
+            }),
+        })
+        .unwrap();
+
+    // Red triangle covering the center of clip space, leaving top-left corner untouched.
+    let verts: [f32; 18] = [
+        0.0, 0.6, 1.0, 0.0, 0.0, 1.0, // top
+        -0.6, -0.6, 1.0, 0.0, 0.0, 1.0, // bottom-left
+        0.6, -0.6, 1.0, 0.0, 0.0, 1.0, // bottom-right
+    ];
+    let indices: [u16; 3] = [0, 1, 2];
+
+    let vbuf = device
+        .create_buffer_init(&BufferInitDescriptor {
+            label: Some("vbuf"),
+            contents: &f32_slice_to_bytes(&verts),
+            usage: BufferUsages::VERTEX,
+        })
+        .unwrap();
+    let ibuf = device
+        .create_buffer_init(&BufferInitDescriptor {
+            label: Some("ibuf"),
+            contents: &u16_slice_to_bytes(&indices),
+            usage: BufferUsages::INDEX,
+        })
+        .unwrap();
+
+    let w = 64u32;
+    let h = 64u32;
+    let target_tex = device
+        .create_texture(&TextureDescriptor {
+            label: Some("render_target"),
+            size: Extent3d::d2(w, h),
+            mip_level_count: 1,
+            sample_count: 1,
+            dimension: TextureDimension::D2,
+            format: TextureFormat::Rgba8Unorm,
+            usage: TextureUsages::RENDER_ATTACHMENT | TextureUsages::COPY_SRC,
+        })
+        .unwrap();
+    let view = target_tex
+        .create_view(&TextureViewDescriptor::default())
+        .unwrap();
+
+    let readback = device
+        .create_buffer(&BufferDescriptor {
+            label: Some("readback"),
+            size: (w * h * 4) as u64,
+            usage: BufferUsages::COPY_DST | BufferUsages::MAP_READ,
+            mapped_at_creation: false,
+        })
+        .unwrap();
+
+    let mut enc = device.create_command_encoder(&CommandEncoderDescriptor::default());
+    {
+        let atts = [RenderPassColorAttachment {
+            view: &view,
+            resolve_target: None,
+            load_op: LoadOp::Clear(Color::BLUE),
+            store_op: StoreOp::Store,
+        }];
+        let mut pass = enc.begin_render_pass(&RenderPassDescriptor {
+            label: Some("tri_pass"),
+            color_attachments: &atts,
+            depth_stencil_attachment: None,
+        });
+        pass.set_pipeline(&pipeline);
+        pass.set_viewport(0.0, 0.0, w as f32, h as f32, 0.0, 1.0);
+        pass.set_vertex_buffer(0, &vbuf, 0);
+        pass.set_index_buffer(&ibuf, IndexFormat::Uint16, 0);
+        pass.draw_indexed(3, 1, 0, 0, 0);
+    }
+    enc.copy_texture_to_buffer(
+        TexelCopyTextureInfo {
+            texture: &target_tex,
+            mip_level: 0,
+            origin: Origin3d::ZERO,
+            aspect: TextureAspect::All,
+        },
+        TexelCopyBufferInfo {
+            buffer: &readback,
+            layout: TexelCopyBufferLayout {
+                offset: 0,
+                bytes_per_row: Some(w * 4),
+                rows_per_image: Some(h),
+            },
+        },
+        Extent3d::d2(w, h),
+    );
+    queue.submit(vec![enc.finish()]).unwrap();
+
+    let pixels = readback
+        .read_blocking(&device, 0, (w * h * 4) as u64)
+        .unwrap();
+    // Corner (0, 0) must be clear blue
+    assert_eq!(&pixels[0..4], &[0, 0, 255, 255]);
+    // Center (32, 32) must be red triangle
+    let center = ((32 * w + 32) * 4) as usize;
+    assert_eq!(&pixels[center..center + 4], &[255, 0, 0, 255]);
+}
+
+#[cfg(target_os = "macos")]
+#[test]
+fn metal_texture_upload_and_sampled_quad() {
+    let instance = Instance::new(Backends::METAL);
+    let adapter = instance
+        .request_adapter(&RequestAdapterOptions::default())
+        .unwrap();
+    let (device, queue) = adapter
+        .request_device(&DeviceDescriptor::default())
+        .unwrap();
+
+    let msl = r#"
+#include <metal_stdlib>
+using namespace metal;
+
+struct VOut {
+    float4 pos [[position]];
+    float2 uv;
+};
+
+vertex VOut vs_quad(uint vid [[vertex_id]]) {
+    float2 positions[3] = { float2(-1.0, -1.0), float2(3.0, -1.0), float2(-1.0, 3.0) };
+    float2 uvs[3]       = { float2(0.0, 1.0),   float2(2.0, 1.0),  float2(0.0, -1.0) };
+    VOut o;
+    o.pos = float4(positions[vid], 0.0, 1.0);
+    o.uv = uvs[vid];
+    return o;
+}
+
+fragment float4 fs_quad(
+    VOut in [[stage_in]],
+    texture2d<float> tex [[texture(0)]],
+    sampler smp [[sampler(1)]])
+{
+    return tex.sample(smp, in.uv);
+}
+"#;
+
+    let shader = device
+        .create_shader_module(&ShaderModuleDescriptor {
+            label: Some("quad"),
+            source: ShaderSource::Msl(msl),
+        })
+        .unwrap();
+
+    let src_tex = device
+        .create_texture(&TextureDescriptor {
+            label: Some("checker"),
+            size: Extent3d::d2(2, 2),
+            mip_level_count: 1,
+            sample_count: 1,
+            dimension: TextureDimension::D2,
+            format: TextureFormat::Rgba8Unorm,
+            usage: TextureUsages::COPY_DST | TextureUsages::TEXTURE_BINDING,
+        })
+        .unwrap();
+    // 2x2: (0,0)=green, (1,0)=yellow, (0,1)=cyan, (1,1)=magenta
+    let tex_data: [u8; 16] = [
+        0, 255, 0, 255, 255, 255, 0, 255, // row 0
+        0, 255, 255, 255, 255, 0, 255, 255, // row 1
+    ];
+    queue
+        .write_texture(
+            TexelCopyTextureInfo {
+                texture: &src_tex,
+                mip_level: 0,
+                origin: Origin3d::ZERO,
+                aspect: TextureAspect::All,
+            },
+            &tex_data,
+            TexelCopyBufferLayout {
+                offset: 0,
+                bytes_per_row: Some(8),
+                rows_per_image: Some(2),
+            },
+            Extent3d::d2(2, 2),
+        )
+        .unwrap();
+    let src_view = src_tex
+        .create_view(&TextureViewDescriptor::default())
+        .unwrap();
+
+    let sampler = device
+        .create_sampler(&SamplerDescriptor {
+            address_mode_u: AddressMode::ClampToEdge,
+            address_mode_v: AddressMode::ClampToEdge,
+            mag_filter: FilterMode::Nearest,
+            min_filter: FilterMode::Nearest,
+            ..SamplerDescriptor::default()
+        })
+        .unwrap();
+
+    let bgl = device.create_bind_group_layout(&BindGroupLayoutDescriptor {
+        label: Some("tex_bgl"),
+        entries: &[
+            BindGroupLayoutEntry {
+                binding: 0,
+                visibility: ShaderStages::FRAGMENT,
+                ty: BindingType::Texture {
+                    sample_type: TextureSampleType::Float { filterable: true },
+                    view_dimension: TextureViewDimension::D2,
+                },
+            },
+            BindGroupLayoutEntry {
+                binding: 1,
+                visibility: ShaderStages::FRAGMENT,
+                ty: BindingType::Sampler(SamplerBindingType::Filtering),
+            },
+        ],
+    });
+    let bg = device
+        .create_bind_group(&BindGroupDescriptor {
+            label: Some("tex_bg"),
+            layout: &bgl,
+            entries: &[
+                BindGroupEntry {
+                    binding: 0,
+                    resource: BindingResource::TextureView(&src_view),
+                },
+                BindGroupEntry {
+                    binding: 1,
+                    resource: BindingResource::Sampler(&sampler),
+                },
+            ],
+        })
+        .unwrap();
+
+    let targets = [ColorTargetState::opaque(TextureFormat::Rgba8Unorm)];
+    let pipeline = device
+        .create_render_pipeline(&RenderPipelineDescriptor {
+            label: Some("quad_pipe"),
+            layout: None,
+            vertex: VertexState {
+                module: &shader,
+                entry_point: "vs_quad",
+                buffers: &[],
+            },
+            primitive: PrimitiveState::default(),
+            depth_stencil: None,
+            multisample: MultisampleState::default(),
+            fragment: Some(FragmentState {
+                module: &shader,
+                entry_point: "fs_quad",
+                targets: &targets,
+            }),
+        })
+        .unwrap();
+
+    let dst_tex = device
+        .create_texture(&TextureDescriptor {
+            label: Some("out_tex"),
+            size: Extent3d::d2(4, 4),
+            mip_level_count: 1,
+            sample_count: 1,
+            dimension: TextureDimension::D2,
+            format: TextureFormat::Rgba8Unorm,
+            usage: TextureUsages::RENDER_ATTACHMENT | TextureUsages::COPY_SRC,
+        })
+        .unwrap();
+    let dst_view = dst_tex
+        .create_view(&TextureViewDescriptor::default())
+        .unwrap();
+    let readback = device
+        .create_buffer(&BufferDescriptor {
+            label: Some("quad_rb"),
+            size: 4 * 4 * 4,
+            usage: BufferUsages::COPY_DST | BufferUsages::MAP_READ,
+            mapped_at_creation: false,
+        })
+        .unwrap();
+
+    let mut enc = device.create_command_encoder(&CommandEncoderDescriptor::default());
+    {
+        let atts = [RenderPassColorAttachment {
+            view: &dst_view,
+            resolve_target: None,
+            load_op: LoadOp::Clear(Color::BLACK),
+            store_op: StoreOp::Store,
+        }];
+        let mut pass = enc.begin_render_pass(&RenderPassDescriptor {
+            label: Some("quad_pass"),
+            color_attachments: &atts,
+            depth_stencil_attachment: None,
+        });
+        pass.set_pipeline(&pipeline);
+        pass.set_bind_group(0, &bg);
+        pass.draw(3, 1, 0, 0);
+    }
+    enc.copy_texture_to_buffer(
+        TexelCopyTextureInfo {
+            texture: &dst_tex,
+            mip_level: 0,
+            origin: Origin3d::ZERO,
+            aspect: TextureAspect::All,
+        },
+        TexelCopyBufferInfo {
+            buffer: &readback,
+            layout: TexelCopyBufferLayout {
+                offset: 0,
+                bytes_per_row: Some(16),
+                rows_per_image: Some(4),
+            },
+        },
+        Extent3d::d2(4, 4),
+    );
+    queue.submit(vec![enc.finish()]).unwrap();
+
+    let px = readback.read_blocking(&device, 0, 64).unwrap();
+    // Top-left (0, 0) sampled from (0, 0) = green
+    assert_eq!(&px[0..4], &[0, 255, 0, 255]);
+    // Top-right (3, 0) sampled from (1, 0) = yellow
+    assert_eq!(&px[12..16], &[255, 255, 0, 255]);
+    // Bottom-left (0, 3) sampled from (0, 1) = cyan
+    let bl = (3 * 4) * 4;
+    assert_eq!(&px[bl..bl + 4], &[0, 255, 255, 255]);
+    // Bottom-right (3, 3) sampled from (1, 1) = magenta
+    let br = (3 * 4 + 3) * 4;
+    assert_eq!(&px[br..br + 4], &[255, 0, 255, 255]);
+}
+
+#[test]
+fn wgsl_compiler_to_msl_and_spirv() {
+    let wgsl = r#"
+@group(0) @binding(0) var<storage, read> input: array<f32>;
+@group(0) @binding(1) var<storage, read_write> output: array<f32>;
+
+@compute @workgroup_size(64, 1, 1)
+fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
+    let idx = gid.x;
+    output[idx] = input[idx] * 3.0 + 1.0;
+}
+"#;
+
+    let msl = wgsl_to_msl(wgsl).unwrap();
+    assert!(msl.contains("kernel void main("));
+    assert!(msl.contains("thread_position_in_grid"));
+    assert!(msl.contains("[[buffer(0)]]"));
+    assert!(msl.contains("[[buffer(1)]]"));
+
+    let spv = wgsl_to_spirv(wgsl).unwrap();
+    assert!(spv.len() >= 10);
+    assert_eq!(spv[0], 0x07230203); // SPIR-V magic
+    assert_eq!(spv[1], 0x00010300); // SPIR-V 1.3
+
+    // Syntax error in WGSL must return ShaderCompilation
+    assert!(matches!(
+        wgsl_to_msl("fn broken( { }"),
+        Err(GpuError::ShaderCompilation(_))
+    ));
+}
+
+#[cfg(target_os = "macos")]
+#[test]
+fn metal_wgsl_compute_and_render_end_to_end() {
+    let instance = Instance::new(Backends::METAL);
+    let adapter = instance
+        .request_adapter(&RequestAdapterOptions::default())
+        .unwrap();
+    let (device, queue) = adapter
+        .request_device(&DeviceDescriptor::default())
+        .unwrap();
+
+    // 1. Pure WGSL Compute Shader executed natively on Apple Metal
+    let compute_wgsl = r#"
+@group(0) @binding(0) var<storage, read> src: array<f32>;
+@group(0) @binding(1) var<storage, read_write> dst: array<f32>;
+
+@compute @workgroup_size(64)
+fn scale_add(@builtin(global_invocation_id) gid: vec3<u32>) {
+    let i = gid.x;
+    dst[i] = src[i] * 4.0 + 2.0;
+}
+"#;
+    let c_shader = device
+        .create_shader_module(&ShaderModuleDescriptor {
+            label: Some("wgsl_compute"),
+            source: ShaderSource::Wgsl(compute_wgsl),
+        })
+        .unwrap();
+    let bgl = device.create_bind_group_layout(&BindGroupLayoutDescriptor {
+        label: None,
+        entries: &[
+            BindGroupLayoutEntry {
+                binding: 0,
+                visibility: ShaderStages::COMPUTE,
+                ty: BindingType::Buffer {
+                    ty: BufferBindingType::Storage { read_only: true },
+                },
+            },
+            BindGroupLayoutEntry {
+                binding: 1,
+                visibility: ShaderStages::COMPUTE,
+                ty: BindingType::Buffer {
+                    ty: BufferBindingType::Storage { read_only: false },
+                },
+            },
+        ],
+    });
+    // workgroup_size = [0, 0, 0] automatically uses @workgroup_size(64) from WGSL!
+    let c_pipe = device
+        .create_compute_pipeline(&ComputePipelineDescriptor {
+            label: Some("wgsl_c_pipe"),
+            layout: None,
+            module: &c_shader,
+            entry_point: "scale_add",
+            workgroup_size: [0, 0, 0],
+        })
+        .unwrap();
+
+    let n = 128usize;
+    let mut inputs = Vec::with_capacity(n);
+    for i in 0..n {
+        inputs.push(i as f32);
+    }
+    let in_buf = device
+        .create_buffer_init(&BufferInitDescriptor {
+            label: None,
+            contents: &f32_slice_to_bytes(&inputs),
+            usage: BufferUsages::STORAGE,
+        })
+        .unwrap();
+    let out_buf = device
+        .create_buffer(&BufferDescriptor {
+            label: None,
+            size: (n * 4) as u64,
+            usage: BufferUsages::STORAGE | BufferUsages::MAP_READ,
+            mapped_at_creation: false,
+        })
+        .unwrap();
+    let bg = device
+        .create_bind_group(&BindGroupDescriptor {
+            label: None,
+            layout: &bgl,
+            entries: &[
+                BindGroupEntry {
+                    binding: 0,
+                    resource: BindingResource::Buffer {
+                        buffer: &in_buf,
+                        offset: 0,
+                        size: None,
+                    },
+                },
+                BindGroupEntry {
+                    binding: 1,
+                    resource: BindingResource::Buffer {
+                        buffer: &out_buf,
+                        offset: 0,
+                        size: None,
+                    },
+                },
+            ],
+        })
+        .unwrap();
+
+    let mut enc = device.create_command_encoder(&CommandEncoderDescriptor::default());
+    {
+        let mut pass = enc.begin_compute_pass();
+        pass.set_pipeline(&c_pipe);
+        pass.set_bind_group(0, &bg);
+        pass.dispatch_workgroups(2, 1, 1);
+    }
+    queue.submit(vec![enc.finish()]).unwrap();
+    let got_f32 = bytes_to_f32_vec(&out_buf.read_blocking(&device, 0, (n * 4) as u64).unwrap());
+    for i in 0..n {
+        let want = (i as f32) * 4.0 + 2.0;
+        assert!((got_f32[i] - want).abs() < 1e-4);
+    }
+
+    // 2. Pure WGSL Vertex + Fragment Render Shader executed natively on Apple Metal
+    let render_wgsl = r#"
+struct VertexIn {
+    @location(0) pos: vec2<f32>,
+    @location(1) color: vec4<f32>,
+};
+
+struct VertexOut {
+    @builtin(position) pos: vec4<f32>,
+    @location(0) color: vec4<f32>,
+};
+
+@vertex
+fn vs_main(v: VertexIn) -> VertexOut {
+    var out: VertexOut;
+    out.pos = vec4<f32>(v.pos, 0.0, 1.0);
+    out.color = v.color;
+    return out;
+}
+
+@fragment
+fn fs_main(in: VertexOut) -> @location(0) vec4<f32> {
+    return in.color;
+}
+"#;
+
+    let r_shader = device
+        .create_shader_module(&ShaderModuleDescriptor {
+            label: Some("wgsl_render"),
+            source: ShaderSource::Wgsl(render_wgsl),
+        })
+        .unwrap();
+    let attrs = [
+        VertexAttribute {
+            format: VertexFormat::Float32x2,
+            offset: 0,
+            shader_location: 0,
+        },
+        VertexAttribute {
+            format: VertexFormat::Float32x4,
+            offset: 8,
+            shader_location: 1,
+        },
+    ];
+    let vbl = [VertexBufferLayout {
+        array_stride: 24,
+        step_mode: VertexStepMode::Vertex,
+        attributes: &attrs,
+    }];
+    let targets = [ColorTargetState::opaque(TextureFormat::Rgba8Unorm)];
+    let r_pipe = device
+        .create_render_pipeline(&RenderPipelineDescriptor {
+            label: Some("wgsl_r_pipe"),
+            layout: None,
+            vertex: VertexState {
+                module: &r_shader,
+                entry_point: "vs_main",
+                buffers: &vbl,
+            },
+            primitive: PrimitiveState::default(),
+            depth_stencil: None,
+            multisample: MultisampleState::default(),
+            fragment: Some(FragmentState {
+                module: &r_shader,
+                entry_point: "fs_main",
+                targets: &targets,
+            }),
+        })
+        .unwrap();
+
+    // Solid green triangle covering center
+    let verts: [f32; 18] = [
+        0.0, 0.7, 0.0, 1.0, 0.0, 1.0, -0.7, -0.7, 0.0, 1.0, 0.0, 1.0, 0.7, -0.7, 0.0, 1.0, 0.0, 1.0,
+    ];
+    let vbuf = device
+        .create_buffer_init(&BufferInitDescriptor {
+            label: None,
+            contents: &f32_slice_to_bytes(&verts),
+            usage: BufferUsages::VERTEX,
+        })
+        .unwrap();
+    let w = 32u32;
+    let h = 32u32;
+    let tex = device
+        .create_texture(&TextureDescriptor {
+            label: None,
+            size: Extent3d::d2(w, h),
+            mip_level_count: 1,
+            sample_count: 1,
+            dimension: TextureDimension::D2,
+            format: TextureFormat::Rgba8Unorm,
+            usage: TextureUsages::RENDER_ATTACHMENT | TextureUsages::COPY_SRC,
+        })
+        .unwrap();
+    let view = tex.create_view(&TextureViewDescriptor::default()).unwrap();
+    let rb = device
+        .create_buffer(&BufferDescriptor {
+            label: None,
+            size: (w * h * 4) as u64,
+            usage: BufferUsages::COPY_DST | BufferUsages::MAP_READ,
+            mapped_at_creation: false,
+        })
+        .unwrap();
+
+    let mut enc2 = device.create_command_encoder(&CommandEncoderDescriptor::default());
+    {
+        let atts = [RenderPassColorAttachment {
+            view: &view,
+            resolve_target: None,
+            load_op: LoadOp::Clear(Color::BLACK),
+            store_op: StoreOp::Store,
+        }];
+        let mut pass = enc2.begin_render_pass(&RenderPassDescriptor {
+            label: None,
+            color_attachments: &atts,
+            depth_stencil_attachment: None,
+        });
+        pass.set_pipeline(&r_pipe);
+        pass.set_vertex_buffer(0, &vbuf, 0);
+        pass.draw(3, 1, 0, 0);
+    }
+    enc2.copy_texture_to_buffer(
+        TexelCopyTextureInfo {
+            texture: &tex,
+            mip_level: 0,
+            origin: Origin3d::ZERO,
+            aspect: TextureAspect::All,
+        },
+        TexelCopyBufferInfo {
+            buffer: &rb,
+            layout: TexelCopyBufferLayout {
+                offset: 0,
+                bytes_per_row: Some(w * 4),
+                rows_per_image: Some(h),
+            },
+        },
+        Extent3d::d2(w, h),
+    );
+    queue.submit(vec![enc2.finish()]).unwrap();
+
+    let px = rb.read_blocking(&device, 0, (w * h * 4) as u64).unwrap();
+    assert_eq!(&px[0..4], &[0, 0, 0, 255]); // corner is black clear
+    let mid = ((16 * w + 16) * 4) as usize;
+    assert_eq!(&px[mid..mid + 4], &[0, 255, 0, 255]); // center is green WGSL triangle!
+}
+
+#[test]
+fn spirv_real_compute_instructions_and_validation() {
+    let wgsl = r#"
+@group(0) @binding(0) var<storage, read> src: array<f32>;
+@group(0) @binding(1) var<storage, read_write> dst: array<f32>;
+
+@compute @workgroup_size(64)
+fn saxpy(@builtin(global_invocation_id) gid: vec3<u32>) {
+    let i = gid.x;
+    dst[i] = src[i] * 2.5 + 1.0;
+}
+"#;
+    let spv = wgsl_to_spirv(wgsl).unwrap();
+    assert_eq!(spv[0], 0x07230203);
+    assert_eq!(spv[1], 0x00010300);
+    // Scan emitted SPIR-V instruction opcodes to verify real codegen (OpVariable=59, OpFMul=133,
+    // OpFAdd=129, OpStore=62)
+    let mut has_var = false;
+    let mut has_fmul = false;
+    let mut has_fadd = false;
+    let mut has_store = false;
+    let mut pc = 5usize;
+    while pc < spv.len() {
+        let word = spv[pc];
+        let wc = (word >> 16) as usize;
+        let op = (word & 0xffff) as u16;
+        assert!(wc >= 1 && pc + wc <= spv.len());
+        if op == 59 {
+            has_var = true;
+        } else if op == 133 {
+            has_fmul = true;
+        } else if op == 129 {
+            has_fadd = true;
+        } else if op == 62 {
+            has_store = true;
+        }
+        pc += wc;
+    }
+    assert!(has_var && has_fmul && has_fadd && has_store);
+}
+
+#[test]
+fn command_usage_validation_errors() {
+    let instance = Instance::new(Backends::PRIMARY);
+    let adapter = match instance.request_adapter(&RequestAdapterOptions::default()) {
+        Ok(a) => a,
+        Err(_) => return,
+    };
+    let (device, queue) = adapter
+        .request_device(&DeviceDescriptor::default())
+        .unwrap();
+
+    // Buffer without COPY_SRC cannot be copied from
+    let no_src = device
+        .create_buffer(&BufferDescriptor {
+            label: None,
+            size: 16,
+            usage: BufferUsages::UNIFORM,
+            mapped_at_creation: false,
+        })
+        .unwrap();
+    let dst = device
+        .create_buffer(&BufferDescriptor {
+            label: None,
+            size: 16,
+            usage: BufferUsages::COPY_DST | BufferUsages::MAP_READ,
+            mapped_at_creation: false,
+        })
+        .unwrap();
+
+    let mut enc = device.create_command_encoder(&CommandEncoderDescriptor::default());
+    enc.copy_buffer_to_buffer(&no_src, 0, &dst, 0, 16);
+    assert!(matches!(
+        queue.submit(vec![enc.finish()]),
+        Err(GpuError::Validation(_))
+    ));
+
+    // write_buffer without COPY_DST must fail validation
+    assert!(matches!(
+        queue.write_buffer(&no_src, 0, &[1, 2, 3, 4]),
+        Err(GpuError::Validation(_))
+    ));
+}
+
+#[test]
+fn gpu_depth_testing_overlapping_triangles() {
+    let Some((device, queue)) = try_request_gpu() else {
+        return;
+    };
+
+    let wgsl = r#"
+struct VertexIn {
+    @location(0) pos: vec3<f32>,
+    @location(1) color: vec4<f32>,
+};
+
+struct VertexOut {
+    @builtin(position) pos: vec4<f32>,
+    @location(0) color: vec4<f32>,
+};
+
+@vertex
+fn vs_main(v: VertexIn) -> VertexOut {
+    var out: VertexOut;
+    out.pos = vec4<f32>(v.pos, 1.0);
+    out.color = v.color;
+    return out;
+}
+
+@fragment
+fn fs_main(in: VertexOut) -> @location(0) vec4<f32> {
+    return in.color;
+}
+"#;
+    let shader = device
+        .create_shader_module(&ShaderModuleDescriptor {
+            label: Some("depth_wgsl"),
+            source: ShaderSource::Wgsl(wgsl),
+        })
+        .unwrap();
+    let attrs = [
+        VertexAttribute {
+            format: VertexFormat::Float32x3,
+            offset: 0,
+            shader_location: 0,
+        },
+        VertexAttribute {
+            format: VertexFormat::Float32x4,
+            offset: 12,
+            shader_location: 1,
+        },
+    ];
+    let vbl = [VertexBufferLayout {
+        array_stride: 28,
+        step_mode: VertexStepMode::Vertex,
+        attributes: &attrs,
+    }];
+    let targets = [ColorTargetState::opaque(TextureFormat::Rgba8Unorm)];
+    let pipe = device
+        .create_render_pipeline(&RenderPipelineDescriptor {
+            label: Some("depth_pipe"),
+            layout: None,
+            vertex: VertexState {
+                module: &shader,
+                entry_point: "vs_main",
+                buffers: &vbl,
+            },
+            primitive: PrimitiveState::default(),
+            depth_stencil: Some(DepthStencilState {
+                format: TextureFormat::Depth32Float,
+                depth_write_enabled: true,
+                depth_compare: CompareFunction::Less,
+                stencil: StencilState::default(),
+            }),
+            multisample: MultisampleState::default(),
+            fragment: Some(FragmentState {
+                module: &shader,
+                entry_point: "fs_main",
+                targets: &targets,
+            }),
+        })
+        .unwrap();
+
+    // Draw closer GREEN triangle FIRST (z = 0.2), then farther fullscreen RED triangle SECOND (z =
+    // 0.8). With Depth Less enabled, the center must stay GREEN while corners become RED!
+    let verts: [f32; 42] = [
+        // Triangle 1: closer GREEN (z = 0.2), smaller center triangle
+        0.0, 0.4, 0.2, 0.0, 1.0, 0.0, 1.0, -0.4, -0.4, 0.2, 0.0, 1.0, 0.0, 1.0, 0.4, -0.4, 0.2, 0.0,
+        1.0, 0.0, 1.0,
+        // Triangle 2: farther RED (z = 0.8), fullscreen triangle covering entire viewport
+        -1.0, -1.0, 0.8, 1.0, 0.0, 0.0, 1.0, 3.0, -1.0, 0.8, 1.0, 0.0, 0.0, 1.0, -1.0, 3.0, 0.8,
+        1.0, 0.0, 0.0, 1.0,
+    ];
+    let vbuf = device
+        .create_buffer_init(&BufferInitDescriptor {
+            label: None,
+            contents: &f32_slice_to_bytes(&verts),
+            usage: BufferUsages::VERTEX,
+        })
+        .unwrap();
+
+    let w = 32u32;
+    let h = 32u32;
+    let color_tex = device
+        .create_texture(&TextureDescriptor {
+            label: None,
+            size: Extent3d::d2(w, h),
+            mip_level_count: 1,
+            sample_count: 1,
+            dimension: TextureDimension::D2,
+            format: TextureFormat::Rgba8Unorm,
+            usage: TextureUsages::RENDER_ATTACHMENT | TextureUsages::COPY_SRC,
+        })
+        .unwrap();
+    let depth_tex = device
+        .create_texture(&TextureDescriptor {
+            label: None,
+            size: Extent3d::d2(w, h),
+            mip_level_count: 1,
+            sample_count: 1,
+            dimension: TextureDimension::D2,
+            format: TextureFormat::Depth32Float,
+            usage: TextureUsages::RENDER_ATTACHMENT,
+        })
+        .unwrap();
+    let color_view = color_tex
+        .create_view(&TextureViewDescriptor::default())
+        .unwrap();
+    let depth_view = depth_tex
+        .create_view(&TextureViewDescriptor::default())
+        .unwrap();
+    let rb = device
+        .create_buffer(&BufferDescriptor {
+            label: None,
+            size: (w * h * 4) as u64,
+            usage: BufferUsages::COPY_DST | BufferUsages::MAP_READ,
+            mapped_at_creation: false,
+        })
+        .unwrap();
+
+    let mut enc = device.create_command_encoder(&CommandEncoderDescriptor::default());
+    {
+        let atts = [RenderPassColorAttachment {
+            view: &color_view,
+            resolve_target: None,
+            load_op: LoadOp::Clear(Color::BLACK),
+            store_op: StoreOp::Store,
+        }];
+        let mut pass = enc.begin_render_pass(&RenderPassDescriptor {
+            label: None,
+            color_attachments: &atts,
+            depth_stencil_attachment: Some(RenderPassDepthStencilAttachment {
+                view: &depth_view,
+                depth_load_op: Some(LoadOp::Clear(1.0)),
+                depth_store_op: Some(StoreOp::Store),
+                stencil_load_op: None,
+                stencil_store_op: None,
+            }),
+        });
+        pass.set_pipeline(&pipe);
+        pass.set_vertex_buffer(0, &vbuf, 0);
+        pass.draw(6, 1, 0, 0);
+    }
+    enc.copy_texture_to_buffer(
+        TexelCopyTextureInfo {
+            texture: &color_tex,
+            mip_level: 0,
+            origin: Origin3d::ZERO,
+            aspect: TextureAspect::All,
+        },
+        TexelCopyBufferInfo {
+            buffer: &rb,
+            layout: TexelCopyBufferLayout {
+                offset: 0,
+                bytes_per_row: Some(w * 4),
+                rows_per_image: Some(h),
+            },
+        },
+        Extent3d::d2(w, h),
+    );
+    queue.submit(vec![enc.finish()]).unwrap();
+
+    let px = rb.read_blocking(&device, 0, (w * h * 4) as u64).unwrap();
+    // Corner (0, 0) was not covered by green triangle -> RED from triangle 2
+    assert_eq!(&px[0..4], &[255, 0, 0, 255]);
+    // Center (16, 16) was covered by closer green triangle (z=0.2 < z=0.8) -> stays GREEN!
+    let mid = ((16 * w + 16) * 4) as usize;
+    assert_eq!(&px[mid..mid + 4], &[0, 255, 0, 255]);
+}
+
+#[cfg(target_os = "macos")]
+#[test]
+fn metal_wgsl_storage_texture_switch_and_alias() {
+    let instance = Instance::new(Backends::METAL);
+    let adapter = instance
+        .request_adapter(&RequestAdapterOptions::default())
+        .unwrap();
+    let (device, queue) = adapter
+        .request_device(&DeviceDescriptor::default())
+        .unwrap();
+
+    let wgsl = r#"
+alias Rgba = vec4<f32>;
+
+@group(0) @binding(0) var out_tex: texture_storage_2d<rgba8unorm, write>;
+
+@compute @workgroup_size(4, 4, 1)
+fn paint(@builtin(global_invocation_id) gid: vec3<u32>) {
+    let qx = gid.x / 4u;
+    let qy = gid.y / 4u;
+    let quad = qy * 2u + qx;
+    var color: Rgba = Rgba(0.0, 0.0, 0.0, 1.0);
+    switch quad {
+        case 0u: {
+            color = Rgba(1.0, 0.0, 0.0, 1.0);
+        }
+        case 1u: {
+            color = Rgba(0.0, 1.0, 0.0, 1.0);
+        }
+        case 2u: {
+            color = Rgba(0.0, 0.0, 1.0, 1.0);
+        }
+        default: {
+            color = Rgba(1.0, 1.0, 0.0, 1.0);
+        }
+    }
+    textureStore(out_tex, gid.xy, color);
+}
+"#;
+
+    let shader = device
+        .create_shader_module(&ShaderModuleDescriptor {
+            label: Some("storage_tex_wgsl"),
+            source: ShaderSource::Wgsl(wgsl),
+        })
+        .unwrap();
+
+    let bgl = device.create_bind_group_layout(&BindGroupLayoutDescriptor {
+        label: None,
+        entries: &[BindGroupLayoutEntry {
+            binding: 0,
+            visibility: ShaderStages::COMPUTE,
+            ty: BindingType::StorageTexture {
+                access: StorageTextureAccess::WriteOnly,
+                format: TextureFormat::Rgba8Unorm,
+                view_dimension: TextureViewDimension::D2,
+            },
+        }],
+    });
+    let pipe = device
+        .create_compute_pipeline(&ComputePipelineDescriptor {
+            label: None,
+            layout: None,
+            module: &shader,
+            entry_point: "paint",
+            workgroup_size: [0, 0, 0],
+        })
+        .unwrap();
+
+    let w = 8u32;
+    let h = 8u32;
+    let tex = device
+        .create_texture(&TextureDescriptor {
+            label: None,
+            size: Extent3d::d2(w, h),
+            mip_level_count: 1,
+            sample_count: 1,
+            dimension: TextureDimension::D2,
+            format: TextureFormat::Rgba8Unorm,
+            usage: TextureUsages::STORAGE_BINDING | TextureUsages::COPY_SRC,
+        })
+        .unwrap();
+    let view = tex.create_view(&TextureViewDescriptor::default()).unwrap();
+    let bg = device
+        .create_bind_group(&BindGroupDescriptor {
+            label: None,
+            layout: &bgl,
+            entries: &[BindGroupEntry {
+                binding: 0,
+                resource: BindingResource::TextureView(&view),
+            }],
+        })
+        .unwrap();
+    let rb = device
+        .create_buffer(&BufferDescriptor {
+            label: None,
+            size: (w * h * 4) as u64,
+            usage: BufferUsages::COPY_DST | BufferUsages::MAP_READ,
+            mapped_at_creation: false,
+        })
+        .unwrap();
+
+    let mut enc = device.create_command_encoder(&CommandEncoderDescriptor::default());
+    {
+        let mut pass = enc.begin_compute_pass();
+        pass.set_pipeline(&pipe);
+        pass.set_bind_group(0, &bg);
+        pass.dispatch_workgroups(2, 2, 1); // 2x2 groups of 4x4 = 8x8 pixels
+    }
+    enc.copy_texture_to_buffer(
+        TexelCopyTextureInfo {
+            texture: &tex,
+            mip_level: 0,
+            origin: Origin3d::ZERO,
+            aspect: TextureAspect::All,
+        },
+        TexelCopyBufferInfo {
+            buffer: &rb,
+            layout: TexelCopyBufferLayout {
+                offset: 0,
+                bytes_per_row: Some(w * 4),
+                rows_per_image: Some(h),
+            },
+        },
+        Extent3d::d2(w, h),
+    );
+    queue.submit(vec![enc.finish()]).unwrap();
+
+    let px = rb.read_blocking(&device, 0, (w * h * 4) as u64).unwrap();
+    // Quadrant 0 (1, 1) -> Red
+    let q0 = ((1 * w + 1) * 4) as usize;
+    assert_eq!(&px[q0..q0 + 4], &[255, 0, 0, 255]);
+    // Quadrant 1 (6, 1) -> Green
+    let q1 = ((1 * w + 6) * 4) as usize;
+    assert_eq!(&px[q1..q1 + 4], &[0, 255, 0, 255]);
+    // Quadrant 2 (1, 6) -> Blue
+    let q2 = ((6 * w + 1) * 4) as usize;
+    assert_eq!(&px[q2..q2 + 4], &[0, 0, 255, 255]);
+    // Quadrant 3 (6, 6) -> Yellow
+    let q3 = ((6 * w + 6) * 4) as usize;
+    assert_eq!(&px[q3..q3 + 4], &[255, 255, 0, 255]);
+}
+
+#[test]
+fn spirv_control_flow_sampling_and_helper_call() {
+    let wgsl = r#"
+@group(0) @binding(0) var tex: texture_2d<f32>;
+@group(0) @binding(1) var smp: sampler;
+
+fn boost(x: f32) -> f32 {
+    return x * 2.0;
+}
+
+@fragment
+fn fs_main(@location(0) uv: vec2<f32>) -> @location(0) vec4<f32> {
+    var acc: f32 = 0.0;
+    var i: u32 = 0u;
+    while i < 4u {
+        acc += 0.25;
+        i += 1u;
+    }
+    let s = textureSample(tex, smp, uv);
+    if acc > 0.5 {
+        let b = boost(acc);
+        return vec4<f32>(s.x * b, s.y, s.z, 1.0);
+    }
+    return s;
+}
+"#;
+    let spv = wgsl_to_spirv(wgsl).unwrap();
+    let mut has_sel_merge = false;
+    let mut has_loop_merge = false;
+    let mut has_branch_cond = false;
+    let mut has_sample = false;
+    let mut has_call = false;
+    let mut pc = 5usize;
+    while pc < spv.len() {
+        let word = spv[pc];
+        let wc = (word >> 16) as usize;
+        let op = (word & 0xffff) as u16;
+        assert!(wc >= 1 && pc + wc <= spv.len());
+        match op {
+            57 => has_call = true,         // OpFunctionCall
+            87 => has_sample = true,       // OpImageSampleImplicitLod
+            246 => has_loop_merge = true,  // OpLoopMerge
+            247 => has_sel_merge = true,   // OpSelectionMerge
+            250 => has_branch_cond = true, // OpBranchConditional
+            _ => {}
+        }
+        pc += wc;
+    }
+    assert!(has_sel_merge && has_loop_merge && has_branch_cond && has_sample && has_call);
+}
+
+#[cfg(target_os = "macos")]
+#[test]
+fn metal_wgsl_workgroup_shared_memory_barrier() {
+    let instance = Instance::new(Backends::METAL);
+    let adapter = instance
+        .request_adapter(&RequestAdapterOptions::default())
+        .unwrap();
+    let (device, queue) = adapter
+        .request_device(&DeviceDescriptor::default())
+        .unwrap();
+
+    let wgsl = r#"
+@group(0) @binding(0) var<storage, read> src: array<f32>;
+@group(0) @binding(1) var<storage, read_write> dst: array<f32>;
+var<workgroup> shared: array<f32, 64>;
+
+@compute @workgroup_size(64)
+fn reverse_block(@builtin(local_invocation_id) lid: vec3<u32>) {
+    let i = lid.x;
+    shared[i] = src[i];
+    workgroupBarrier();
+    dst[i] = shared[63u - i];
+}
+"#;
+    let shader = device
+        .create_shader_module(&ShaderModuleDescriptor {
+            label: Some("wg_rev"),
+            source: ShaderSource::Wgsl(wgsl),
+        })
+        .unwrap();
+    let bgl = device.create_bind_group_layout(&BindGroupLayoutDescriptor {
+        label: None,
+        entries: &[
+            BindGroupLayoutEntry {
+                binding: 0,
+                visibility: ShaderStages::COMPUTE,
+                ty: BindingType::Buffer {
+                    ty: BufferBindingType::Storage { read_only: true },
+                },
+            },
+            BindGroupLayoutEntry {
+                binding: 1,
+                visibility: ShaderStages::COMPUTE,
+                ty: BindingType::Buffer {
+                    ty: BufferBindingType::Storage { read_only: false },
+                },
+            },
+        ],
+    });
+    let pipe = device
+        .create_compute_pipeline(&ComputePipelineDescriptor {
+            label: None,
+            layout: None,
+            module: &shader,
+            entry_point: "reverse_block",
+            workgroup_size: [0, 0, 0],
+        })
+        .unwrap();
+
+    let mut data = Vec::with_capacity(64);
+    for i in 0..64 {
+        data.push(i as f32);
+    }
+    let in_buf = device
+        .create_buffer_init(&BufferInitDescriptor {
+            label: None,
+            contents: &f32_slice_to_bytes(&data),
+            usage: BufferUsages::STORAGE,
+        })
+        .unwrap();
+    let out_buf = device
+        .create_buffer(&BufferDescriptor {
+            label: None,
+            size: 64 * 4,
+            usage: BufferUsages::STORAGE | BufferUsages::MAP_READ,
+            mapped_at_creation: false,
+        })
+        .unwrap();
+    let bg = device
+        .create_bind_group(&BindGroupDescriptor {
+            label: None,
+            layout: &bgl,
+            entries: &[
+                BindGroupEntry {
+                    binding: 0,
+                    resource: BindingResource::Buffer {
+                        buffer: &in_buf,
+                        offset: 0,
+                        size: None,
+                    },
+                },
+                BindGroupEntry {
+                    binding: 1,
+                    resource: BindingResource::Buffer {
+                        buffer: &out_buf,
+                        offset: 0,
+                        size: None,
+                    },
+                },
+            ],
+        })
+        .unwrap();
+
+    let mut enc = device.create_command_encoder(&CommandEncoderDescriptor::default());
+    {
+        let mut pass = enc.begin_compute_pass();
+        pass.set_pipeline(&pipe);
+        pass.set_bind_group(0, &bg);
+        pass.dispatch_workgroups(1, 1, 1);
+    }
+    queue.submit(vec![enc.finish()]).unwrap();
+    let got = bytes_to_f32_vec(&out_buf.read_blocking(&device, 0, 64 * 4).unwrap());
+    for i in 0..64 {
+        assert!((got[i] - (63 - i) as f32).abs() < 1e-5);
+    }
+}
+
+#[cfg(target_os = "macos")]
+#[test]
+fn metal_indirect_draw_dynamic_offset_and_msaa_resolve() {
+    let instance = Instance::new(Backends::METAL);
+    let adapter = instance
+        .request_adapter(&RequestAdapterOptions::default())
+        .unwrap();
+    let (device, queue) = adapter
+        .request_device(&DeviceDescriptor::default())
+        .unwrap();
+
+    let wgsl = r#"
+@group(0) @binding(0) var<uniform> color: vec4<f32>;
+
+@vertex
+fn vs_main(@builtin(vertex_index) vid: u32) -> @builtin(position) vec4<f32> {
+    let positions = array<vec2<f32>, 3>(
+        vec2<f32>(-1.0, -1.0),
+        vec2<f32>(3.0, -1.0),
+        vec2<f32>(-1.0, 3.0)
+    );
+    return vec4<f32>(positions[vid], 0.0, 1.0);
+}
+
+@fragment
+fn fs_main() -> @location(0) vec4<f32> {
+    return color;
+}
+"#;
+    let shader = device
+        .create_shader_module(&ShaderModuleDescriptor {
+            label: Some("ind_msaa"),
+            source: ShaderSource::Wgsl(wgsl),
+        })
+        .unwrap();
+
+    let bgl = device.create_bind_group_layout(&BindGroupLayoutDescriptor {
+        label: None,
+        entries: &[BindGroupLayoutEntry {
+            binding: 0,
+            visibility: ShaderStages::FRAGMENT,
+            ty: BindingType::Buffer {
+                ty: BufferBindingType::Uniform,
+            },
+        }],
+    });
+    // Pack two colors at offset 0 (red) and offset 256 (magenta)
+    let mut udata = vec![0u8; 512];
+    let c0 = f32_slice_to_bytes(&[1.0, 0.0, 0.0, 1.0]);
+    let c1 = f32_slice_to_bytes(&[1.0, 0.0, 1.0, 1.0]);
+    udata[0..16].copy_from_slice(&c0);
+    udata[256..272].copy_from_slice(&c1);
+    let ubuf = device
+        .create_buffer_init(&BufferInitDescriptor {
+            label: None,
+            contents: &udata,
+            usage: BufferUsages::UNIFORM,
+        })
+        .unwrap();
+    let bg = device
+        .create_bind_group(&BindGroupDescriptor {
+            label: None,
+            layout: &bgl,
+            entries: &[BindGroupEntry {
+                binding: 0,
+                resource: BindingResource::Buffer {
+                    buffer: &ubuf,
+                    offset: 0,
+                    size: Some(16),
+                },
+            }],
+        })
+        .unwrap();
+
+    // Indirect draw args: vertexCount=3, instanceCount=1, vertexStart=0, baseInstance=0
+    let mut ind_bytes = Vec::with_capacity(16);
+    for v in [3u32, 1u32, 0u32, 0u32] {
+        ind_bytes.extend_from_slice(&v.to_le_bytes());
+    }
+    let ind_buf = device
+        .create_buffer_init(&BufferInitDescriptor {
+            label: None,
+            contents: &ind_bytes,
+            usage: BufferUsages::INDIRECT,
+        })
+        .unwrap();
+
+    let targets = [ColorTargetState::opaque(TextureFormat::Rgba8Unorm)];
+    let pipe = device
+        .create_render_pipeline(&RenderPipelineDescriptor {
+            label: None,
+            layout: None,
+            vertex: VertexState {
+                module: &shader,
+                entry_point: "vs_main",
+                buffers: &[],
+            },
+            primitive: PrimitiveState::default(),
+            depth_stencil: None,
+            multisample: MultisampleState {
+                count: 4,
+                mask: !0u64,
+                alpha_to_coverage_enabled: false,
+            },
+            fragment: Some(FragmentState {
+                module: &shader,
+                entry_point: "fs_main",
+                targets: &targets,
+            }),
+        })
+        .unwrap();
+
+    let w = 16u32;
+    let h = 16u32;
+    let msaa_tex = device
+        .create_texture(&TextureDescriptor {
+            label: Some("msaa_4x"),
+            size: Extent3d::d2(w, h),
+            mip_level_count: 1,
+            sample_count: 4,
+            dimension: TextureDimension::D2,
+            format: TextureFormat::Rgba8Unorm,
+            usage: TextureUsages::RENDER_ATTACHMENT,
+        })
+        .unwrap();
+    let resolve_tex = device
+        .create_texture(&TextureDescriptor {
+            label: Some("resolve_1x"),
+            size: Extent3d::d2(w, h),
+            mip_level_count: 1,
+            sample_count: 1,
+            dimension: TextureDimension::D2,
+            format: TextureFormat::Rgba8Unorm,
+            usage: TextureUsages::RENDER_ATTACHMENT | TextureUsages::COPY_SRC,
+        })
+        .unwrap();
+    let msaa_view = msaa_tex
+        .create_view(&TextureViewDescriptor::default())
+        .unwrap();
+    let resolve_view = resolve_tex
+        .create_view(&TextureViewDescriptor::default())
+        .unwrap();
+    let rb = device
+        .create_buffer(&BufferDescriptor {
+            label: None,
+            size: (w * h * 4) as u64,
+            usage: BufferUsages::COPY_DST | BufferUsages::MAP_READ,
+            mapped_at_creation: false,
+        })
+        .unwrap();
+
+    let mut enc = device.create_command_encoder(&CommandEncoderDescriptor::default());
+    {
+        let atts = [RenderPassColorAttachment {
+            view: &msaa_view,
+            resolve_target: Some(&resolve_view),
+            load_op: LoadOp::Clear(Color::BLACK),
+            store_op: StoreOp::Discard,
+        }];
+        let mut pass = enc.begin_render_pass(&RenderPassDescriptor {
+            label: None,
+            color_attachments: &atts,
+            depth_stencil_attachment: None,
+        });
+        pass.set_pipeline(&pipe);
+        // Select dynamic offset 256 -> magenta color!
+        pass.set_bind_group_with_offsets(0, &bg, &[256]);
+        pass.draw_indirect(&ind_buf, 0);
+    }
+    enc.copy_texture_to_buffer(
+        TexelCopyTextureInfo {
+            texture: &resolve_tex,
+            mip_level: 0,
+            origin: Origin3d::ZERO,
+            aspect: TextureAspect::All,
+        },
+        TexelCopyBufferInfo {
+            buffer: &rb,
+            layout: TexelCopyBufferLayout {
+                offset: 0,
+                bytes_per_row: Some(w * 4),
+                rows_per_image: Some(h),
+            },
+        },
+        Extent3d::d2(w, h),
+    );
+    queue.submit(vec![enc.finish()]).unwrap();
+
+    let px = rb.read_blocking(&device, 0, (w * h * 4) as u64).unwrap();
+    // Resolved 4x MSAA fullscreen triangle drawn indirectly with dynamic offset 256 -> MAGENTA!
+    assert_eq!(&px[0..4], &[255, 0, 255, 255]);
+    let mid = ((8 * w + 8) * 4) as usize;
+    assert_eq!(&px[mid..mid + 4], &[255, 0, 255, 255]);
+}
+
+#[test]
+fn spirv_struct_io_and_uniform_struct() {
+    let wgsl = r#"
+struct Uniforms {
+    mvp: mat4x4<f32>,
+    tint: vec4<f32>,
+};
+
+@group(0) @binding(0) var<uniform> u: Uniforms;
+
+struct VertexIn {
+    @location(0) pos: vec3<f32>,
+    @location(1) color: vec4<f32>,
+};
+
+struct VertexOut {
+    @builtin(position) pos: vec4<f32>,
+    @location(0) color: vec4<f32>,
+};
+
+@vertex
+fn vs_main(v: VertexIn) -> VertexOut {
+    var out: VertexOut;
+    out.pos = u.mvp * vec4<f32>(v.pos, 1.0);
+    out.color = v.color * u.tint;
+    return out;
+}
+
+@fragment
+fn fs_main(in: VertexOut) -> @location(0) vec4<f32> {
+    return in.color;
+}
+"#;
+    let spv = wgsl_to_spirv(wgsl).unwrap();
+    assert_eq!(spv[0], 0x07230203);
+    let mut has_struct = false;
+    let mut has_offset_64 = false;
+    let mut has_col_major = false;
+    let mut has_mat_stride_16 = false;
+    let mut has_builtin_pos = false;
+    let mut has_mat_mul = false;
+    let mut has_extract = false;
+    let mut has_construct = false;
+    let mut entry_points = 0u32;
+    let mut pc = 5usize;
+    while pc < spv.len() {
+        let word = spv[pc];
+        let wc = (word >> 16) as usize;
+        let op = (word & 0xffff) as u16;
+        assert!(wc >= 1 && pc + wc <= spv.len());
+        match op {
+            15 => entry_points += 1, // OpEntryPoint
+            30 => has_struct = true, // OpTypeStruct
+            71 => {
+                // OpDecorate BuiltIn(11) Position(0)
+                if wc >= 4 && spv[pc + 2] == 11 && spv[pc + 3] == 0 {
+                    has_builtin_pos = true;
+                }
+            }
+            72 => {
+                // OpMemberDecorate
+                if wc >= 5 && spv[pc + 3] == 35 && spv[pc + 4] == 64 {
+                    has_offset_64 = true;
+                }
+                if wc >= 4 && spv[pc + 3] == 5 {
+                    has_col_major = true;
+                }
+                if wc >= 5 && spv[pc + 3] == 7 && spv[pc + 4] == 16 {
+                    has_mat_stride_16 = true;
+                }
+            }
+            80 => has_construct = true, // OpCompositeConstruct
+            81 => has_extract = true,   // OpCompositeExtract
+            145 => has_mat_mul = true,  // OpMatrixTimesVector
+            _ => {}
+        }
+        pc += wc;
+    }
+    assert_eq!(entry_points, 2);
+    assert!(has_struct && has_offset_64 && has_col_major && has_mat_stride_16);
+    assert!(has_builtin_pos && has_mat_mul && has_extract && has_construct);
+}
+
+#[cfg(target_os = "macos")]
+#[test]
+fn metal_wgsl_helper_global_forwarding() {
+    let instance = Instance::new(Backends::METAL);
+    let adapter = instance
+        .request_adapter(&RequestAdapterOptions::default())
+        .unwrap();
+    let (device, queue) = adapter
+        .request_device(&DeviceDescriptor::default())
+        .unwrap();
+
+    let wgsl = r#"
+struct Params {
+    scale: f32,
+    bias: f32,
+};
+
+@group(0) @binding(0) var<uniform> params: Params;
+@group(0) @binding(1) var<storage, read> src: array<f32>;
+@group(0) @binding(2) var<storage, read_write> dst: array<f32>;
+
+fn fetch_scaled(idx: u32) -> f32 {
+    return src[idx] * params.scale;
+}
+
+fn compute_val(idx: u32) -> f32 {
+    return fetch_scaled(idx) + params.bias;
+}
+
+@compute @workgroup_size(64)
+fn run_helper_fwd(@builtin(global_invocation_id) gid: vec3<u32>) {
+    let i = gid.x;
+    dst[i] = compute_val(i);
+}
+"#;
+    let shader = device
+        .create_shader_module(&ShaderModuleDescriptor {
+            label: Some("helper_fwd"),
+            source: ShaderSource::Wgsl(wgsl),
+        })
+        .unwrap();
+
+    let bgl = device.create_bind_group_layout(&BindGroupLayoutDescriptor {
+        label: None,
+        entries: &[
+            BindGroupLayoutEntry {
+                binding: 0,
+                visibility: ShaderStages::COMPUTE,
+                ty: BindingType::Buffer {
+                    ty: BufferBindingType::Uniform,
+                },
+            },
+            BindGroupLayoutEntry {
+                binding: 1,
+                visibility: ShaderStages::COMPUTE,
+                ty: BindingType::Buffer {
+                    ty: BufferBindingType::Storage { read_only: true },
+                },
+            },
+            BindGroupLayoutEntry {
+                binding: 2,
+                visibility: ShaderStages::COMPUTE,
+                ty: BindingType::Buffer {
+                    ty: BufferBindingType::Storage { read_only: false },
+                },
+            },
+        ],
+    });
+    let pipe = device
+        .create_compute_pipeline(&ComputePipelineDescriptor {
+            label: None,
+            layout: None,
+            module: &shader,
+            entry_point: "run_helper_fwd",
+            workgroup_size: [0, 0, 0],
+        })
+        .unwrap();
+
+    let ubuf = device
+        .create_buffer_init(&BufferInitDescriptor {
+            label: None,
+            contents: &f32_slice_to_bytes(&[3.0, 5.0, 0.0, 0.0]),
+            usage: BufferUsages::UNIFORM,
+        })
+        .unwrap();
+    let mut src_vals = Vec::with_capacity(64);
+    for i in 0..64 {
+        src_vals.push(i as f32);
+    }
+    let in_buf = device
+        .create_buffer_init(&BufferInitDescriptor {
+            label: None,
+            contents: &f32_slice_to_bytes(&src_vals),
+            usage: BufferUsages::STORAGE,
+        })
+        .unwrap();
+    let out_buf = device
+        .create_buffer(&BufferDescriptor {
+            label: None,
+            size: 64 * 4,
+            usage: BufferUsages::STORAGE | BufferUsages::MAP_READ,
+            mapped_at_creation: false,
+        })
+        .unwrap();
+    let bg = device
+        .create_bind_group(&BindGroupDescriptor {
+            label: None,
+            layout: &bgl,
+            entries: &[
+                BindGroupEntry {
+                    binding: 0,
+                    resource: BindingResource::Buffer {
+                        buffer: &ubuf,
+                        offset: 0,
+                        size: None,
+                    },
+                },
+                BindGroupEntry {
+                    binding: 1,
+                    resource: BindingResource::Buffer {
+                        buffer: &in_buf,
+                        offset: 0,
+                        size: None,
+                    },
+                },
+                BindGroupEntry {
+                    binding: 2,
+                    resource: BindingResource::Buffer {
+                        buffer: &out_buf,
+                        offset: 0,
+                        size: None,
+                    },
+                },
+            ],
+        })
+        .unwrap();
+
+    let mut enc = device.create_command_encoder(&CommandEncoderDescriptor::default());
+    {
+        let mut pass = enc.begin_compute_pass();
+        pass.set_pipeline(&pipe);
+        pass.set_bind_group(0, &bg);
+        pass.dispatch_workgroups(1, 1, 1);
+    }
+    queue.submit(vec![enc.finish()]).unwrap();
+    let got = bytes_to_f32_vec(&out_buf.read_blocking(&device, 0, 64 * 4).unwrap());
+    for i in 0..64 {
+        let expected = (i as f32) * 3.0 + 5.0;
+        assert!((got[i] - expected).abs() < 1e-4);
+    }
+}
+
+#[test]
+fn gpu_stencil_mask_and_blend_constant() {
+    let Some((device, queue)) = try_request_gpu() else {
+        return;
+    };
+
+    let wgsl = r#"
+@vertex
+fn vs_pos(@location(0) pos: vec2<f32>) -> @builtin(position) vec4<f32> {
+    return vec4<f32>(pos, 0.0, 1.0);
+}
+
+@fragment
+fn fs_white() -> @location(0) vec4<f32> {
+    return vec4<f32>(0.0, 1.0, 0.0, 1.0);
+}
+"#;
+    let shader = device
+        .create_shader_module(&ShaderModuleDescriptor {
+            label: Some("stencil_wgsl"),
+            source: ShaderSource::Wgsl(wgsl),
+        })
+        .unwrap();
+
+    let attrs = [VertexAttribute {
+        format: VertexFormat::Float32x2,
+        offset: 0,
+        shader_location: 0,
+    }];
+    let vbl = [VertexBufferLayout {
+        array_stride: 8,
+        step_mode: VertexStepMode::Vertex,
+        attributes: &attrs,
+    }];
+
+    // Pipeline 1: write stencil = ref (1) inside small center triangle, no color write
+    let mask_targets = [ColorTargetState {
+        format: TextureFormat::Rgba8Unorm,
+        blend: None,
+        write_mask: ColorWrites::NONE,
+    }];
+    let write_face = StencilFaceState {
+        compare: CompareFunction::Always,
+        fail_op: StencilOperation::Keep,
+        depth_fail_op: StencilOperation::Keep,
+        pass_op: StencilOperation::Replace,
+    };
+    let mask_pipe = device
+        .create_render_pipeline(&RenderPipelineDescriptor {
+            label: Some("stencil_write"),
+            layout: None,
+            vertex: VertexState {
+                module: &shader,
+                entry_point: "vs_pos",
+                buffers: &vbl,
+            },
+            primitive: PrimitiveState::default(),
+            depth_stencil: Some(DepthStencilState {
+                format: TextureFormat::Depth32FloatStencil8,
+                depth_write_enabled: false,
+                depth_compare: CompareFunction::Always,
+                stencil: StencilState {
+                    front: write_face,
+                    back: write_face,
+                    read_mask: 0xff,
+                    write_mask: 0xff,
+                },
+            }),
+            multisample: MultisampleState::default(),
+            fragment: Some(FragmentState {
+                module: &shader,
+                entry_point: "fs_white",
+                targets: &mask_targets,
+            }),
+        })
+        .unwrap();
+
+    // Pipeline 2: pass only where stencil == ref (1), modulated by BlendFactor::Constant!
+    let blend_targets = [ColorTargetState {
+        format: TextureFormat::Rgba8Unorm,
+        blend: Some(BlendState {
+            color: BlendComponent {
+                src_factor: BlendFactor::Constant,
+                dst_factor: BlendFactor::Zero,
+                operation: BlendOperation::Add,
+            },
+            alpha: BlendComponent::REPLACE,
+        }),
+        write_mask: ColorWrites::ALL,
+    }];
+    let test_face = StencilFaceState {
+        compare: CompareFunction::Equal,
+        fail_op: StencilOperation::Keep,
+        depth_fail_op: StencilOperation::Keep,
+        pass_op: StencilOperation::Keep,
+    };
+    let draw_pipe = device
+        .create_render_pipeline(&RenderPipelineDescriptor {
+            label: Some("stencil_test"),
+            layout: None,
+            vertex: VertexState {
+                module: &shader,
+                entry_point: "vs_pos",
+                buffers: &vbl,
+            },
+            primitive: PrimitiveState::default(),
+            depth_stencil: Some(DepthStencilState {
+                format: TextureFormat::Depth32FloatStencil8,
+                depth_write_enabled: false,
+                depth_compare: CompareFunction::Always,
+                stencil: StencilState {
+                    front: test_face,
+                    back: test_face,
+                    read_mask: 0xff,
+                    write_mask: 0x00,
+                },
+            }),
+            multisample: MultisampleState::default(),
+            fragment: Some(FragmentState {
+                module: &shader,
+                entry_point: "fs_white",
+                targets: &blend_targets,
+            }),
+        })
+        .unwrap();
+
+    // Vertices 0..3: center triangle; Vertices 3..6: fullscreen triangle
+    let verts: [f32; 12] = [
+        0.0, 0.5, -0.5, -0.5, 0.5, -0.5, // center
+        -1.0, -1.0, 3.0, -1.0, -1.0, 3.0, // fullscreen
+    ];
+    let vbuf = device
+        .create_buffer_init(&BufferInitDescriptor {
+            label: None,
+            contents: &f32_slice_to_bytes(&verts),
+            usage: BufferUsages::VERTEX,
+        })
+        .unwrap();
+
+    let w = 32u32;
+    let h = 32u32;
+    let color_tex = device
+        .create_texture(&TextureDescriptor {
+            label: None,
+            size: Extent3d::d2(w, h),
+            mip_level_count: 1,
+            sample_count: 1,
+            dimension: TextureDimension::D2,
+            format: TextureFormat::Rgba8Unorm,
+            usage: TextureUsages::RENDER_ATTACHMENT | TextureUsages::COPY_SRC,
+        })
+        .unwrap();
+    let ds_tex = device
+        .create_texture(&TextureDescriptor {
+            label: None,
+            size: Extent3d::d2(w, h),
+            mip_level_count: 1,
+            sample_count: 1,
+            dimension: TextureDimension::D2,
+            format: TextureFormat::Depth32FloatStencil8,
+            usage: TextureUsages::RENDER_ATTACHMENT,
+        })
+        .unwrap();
+    let color_view = color_tex
+        .create_view(&TextureViewDescriptor::default())
+        .unwrap();
+    let ds_view = ds_tex
+        .create_view(&TextureViewDescriptor::default())
+        .unwrap();
+    let rb = device
+        .create_buffer(&BufferDescriptor {
+            label: None,
+            size: (w * h * 4) as u64,
+            usage: BufferUsages::COPY_DST | BufferUsages::MAP_READ,
+            mapped_at_creation: false,
+        })
+        .unwrap();
+
+    let mut enc = device.create_command_encoder(&CommandEncoderDescriptor::default());
+    {
+        let atts = [RenderPassColorAttachment {
+            view: &color_view,
+            resolve_target: None,
+            load_op: LoadOp::Clear(Color::BLACK),
+            store_op: StoreOp::Store,
+        }];
+        let mut pass = enc.begin_render_pass(&RenderPassDescriptor {
+            label: None,
+            color_attachments: &atts,
+            depth_stencil_attachment: Some(RenderPassDepthStencilAttachment {
+                view: &ds_view,
+                depth_load_op: Some(LoadOp::Clear(1.0)),
+                depth_store_op: Some(StoreOp::Discard),
+                stencil_load_op: Some(LoadOp::Clear(0)),
+                stencil_store_op: Some(StoreOp::Discard),
+            }),
+        });
+        pass.set_vertex_buffer(0, &vbuf, 0);
+        // Step 1: mark stencil = 1 in center triangle
+        pass.set_pipeline(&mask_pipe);
+        pass.set_stencil_reference(1);
+        pass.draw(3, 1, 0, 0);
+        // Step 2: draw fullscreen green where stencil == 1, scaled by blend constant 0.5
+        pass.set_pipeline(&draw_pipe);
+        pass.set_stencil_reference(1);
+        pass.set_blend_constant(Color::new(0.5, 0.5, 0.5, 1.0));
+        pass.draw(3, 1, 3, 0);
+    }
+    enc.copy_texture_to_buffer(
+        TexelCopyTextureInfo {
+            texture: &color_tex,
+            mip_level: 0,
+            origin: Origin3d::ZERO,
+            aspect: TextureAspect::All,
+        },
+        TexelCopyBufferInfo {
+            buffer: &rb,
+            layout: TexelCopyBufferLayout {
+                offset: 0,
+                bytes_per_row: Some(w * 4),
+                rows_per_image: Some(h),
+            },
+        },
+        Extent3d::d2(w, h),
+    );
+    queue.submit(vec![enc.finish()]).unwrap();
+
+    let px = rb.read_blocking(&device, 0, (w * h * 4) as u64).unwrap();
+    // Corner (0, 0) outside stencil mask -> stays BLACK
+    assert_eq!(&px[0..4], &[0, 0, 0, 255]);
+    // Center (16, 16) inside stencil mask -> green * 0.5 (~128)
+    let mid = ((16 * w + 16) * 4) as usize;
+    assert_eq!(px[mid], 0);
+    assert!(px[mid + 1] >= 126 && px[mid + 1] <= 129);
+    assert_eq!(px[mid + 2], 0);
+    assert_eq!(px[mid + 3], 255);
+}
+
+#[test]
+fn wgsl_compiler_to_hlsl_compute_and_render() {
+    let compute_wgsl = r#"
+@group(0) @binding(0) var<storage, read> src: array<f32>;
+@group(0) @binding(1) var<storage, read_write> dst: array<f32>;
+var<workgroup> shared_buf: array<f32, 64>;
+
+@compute @workgroup_size(64, 1, 1)
+fn main(@builtin(global_invocation_id) gid: vec3<u32>, @builtin(local_invocation_id) lid: vec3<u32>) {
+    shared_buf[lid.x] = src[gid.x];
+    workgroupBarrier();
+    dst[gid.x] = shared_buf[63u - lid.x];
+}
+"#;
+    let c_hlsl = wgsl_to_hlsl(compute_wgsl).unwrap();
+    assert!(c_hlsl.contains("StructuredBuffer<float> src : register(t0, space0);"));
+    assert!(c_hlsl.contains("RWStructuredBuffer<float> dst : register(u1, space0);"));
+    assert!(c_hlsl.contains("groupshared float shared_buf[64];"));
+    assert!(c_hlsl.contains("[numthreads(64, 1, 1)]"));
+    assert!(c_hlsl.contains("SV_DispatchThreadID"));
+    assert!(c_hlsl.contains("SV_GroupThreadID"));
+    assert!(c_hlsl.contains("GroupMemoryBarrierWithGroupSync()"));
+
+    let render_wgsl = r#"
+struct Uniforms {
+    mvp: mat4x4<f32>,
+    tint: vec4<f32>,
+};
+
+@group(0) @binding(0) var<uniform> u: Uniforms;
+@group(1) @binding(0) var tex: texture_2d<f32>;
+@group(1) @binding(1) var smp: sampler;
+
+struct VertexIn {
+    @location(0) pos: vec3<f32>,
+    @location(1) uv: vec2<f32>,
+};
+
+struct VertexOut {
+    @builtin(position) pos: vec4<f32>,
+    @location(0) uv: vec2<f32>,
+    @location(1) @interpolate(flat) id: u32,
+};
+
+@vertex
+fn vs_main(v: VertexIn, @builtin(vertex_index) vid: u32) -> VertexOut {
+    var out: VertexOut;
+    out.pos = u.mvp * vec4<f32>(v.pos, 1.0);
+    out.uv = v.uv;
+    out.id = vid;
+    return out;
+}
+
+@fragment
+fn fs_main(in: VertexOut) -> @location(0) vec4<f32> {
+    let s = textureSample(tex, smp, in.uv);
+    return mix(s, u.tint, fract(in.uv.x));
+}
+"#;
+    let r_hlsl = wgsl_to_hlsl(render_wgsl).unwrap();
+    assert!(r_hlsl.contains("cbuffer __cb_u : register(b0, space0)"));
+    assert!(r_hlsl.contains("Texture2D<float4> tex : register(t0, space1);"));
+    assert!(r_hlsl.contains("SamplerState smp : register(s1, space1);"));
+    assert!(r_hlsl.contains("float4 pos : SV_Position;"));
+    assert!(r_hlsl.contains("nointerpolation uint id : TEXCOORD1;"));
+    assert!(r_hlsl.contains("uint vid : SV_VertexID"));
+    assert!(r_hlsl.contains("mul(u.mvp, float4(v.pos, 1.0))"));
+    assert!(r_hlsl.contains("tex.Sample(smp, in.uv)"));
+    assert!(r_hlsl.contains("lerp(s, u.tint, frac(in.uv.x))"));
+    assert!(r_hlsl.contains(": SV_Target0"));
+
+    assert!(matches!(
+        wgsl_to_hlsl("fn broken( { }"),
+        Err(GpuError::ShaderCompilation(_))
+    ));
+}
+
+#[test]
+fn shader_hlsl_type_inference_spirv_swizzle_and_depth_compare() {
+    let wgsl = r#"
+@group(0) @binding(0) var shadow_map: texture_depth_2d;
+@group(0) @binding(1) var shadow_smp: sampler_comparison;
+
+struct FragIn {
+    @location(0) color: vec4<f32>,
+    @location(1) uv: vec2<f32>,
+};
+
+@fragment
+fn fs_shadow(in: FragIn) -> @location(0) vec4<f32> {
+    let rgb = in.color.bgr;
+    let shifted = rgb + vec3<f32>(0.1, 0.2, 0.3);
+    let xy = shifted.xy;
+    let lit = textureSampleCompare(shadow_map, shadow_smp, in.uv, 0.5);
+    return vec4<f32>(xy.x * lit, xy.y * lit, shifted.z, 1.0);
+}
+"#;
+    // 1. HLSL lexical type inference + depth comparison sampling
+    let hlsl = wgsl_to_hlsl(wgsl).unwrap();
+    assert!(hlsl.contains("Texture2D<float> shadow_map : register(t0, space0);"));
+    assert!(hlsl.contains("SamplerComparisonState shadow_smp : register(s1, space0);"));
+    assert!(hlsl.contains("const float3 rgb = in.color.bgr;"));
+    assert!(hlsl.contains("const float3 shifted = (rgb + float3(0.1, 0.2, 0.3));"));
+    assert!(hlsl.contains("const float2 xy = shifted.xy;"));
+    assert!(hlsl.contains("const float lit = shadow_map.SampleCmpLevelZero(shadow_smp, in.uv, 0.5);"));
+
+    // 2. MSL depth2d + sample_compare
+    let msl = wgsl_to_msl(wgsl).unwrap();
+    assert!(msl.contains("depth2d<float> shadow_map [[texture(0)]]"));
+    assert!(msl.contains("shadow_map.sample_compare(shadow_smp, in.uv, 0.5)"));
+
+    // 3. SPIR-V OpVectorShuffle (79) + OpImageSampleDrefImplicitLod (89)
+    let spv = wgsl_to_spirv(wgsl).unwrap();
+    let mut has_shuffle = false;
+    let mut has_dref_sample = false;
+    let mut pc = 5usize;
+    while pc < spv.len() {
+        let w = spv[pc];
+        let wc = (w >> 16) as usize;
+        let op = (w & 0xffff) as u16;
+        assert!(wc >= 1 && pc + wc <= spv.len());
+        if op == 79 {
+            has_shuffle = true;
+        }
+        if op == 89 {
+            has_dref_sample = true;
+        }
+        pc += wc;
+    }
+    assert!(has_shuffle && has_dref_sample);
+}
+
+#[test]
+fn cross_platform_wgsl_compute_and_render_smoke() {
+    let Some((device, queue)) = try_request_gpu() else {
+        return;
+    };
+
+    // Cross-platform WGSL compute test (runs on Metal, DX12/WARP, Vulkan/Lavapipe)
+    let c_wgsl = r#"
+@group(0) @binding(0) var<storage, read> src: array<f32>;
+@group(0) @binding(1) var<storage, read_write> dst: array<f32>;
+
+@compute @workgroup_size(16, 1, 1)
+fn double_vals(@builtin(global_invocation_id) gid: vec3<u32>) {
+    let i = gid.x;
+    dst[i] = src[i] * 2.0 + 3.0;
+}
+"#;
+    let c_mod = device
+        .create_shader_module(&ShaderModuleDescriptor {
+            label: Some("xplat_compute"),
+            source: ShaderSource::Wgsl(c_wgsl),
+        })
+        .unwrap();
+    let bgl = device.create_bind_group_layout(&BindGroupLayoutDescriptor {
+        label: None,
+        entries: &[
+            BindGroupLayoutEntry {
+                binding: 0,
+                visibility: ShaderStages::COMPUTE,
+                ty: BindingType::Buffer {
+                    ty: BufferBindingType::Storage { read_only: true },
+                },
+            },
+            BindGroupLayoutEntry {
+                binding: 1,
+                visibility: ShaderStages::COMPUTE,
+                ty: BindingType::Buffer {
+                    ty: BufferBindingType::Storage { read_only: false },
+                },
+            },
+        ],
+    });
+    let pl = device.create_pipeline_layout(&PipelineLayoutDescriptor {
+        label: None,
+        bind_group_layouts: &[&bgl],
+    });
+    let c_pipe = device
+        .create_compute_pipeline(&ComputePipelineDescriptor {
+            label: None,
+            layout: Some(&pl),
+            module: &c_mod,
+            entry_point: "double_vals",
+            workgroup_size: [16, 1, 1],
+        })
+        .unwrap();
+
+    let mut input = Vec::with_capacity(16);
+    for i in 0..16 {
+        input.push(i as f32);
+    }
+    let in_buf = device
+        .create_buffer_init(&BufferInitDescriptor {
+            label: None,
+            contents: &f32_slice_to_bytes(&input),
+            usage: BufferUsages::STORAGE | BufferUsages::COPY_DST,
+        })
+        .unwrap();
+    let out_buf = device
+        .create_buffer(&BufferDescriptor {
+            label: None,
+            size: 16 * 4,
+            usage: BufferUsages::STORAGE | BufferUsages::COPY_SRC,
+            mapped_at_creation: false,
+        })
+        .unwrap();
+    let rb_buf = device
+        .create_buffer(&BufferDescriptor {
+            label: None,
+            size: 16 * 4,
+            usage: BufferUsages::COPY_DST | BufferUsages::MAP_READ,
+            mapped_at_creation: false,
+        })
+        .unwrap();
+    let bg = device
+        .create_bind_group(&BindGroupDescriptor {
+            label: None,
+            layout: &bgl,
+            entries: &[
+                BindGroupEntry {
+                    binding: 0,
+                    resource: BindingResource::Buffer {
+                        buffer: &in_buf,
+                        offset: 0,
+                        size: None,
+                    },
+                },
+                BindGroupEntry {
+                    binding: 1,
+                    resource: BindingResource::Buffer {
+                        buffer: &out_buf,
+                        offset: 0,
+                        size: None,
+                    },
+                },
+            ],
+        })
+        .unwrap();
+
+    let mut enc = device.create_command_encoder(&CommandEncoderDescriptor::default());
+    {
+        let mut pass = enc.begin_compute_pass();
+        pass.set_pipeline(&c_pipe);
+        pass.set_bind_group(0, &bg);
+        pass.dispatch_workgroups(1, 1, 1);
+    }
+    enc.copy_buffer_to_buffer(&out_buf, 0, &rb_buf, 0, 16 * 4);
+    queue.submit(vec![enc.finish()]).unwrap();
+    let got = bytes_to_f32_vec(&rb_buf.read_blocking(&device, 0, 16 * 4).unwrap());
+    for i in 0..16 {
+        assert!((got[i] - ((i as f32) * 2.0 + 3.0)).abs() < 1e-4);
+    }
+
+    // Cross-platform WGSL offscreen render test (fullscreen cyan triangle + readback)
+    let r_wgsl = r#"
+@vertex
+fn vs_tri(@builtin(vertex_index) vid: u32) -> @builtin(position) vec4<f32> {
+    let pos = array<vec2<f32>, 3>(
+        vec2<f32>(-1.0, -1.0),
+        vec2<f32>(3.0, -1.0),
+        vec2<f32>(-1.0, 3.0)
+    );
+    return vec4<f32>(pos[vid], 0.0, 1.0);
+}
+
+@fragment
+fn fs_tri() -> @location(0) vec4<f32> {
+    return vec4<f32>(0.0, 1.0, 1.0, 1.0);
+}
+"#;
+    let r_mod = device
+        .create_shader_module(&ShaderModuleDescriptor {
+            label: Some("xplat_render"),
+            source: ShaderSource::Wgsl(r_wgsl),
+        })
+        .unwrap();
+    let targets = [ColorTargetState::opaque(TextureFormat::Rgba8Unorm)];
+    let r_pipe = device
+        .create_render_pipeline(&RenderPipelineDescriptor {
+            label: None,
+            layout: None,
+            vertex: VertexState {
+                module: &r_mod,
+                entry_point: "vs_tri",
+                buffers: &[],
+            },
+            primitive: PrimitiveState::default(),
+            depth_stencil: None,
+            multisample: MultisampleState::default(),
+            fragment: Some(FragmentState {
+                module: &r_mod,
+                entry_point: "fs_tri",
+                targets: &targets,
+            }),
+        })
+        .unwrap();
+    let tex = device
+        .create_texture(&TextureDescriptor {
+            label: None,
+            size: Extent3d::d2(4, 4),
+            mip_level_count: 1,
+            sample_count: 1,
+            dimension: TextureDimension::D2,
+            format: TextureFormat::Rgba8Unorm,
+            usage: TextureUsages::RENDER_ATTACHMENT | TextureUsages::COPY_SRC,
+        })
+        .unwrap();
+    let view = tex.create_view(&TextureViewDescriptor::default()).unwrap();
+    let px_rb = device
+        .create_buffer(&BufferDescriptor {
+            label: None,
+            size: 4 * 4 * 4,
+            usage: BufferUsages::COPY_DST | BufferUsages::MAP_READ,
+            mapped_at_creation: false,
+        })
+        .unwrap();
+
+    let mut enc2 = device.create_command_encoder(&CommandEncoderDescriptor::default());
+    {
+        let atts = [RenderPassColorAttachment {
+            view: &view,
+            resolve_target: None,
+            load_op: LoadOp::Clear(Color::BLACK),
+            store_op: StoreOp::Store,
+        }];
+        let mut pass = enc2.begin_render_pass(&RenderPassDescriptor {
+            label: None,
+            color_attachments: &atts,
+            depth_stencil_attachment: None,
+        });
+        pass.set_pipeline(&r_pipe);
+        pass.draw(3, 1, 0, 0);
+    }
+    enc2.copy_texture_to_buffer(
+        TexelCopyTextureInfo {
+            texture: &tex,
+            mip_level: 0,
+            origin: Origin3d::ZERO,
+            aspect: TextureAspect::All,
+        },
+        TexelCopyBufferInfo {
+            buffer: &px_rb,
+            layout: TexelCopyBufferLayout {
+                offset: 0,
+                bytes_per_row: Some(16),
+                rows_per_image: Some(4),
+            },
+        },
+        Extent3d::d2(4, 4),
+    );
+    queue.submit(vec![enc2.finish()]).unwrap();
+    let px = px_rb.read_blocking(&device, 0, 64).unwrap();
+    assert_eq!(&px[0..4], &[0, 255, 255, 255]);
+}
+
+#[test]
+fn compressed_texture_format_metadata() {
+    assert!(!TextureFormat::Rgba8Unorm.is_compressed());
+    assert_eq!(TextureFormat::Rgba8Unorm.block_dimensions(), (1, 1));
+    assert_eq!(TextureFormat::Rgba8Unorm.block_copy_size(), 4);
+
+    let compressed_8 = [
+        TextureFormat::Bc1RgbaUnorm,
+        TextureFormat::Bc1RgbaUnormSrgb,
+        TextureFormat::Bc4RUnorm,
+        TextureFormat::Etc2Rgb8Unorm,
+    ];
+    for fmt in compressed_8.iter() {
+        assert!(fmt.is_compressed());
+        assert_eq!(fmt.block_dimensions(), (4, 4));
+        assert_eq!(fmt.block_copy_size(), 8);
+    }
+
+    let compressed_16 = [
+        TextureFormat::Bc3RgbaUnorm,
+        TextureFormat::Bc3RgbaUnormSrgb,
+        TextureFormat::Bc5RgUnorm,
+        TextureFormat::Bc7RgbaUnorm,
+        TextureFormat::Bc7RgbaUnormSrgb,
+        TextureFormat::Etc2Rgba8Unorm,
+        TextureFormat::Astc4x4Unorm,
+        TextureFormat::Astc4x4UnormSrgb,
+    ];
+    for fmt in compressed_16.iter() {
+        assert!(fmt.is_compressed());
+        assert_eq!(fmt.block_dimensions(), (4, 4));
+        assert_eq!(fmt.block_copy_size(), 16);
+    }
+}
+
+#[cfg(target_os = "macos")]
+#[test]
+fn metal_compressed_astc_and_bc7_texture_sampling() {
+    let instance = Instance::new(Backends::METAL);
+    let adapter = instance
+        .request_adapter(&RequestAdapterOptions::default())
+        .unwrap();
+    let (device, queue) = adapter
+        .request_device(&DeviceDescriptor::default())
+        .unwrap();
+
+    // Verify BC7 4x4 allocation + 16-byte block upload works on Apple Silicon Metal.
+    let bc7_tex = device
+        .create_texture(&TextureDescriptor {
+            label: Some("bc7_tex"),
+            size: Extent3d::d2(4, 4),
+            mip_level_count: 1,
+            sample_count: 1,
+            dimension: TextureDimension::D2,
+            format: TextureFormat::Bc7RgbaUnorm,
+            usage: TextureUsages::TEXTURE_BINDING | TextureUsages::COPY_DST,
+        })
+        .unwrap();
+    let bc7_block = [0u8; 16];
+    queue
+        .write_texture(
+            TexelCopyTextureInfo {
+                texture: &bc7_tex,
+                mip_level: 0,
+                origin: Origin3d::ZERO,
+                aspect: TextureAspect::All,
+            },
+            &bc7_block,
+            TexelCopyBufferLayout::default(),
+            Extent3d::d2(4, 4),
+        )
+        .unwrap();
+
+    // ASTC 4x4 void-extent solid-color block:
+    // Bytes 0..8: void-extent header (0xFC, 0xFD, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF)
+    // Bytes 8..16: 4x u16 UNORM RGBA = (R=0, G=65535, B=65535, A=65535) -> solid cyan!
+    let astc_cyan_block: [u8; 16] = [
+        0xFC, 0xFD, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, // void-extent header
+        0x00, 0x00, // R = 0
+        0xFF, 0xFF, // G = 65535
+        0xFF, 0xFF, // B = 65535
+        0xFF, 0xFF, // A = 65535
+    ];
+    let astc_tex = device
+        .create_texture(&TextureDescriptor {
+            label: Some("astc_cyan"),
+            size: Extent3d::d2(4, 4),
+            mip_level_count: 1,
+            sample_count: 1,
+            dimension: TextureDimension::D2,
+            format: TextureFormat::Astc4x4Unorm,
+            usage: TextureUsages::TEXTURE_BINDING | TextureUsages::COPY_DST,
+        })
+        .unwrap();
+    queue
+        .write_texture(
+            TexelCopyTextureInfo {
+                texture: &astc_tex,
+                mip_level: 0,
+                origin: Origin3d::ZERO,
+                aspect: TextureAspect::All,
+            },
+            &astc_cyan_block,
+            TexelCopyBufferLayout::default(),
+            Extent3d::d2(4, 4),
+        )
+        .unwrap();
+
+    let wgsl = r#"
+@group(0) @binding(0) var t: texture_2d<f32>;
+@group(0) @binding(1) var s: sampler;
+
+@vertex
+fn vs_main(@builtin(vertex_index) vid: u32) -> @builtin(position) vec4<f32> {
+    let pos = array<vec2<f32>, 3>(
+        vec2<f32>(-1.0, -1.0),
+        vec2<f32>(3.0, -1.0),
+        vec2<f32>(-1.0, 3.0)
+    );
+    return vec4<f32>(pos[vid], 0.0, 1.0);
+}
+
+@fragment
+fn fs_main() -> @location(0) vec4<f32> {
+    return textureSample(t, s, vec2<f32>(0.5, 0.5));
+}
+"#;
+    let shader = device
+        .create_shader_module(&ShaderModuleDescriptor {
+            label: Some("astc_sample"),
+            source: ShaderSource::Wgsl(wgsl),
+        })
+        .unwrap();
+    let bgl = device.create_bind_group_layout(&BindGroupLayoutDescriptor {
+        label: None,
+        entries: &[
+            BindGroupLayoutEntry {
+                binding: 0,
+                visibility: ShaderStages::FRAGMENT,
+                ty: BindingType::Texture {
+                    sample_type: TextureSampleType::Float { filterable: true },
+                    view_dimension: TextureViewDimension::D2,
+                },
+            },
+            BindGroupLayoutEntry {
+                binding: 1,
+                visibility: ShaderStages::FRAGMENT,
+                ty: BindingType::Sampler(SamplerBindingType::Filtering),
+            },
+        ],
+    });
+    let sampler = device
+        .create_sampler(&SamplerDescriptor::default())
+        .unwrap();
+    let astc_view = astc_tex
+        .create_view(&TextureViewDescriptor::default())
+        .unwrap();
+    let bg = device
+        .create_bind_group(&BindGroupDescriptor {
+            label: None,
+            layout: &bgl,
+            entries: &[
+                BindGroupEntry {
+                    binding: 0,
+                    resource: BindingResource::TextureView(&astc_view),
+                },
+                BindGroupEntry {
+                    binding: 1,
+                    resource: BindingResource::Sampler(&sampler),
+                },
+            ],
+        })
+        .unwrap();
+    let targets = [ColorTargetState::opaque(TextureFormat::Rgba8Unorm)];
+    let pipe = device
+        .create_render_pipeline(&RenderPipelineDescriptor {
+            label: None,
+            layout: None,
+            vertex: VertexState {
+                module: &shader,
+                entry_point: "vs_main",
+                buffers: &[],
+            },
+            primitive: PrimitiveState::default(),
+            depth_stencil: None,
+            multisample: MultisampleState::default(),
+            fragment: Some(FragmentState {
+                module: &shader,
+                entry_point: "fs_main",
+                targets: &targets,
+            }),
+        })
+        .unwrap();
+
+    let out_tex = device
+        .create_texture(&TextureDescriptor {
+            label: None,
+            size: Extent3d::d2(4, 4),
+            mip_level_count: 1,
+            sample_count: 1,
+            dimension: TextureDimension::D2,
+            format: TextureFormat::Rgba8Unorm,
+            usage: TextureUsages::RENDER_ATTACHMENT | TextureUsages::COPY_SRC,
+        })
+        .unwrap();
+    let out_view = out_tex
+        .create_view(&TextureViewDescriptor::default())
+        .unwrap();
+    let rb = device
+        .create_buffer(&BufferDescriptor {
+            label: None,
+            size: 64,
+            usage: BufferUsages::COPY_DST | BufferUsages::MAP_READ,
+            mapped_at_creation: false,
+        })
+        .unwrap();
+
+    let mut enc = device.create_command_encoder(&CommandEncoderDescriptor::default());
+    {
+        let atts = [RenderPassColorAttachment {
+            view: &out_view,
+            resolve_target: None,
+            load_op: LoadOp::Clear(Color::BLACK),
+            store_op: StoreOp::Store,
+        }];
+        let mut pass = enc.begin_render_pass(&RenderPassDescriptor {
+            label: None,
+            color_attachments: &atts,
+            depth_stencil_attachment: None,
+        });
+        pass.set_pipeline(&pipe);
+        pass.set_bind_group(0, &bg);
+        pass.draw(3, 1, 0, 0);
+    }
+    enc.copy_texture_to_buffer(
+        TexelCopyTextureInfo {
+            texture: &out_tex,
+            mip_level: 0,
+            origin: Origin3d::ZERO,
+            aspect: TextureAspect::All,
+        },
+        TexelCopyBufferInfo {
+            buffer: &rb,
+            layout: TexelCopyBufferLayout {
+                offset: 0,
+                bytes_per_row: Some(16),
+                rows_per_image: Some(4),
+            },
+        },
+        Extent3d::d2(4, 4),
+    );
+    queue.submit(vec![enc.finish()]).unwrap();
+    let px = rb.read_blocking(&device, 0, 64).unwrap();
+    assert_eq!(&px[0..4], &[0, 255, 255, 255]);
+}
+
+#[test]
+fn gpu_query_set_occlusion_and_timestamp() {
+    let Some((device, queue)) = try_request_gpu() else {
+        return;
+    };
+
+    let wgsl = r#"
+@vertex
+fn vs_main(@builtin(vertex_index) vid: u32) -> @builtin(position) vec4<f32> {
+    let pos = array<vec2<f32>, 3>(
+        vec2<f32>(-1.0, -1.0),
+        vec2<f32>(3.0, -1.0),
+        vec2<f32>(-1.0, 3.0)
+    );
+    return vec4<f32>(pos[vid], 0.0, 1.0);
+}
+
+@fragment
+fn fs_main() -> @location(0) vec4<f32> {
+    return vec4<f32>(1.0, 0.0, 0.0, 1.0);
+}
+"#;
+    let shader = device
+        .create_shader_module(&ShaderModuleDescriptor {
+            label: Some("query_test"),
+            source: ShaderSource::Wgsl(wgsl),
+        })
+        .unwrap();
+    let targets = [ColorTargetState::opaque(TextureFormat::Rgba8Unorm)];
+    let pipe = device
+        .create_render_pipeline(&RenderPipelineDescriptor {
+            label: None,
+            layout: None,
+            vertex: VertexState {
+                module: &shader,
+                entry_point: "vs_main",
+                buffers: &[],
+            },
+            primitive: PrimitiveState::default(),
+            depth_stencil: None,
+            multisample: MultisampleState::default(),
+            fragment: Some(FragmentState {
+                module: &shader,
+                entry_point: "fs_main",
+                targets: &targets,
+            }),
+        })
+        .unwrap();
+
+    let tex = device
+        .create_texture(&TextureDescriptor {
+            label: None,
+            size: Extent3d::d2(8, 8),
+            mip_level_count: 1,
+            sample_count: 1,
+            dimension: TextureDimension::D2,
+            format: TextureFormat::Rgba8Unorm,
+            usage: TextureUsages::RENDER_ATTACHMENT,
+        })
+        .unwrap();
+    let view = tex.create_view(&TextureViewDescriptor::default()).unwrap();
+
+    let occ_qs = device
+        .create_query_set(&QuerySetDescriptor {
+            label: Some("occ"),
+            ty: QueryType::Occlusion,
+            count: 2,
+        })
+        .unwrap();
+    assert_eq!(occ_qs.ty(), QueryType::Occlusion);
+    assert_eq!(occ_qs.count(), 2);
+
+    let ts_qs = device
+        .create_query_set(&QuerySetDescriptor {
+            label: Some("ts"),
+            ty: QueryType::Timestamp,
+            count: 2,
+        })
+        .unwrap();
+    assert_eq!(ts_qs.ty(), QueryType::Timestamp);
+    assert_eq!(ts_qs.count(), 2);
+
+    let qbuf = device
+        .create_buffer(&BufferDescriptor {
+            label: None,
+            size: 32,
+            usage: BufferUsages::COPY_DST | BufferUsages::MAP_READ,
+            mapped_at_creation: false,
+        })
+        .unwrap();
+
+    let mut enc = device.create_command_encoder(&CommandEncoderDescriptor::default());
+    enc.write_timestamp(&ts_qs, 0);
+    {
+        let atts = [RenderPassColorAttachment {
+            view: &view,
+            resolve_target: None,
+            load_op: LoadOp::Clear(Color::BLACK),
+            store_op: StoreOp::Store,
+        }];
+        let mut pass = enc.begin_render_pass(&RenderPassDescriptor {
+            label: None,
+            color_attachments: &atts,
+            depth_stencil_attachment: None,
+        });
+        pass.set_pipeline(&pipe);
+        // Slot 0: fullscreen triangle over 8x8 -> 64 visible samples
+        pass.begin_occlusion_query(&occ_qs, 0);
+        pass.draw(3, 1, 0, 0);
+        pass.end_occlusion_query();
+        // Slot 1: no draw -> 0 visible samples
+        pass.begin_occlusion_query(&occ_qs, 1);
+        pass.end_occlusion_query();
+    }
+    enc.write_timestamp(&ts_qs, 1);
+    enc.resolve_query_set(&occ_qs, 0, 2, &qbuf, 0);
+    enc.resolve_query_set(&ts_qs, 0, 2, &qbuf, 16);
+    queue.submit(vec![enc.finish()]).unwrap();
+
+    let raw = qbuf.read_blocking(&device, 0, 32).unwrap();
+    let occ0 = u64::from_le_bytes([
+        raw[0], raw[1], raw[2], raw[3], raw[4], raw[5], raw[6], raw[7],
+    ]);
+    let occ1 = u64::from_le_bytes([
+        raw[8], raw[9], raw[10], raw[11], raw[12], raw[13], raw[14], raw[15],
+    ]);
+    let ts0 = u64::from_le_bytes([
+        raw[16], raw[17], raw[18], raw[19], raw[20], raw[21], raw[22], raw[23],
+    ]);
+    let ts1 = u64::from_le_bytes([
+        raw[24], raw[25], raw[26], raw[27], raw[28], raw[29], raw[30], raw[31],
+    ]);
+    assert!(occ0 >= 64);
+    assert_eq!(occ1, 0);
+    assert!(ts0 > 0);
+    assert!(ts1 >= ts0);
+}
+
+#[test]
+fn gpu_render_bundle_and_async_readback() {
+    let Some((device, queue)) = try_request_gpu() else {
+        return;
+    };
+
+    let wgsl = r#"
+@vertex
+fn vs_main(@location(0) pos: vec2<f32>) -> @builtin(position) vec4<f32> {
+    return vec4<f32>(pos, 0.0, 1.0);
+}
+
+@fragment
+fn fs_main() -> @location(0) vec4<f32> {
+    return vec4<f32>(0.0, 1.0, 0.0, 1.0);
+}
+"#;
+    let shader = device
+        .create_shader_module(&ShaderModuleDescriptor {
+            label: Some("bundle_shader"),
+            source: ShaderSource::Wgsl(wgsl),
+        })
+        .unwrap();
+    let verts: [f32; 6] = [-1.0, -1.0, 3.0, -1.0, -1.0, 3.0];
+    let vbuf = device
+        .create_buffer_init(&BufferInitDescriptor {
+            label: None,
+            contents: &f32_slice_to_bytes(&verts),
+            usage: BufferUsages::VERTEX,
+        })
+        .unwrap();
+    let vattrs = [VertexAttribute {
+        format: VertexFormat::Float32x2,
+        offset: 0,
+        shader_location: 0,
+    }];
+    let vlayouts = [VertexBufferLayout {
+        array_stride: 8,
+        step_mode: VertexStepMode::Vertex,
+        attributes: &vattrs,
+    }];
+    let targets = [ColorTargetState::opaque(TextureFormat::Rgba8Unorm)];
+    let pipe = device
+        .create_render_pipeline(&RenderPipelineDescriptor {
+            label: None,
+            layout: None,
+            vertex: VertexState {
+                module: &shader,
+                entry_point: "vs_main",
+                buffers: &vlayouts,
+            },
+            primitive: PrimitiveState::default(),
+            depth_stencil: None,
+            multisample: MultisampleState::default(),
+            fragment: Some(FragmentState {
+                module: &shader,
+                entry_point: "fs_main",
+                targets: &targets,
+            }),
+        })
+        .unwrap();
+
+    // Pre-record a reusable RenderBundle
+    let mut b_enc = device.create_render_bundle_encoder(&RenderBundleEncoderDescriptor {
+        label: Some("green_tri_bundle"),
+        color_formats: &[Some(TextureFormat::Rgba8Unorm)],
+        depth_stencil_format: None,
+        sample_count: 1,
+    });
+    b_enc.set_pipeline(&pipe);
+    b_enc.set_vertex_buffer(0, &vbuf, 0);
+    b_enc.draw(3, 1, 0, 0);
+    let bundle = b_enc.finish(&RenderBundleDescriptor::default());
+
+    let tex = device
+        .create_texture(&TextureDescriptor {
+            label: None,
+            size: Extent3d::d2(4, 4),
+            mip_level_count: 1,
+            sample_count: 1,
+            dimension: TextureDimension::D2,
+            format: TextureFormat::Rgba8Unorm,
+            usage: TextureUsages::RENDER_ATTACHMENT | TextureUsages::COPY_SRC,
+        })
+        .unwrap();
+    let view = tex.create_view(&TextureViewDescriptor::default()).unwrap();
+    let rb = device
+        .create_buffer(&BufferDescriptor {
+            label: None,
+            size: 64,
+            usage: BufferUsages::COPY_DST | BufferUsages::MAP_READ,
+            mapped_at_creation: false,
+        })
+        .unwrap();
+
+    let mut enc = device.create_command_encoder(&CommandEncoderDescriptor::default());
+    {
+        let atts = [RenderPassColorAttachment {
+            view: &view,
+            resolve_target: None,
+            load_op: LoadOp::Clear(Color::BLACK),
+            store_op: StoreOp::Store,
+        }];
+        let mut pass = enc.begin_render_pass(&RenderPassDescriptor {
+            label: None,
+            color_attachments: &atts,
+            depth_stencil_attachment: None,
+        });
+        pass.execute_bundles(&[&bundle]);
+    }
+    enc.copy_texture_to_buffer(
+        TexelCopyTextureInfo {
+            texture: &tex,
+            mip_level: 0,
+            origin: Origin3d::ZERO,
+            aspect: TextureAspect::All,
+        },
+        TexelCopyBufferInfo {
+            buffer: &rb,
+            layout: TexelCopyBufferLayout {
+                offset: 0,
+                bytes_per_row: Some(16),
+                rows_per_image: Some(4),
+            },
+        },
+        Extent3d::d2(4, 4),
+    );
+    queue.submit(vec![enc.finish()]).unwrap();
+
+    // Read back asynchronously using std::future::Future + std::task::block_on!
+    let px = std::task::block_on(rb.read_async(&device, 0, 64)).unwrap();
+    assert_eq!(&px[0..4], &[0, 255, 0, 255]);
+}
+
+#[test]
+fn subgroup_shader_codegen_all_backends() {
+    let wgsl = r#"
+enable subgroups;
+
+@group(0) @binding(0) var<storage, read_write> out_buf: array<f32>;
+
+@compute @workgroup_size(32, 1, 1)
+fn sub_reduce(
+    @builtin(subgroup_invocation_id) lane: u32,
+    @builtin(subgroup_size) sg_size: u32,
+) {
+    let sum = subgroupAdd(1.0);
+    let bcast = subgroupBroadcast(f32(lane), 7u);
+    let lo = subgroupMin(f32(lane));
+    let hi = subgroupMax(f32(lane));
+    if subgroupElect() {
+        out_buf[0] = sum;
+        out_buf[1] = bcast;
+        out_buf[2] = lo;
+        out_buf[3] = hi;
+        out_buf[4] = f32(sg_size);
+    }
+}
+"#;
+    let msl = wgsl_to_msl(wgsl).unwrap();
+    assert!(msl.contains("simd_sum("));
+    assert!(msl.contains("simd_broadcast("));
+    assert!(msl.contains("simd_is_first()"));
+    assert!(msl.contains("[[thread_index_in_simdgroup]]"));
+    assert!(msl.contains("[[threads_per_simdgroup]]"));
+
+    let hlsl = wgsl_to_hlsl(wgsl).unwrap();
+    assert!(hlsl.contains("WaveActiveSum("));
+    assert!(hlsl.contains("WaveReadLaneAt("));
+    assert!(hlsl.contains("WaveIsFirstLane()"));
+
+    let spv = wgsl_to_spirv(wgsl).unwrap();
+    let mut has_cap_gn = false;
+    let mut has_fadd = false;
+    let mut has_bcast = false;
+    let mut has_elect = false;
+    let mut pc = 5usize;
+    while pc < spv.len() {
+        let word = spv[pc];
+        let wc = (word >> 16) as usize;
+        let op = (word & 0xffff) as u16;
+        assert!(wc >= 1 && pc + wc <= spv.len());
+        if op == 17 && wc >= 2 && spv[pc + 1] == 61 {
+            has_cap_gn = true;
+        }
+        if op == 350 {
+            has_fadd = true;
+        }
+        if op == 340 {
+            has_bcast = true;
+        }
+        if op == 333 {
+            has_elect = true;
+        }
+        pc += wc;
+    }
+    assert!(has_cap_gn && has_fadd && has_bcast && has_elect);
+}
+
+#[cfg(target_os = "macos")]
+#[test]
+fn metal_subgroup_simd_compute_execution() {
+    let Some((device, queue)) = try_request_gpu() else {
+        return;
+    };
+    assert!(device.features().contains(Features::SUBGROUPS));
+
+    let wgsl = r#"
+enable subgroups;
+
+@group(0) @binding(0) var<storage, read_write> out_buf: array<f32>;
+
+@compute @workgroup_size(32, 1, 1)
+fn sub_reduce(
+    @builtin(subgroup_invocation_id) lane: u32,
+    @builtin(subgroup_size) sg_size: u32,
+) {
+    let sum = subgroupAdd(1.0);
+    let bcast = subgroupBroadcast(f32(lane), 7u);
+    let hi = subgroupMax(f32(lane));
+    if subgroupElect() {
+        out_buf[0] = sum;
+        out_buf[1] = bcast;
+        out_buf[2] = hi;
+        out_buf[3] = f32(sg_size);
+    }
+}
+"#;
+    let shader = device
+        .create_shader_module(&ShaderModuleDescriptor {
+            label: Some("sub_wgsl"),
+            source: ShaderSource::Wgsl(wgsl),
+        })
+        .unwrap();
+    let bgl = device.create_bind_group_layout(&BindGroupLayoutDescriptor {
+        label: None,
+        entries: &[BindGroupLayoutEntry {
+            binding: 0,
+            visibility: ShaderStages::COMPUTE,
+            ty: BindingType::Buffer {
+                ty: BufferBindingType::Storage { read_only: false },
+            },
+        }],
+    });
+    let pipe = device
+        .create_compute_pipeline(&ComputePipelineDescriptor {
+            label: None,
+            layout: None,
+            module: &shader,
+            entry_point: "sub_reduce",
+            workgroup_size: [32, 1, 1],
+        })
+        .unwrap();
+    let out_buf = device
+        .create_buffer(&BufferDescriptor {
+            label: None,
+            size: 16,
+            usage: BufferUsages::STORAGE | BufferUsages::MAP_READ,
+            mapped_at_creation: false,
+        })
+        .unwrap();
+    let bg = device
+        .create_bind_group(&BindGroupDescriptor {
+            label: None,
+            layout: &bgl,
+            entries: &[BindGroupEntry {
+                binding: 0,
+                resource: BindingResource::Buffer {
+                    buffer: &out_buf,
+                    offset: 0,
+                    size: None,
+                },
+            }],
+        })
+        .unwrap();
+    let mut enc = device.create_command_encoder(&CommandEncoderDescriptor::default());
+    {
+        let mut pass = enc.begin_compute_pass();
+        pass.set_pipeline(&pipe);
+        pass.set_bind_group(0, &bg);
+        pass.dispatch_workgroups(1, 1, 1);
+    }
+    queue.submit(vec![enc.finish()]).unwrap();
+    let got = bytes_to_f32_vec(&out_buf.read_blocking(&device, 0, 16).unwrap());
+    assert!((got[0] - 32.0).abs() < 1e-4, "sum={}", got[0]);
+    assert!((got[1] - 7.0).abs() < 1e-4, "bcast={}", got[1]);
+    assert!((got[2] - 31.0).abs() < 1e-4, "hi={}", got[2]);
+    assert!((got[3] - 32.0).abs() < 1e-4, "sg_size={}", got[3]);
+}
+
+#[cfg(target_os = "macos")]
+#[test]
+fn metal_bindless_texture_array_sampling() {
+    let Some((device, queue)) = try_request_gpu() else {
+        return;
+    };
+    assert!(device.features().contains(Features::TEXTURE_BINDING_ARRAY));
+
+    let make_solid = |rgba: [u8; 4]| {
+        let tex = device
+            .create_texture(&TextureDescriptor {
+                label: None,
+                size: Extent3d::d2(2, 2),
+                mip_level_count: 1,
+                sample_count: 1,
+                dimension: TextureDimension::D2,
+                format: TextureFormat::Rgba8Unorm,
+                usage: TextureUsages::TEXTURE_BINDING | TextureUsages::COPY_DST,
+            })
+            .unwrap();
+        let mut data = [0u8; 16];
+        for i in 0..4 {
+            data[i * 4..i * 4 + 4].copy_from_slice(&rgba);
+        }
+        queue
+            .write_texture(
+                TexelCopyTextureInfo {
+                    texture: &tex,
+                    mip_level: 0,
+                    origin: Origin3d::ZERO,
+                    aspect: TextureAspect::All,
+                },
+                &data,
+                TexelCopyBufferLayout::default(),
+                Extent3d::d2(2, 2),
+            )
+            .unwrap();
+        tex
+    };
+    let t0 = make_solid([255, 0, 0, 255]);
+    let t1 = make_solid([0, 255, 0, 255]);
+    let t2 = make_solid([0, 0, 255, 255]);
+    let v0 = t0.create_view(&TextureViewDescriptor::default()).unwrap();
+    let v1 = t1.create_view(&TextureViewDescriptor::default()).unwrap();
+    let v2 = t2.create_view(&TextureViewDescriptor::default()).unwrap();
+    let smp = device
+        .create_sampler(&SamplerDescriptor::default())
+        .unwrap();
+
+    let wgsl = r#"
+@group(0) @binding(0) var textures: binding_array<texture_2d<f32>, 3>;
+@group(0) @binding(1) var s: sampler;
+
+@vertex
+fn vs_main(@builtin(vertex_index) vid: u32) -> @builtin(position) vec4<f32> {
+    let pos = array<vec2<f32>, 3>(
+        vec2<f32>(-1.0, -1.0),
+        vec2<f32>(3.0, -1.0),
+        vec2<f32>(-1.0, 3.0)
+    );
+    return vec4<f32>(pos[vid], 0.0, 1.0);
+}
+
+@fragment
+fn fs_main() -> @location(0) vec4<f32> {
+    let c0 = textureSample(textures[0], s, vec2<f32>(0.5, 0.5));
+    let c1 = textureSample(textures[1], s, vec2<f32>(0.5, 0.5));
+    let c2 = textureSample(textures[2], s, vec2<f32>(0.5, 0.5));
+    return vec4<f32>(c0.x, c1.y, c2.z, 1.0);
+}
+"#;
+    let shader = device
+        .create_shader_module(&ShaderModuleDescriptor {
+            label: Some("bindless"),
+            source: ShaderSource::Wgsl(wgsl),
+        })
+        .unwrap();
+    let bgl = device.create_bind_group_layout(&BindGroupLayoutDescriptor {
+        label: None,
+        entries: &[
+            BindGroupLayoutEntry {
+                binding: 0,
+                visibility: ShaderStages::FRAGMENT,
+                ty: BindingType::TextureArray {
+                    sample_type: TextureSampleType::Float { filterable: true },
+                    view_dimension: TextureViewDimension::D2,
+                    count: 3,
+                },
+            },
+            BindGroupLayoutEntry {
+                binding: 1,
+                visibility: ShaderStages::FRAGMENT,
+                ty: BindingType::Sampler(SamplerBindingType::Filtering),
+            },
+        ],
+    });
+    let views = [&v0, &v1, &v2];
+    let bg = device
+        .create_bind_group(&BindGroupDescriptor {
+            label: None,
+            layout: &bgl,
+            entries: &[
+                BindGroupEntry {
+                    binding: 0,
+                    resource: BindingResource::TextureViewArray(&views),
+                },
+                BindGroupEntry {
+                    binding: 1,
+                    resource: BindingResource::Sampler(&smp),
+                },
+            ],
+        })
+        .unwrap();
+    let targets = [ColorTargetState::opaque(TextureFormat::Rgba8Unorm)];
+    let pipe = device
+        .create_render_pipeline(&RenderPipelineDescriptor {
+            label: None,
+            layout: None,
+            vertex: VertexState {
+                module: &shader,
+                entry_point: "vs_main",
+                buffers: &[],
+            },
+            primitive: PrimitiveState::default(),
+            depth_stencil: None,
+            multisample: MultisampleState::default(),
+            fragment: Some(FragmentState {
+                module: &shader,
+                entry_point: "fs_main",
+                targets: &targets,
+            }),
+        })
+        .unwrap();
+    let out_tex = device
+        .create_texture(&TextureDescriptor {
+            label: None,
+            size: Extent3d::d2(4, 4),
+            mip_level_count: 1,
+            sample_count: 1,
+            dimension: TextureDimension::D2,
+            format: TextureFormat::Rgba8Unorm,
+            usage: TextureUsages::RENDER_ATTACHMENT | TextureUsages::COPY_SRC,
+        })
+        .unwrap();
+    let out_view = out_tex
+        .create_view(&TextureViewDescriptor::default())
+        .unwrap();
+    let rb = device
+        .create_buffer(&BufferDescriptor {
+            label: None,
+            size: 64,
+            usage: BufferUsages::COPY_DST | BufferUsages::MAP_READ,
+            mapped_at_creation: false,
+        })
+        .unwrap();
+
+    let mut enc = device.create_command_encoder(&CommandEncoderDescriptor::default());
+    {
+        let atts = [RenderPassColorAttachment {
+            view: &out_view,
+            resolve_target: None,
+            load_op: LoadOp::Clear(Color::BLACK),
+            store_op: StoreOp::Store,
+        }];
+        let mut pass = enc.begin_render_pass(&RenderPassDescriptor {
+            label: None,
+            color_attachments: &atts,
+            depth_stencil_attachment: None,
+        });
+        pass.set_pipeline(&pipe);
+        pass.set_bind_group(0, &bg);
+        pass.draw(3, 1, 0, 0);
+    }
+    enc.copy_texture_to_buffer(
+        TexelCopyTextureInfo {
+            texture: &out_tex,
+            mip_level: 0,
+            origin: Origin3d::ZERO,
+            aspect: TextureAspect::All,
+        },
+        TexelCopyBufferInfo {
+            buffer: &rb,
+            layout: TexelCopyBufferLayout {
+                offset: 0,
+                bytes_per_row: Some(16),
+                rows_per_image: Some(4),
+            },
+        },
+        Extent3d::d2(4, 4),
+    );
+    queue.submit(vec![enc.finish()]).unwrap();
+    let px = rb.read_blocking(&device, 0, 64).unwrap();
+    assert_eq!(&px[0..4], &[255, 255, 255, 255]);
+}
+
+#[cfg(target_os = "macos")]
+#[test]
+fn metal_hardware_ray_tracing_blas_tlas_intersection() {
+    let Some((device, queue)) = try_request_gpu() else {
+        return;
+    };
+    if !device
+        .features()
+        .contains(Features::RAY_TRACING | Features::RAY_QUERY)
+    {
+        return;
+    }
+
+    // Triangle on z = 2.0 plane covering (-2, -2), (2, -2), (0, 2)
+    let tri_verts: [f32; 9] = [-2.0, -2.0, 2.0, 2.0, -2.0, 2.0, 0.0, 2.0, 2.0];
+    let vbuf = device
+        .create_buffer_init(&BufferInitDescriptor {
+            label: Some("rt_verts"),
+            contents: &f32_slice_to_bytes(&tri_verts),
+            usage: BufferUsages::VERTEX | BufferUsages::STORAGE,
+        })
+        .unwrap();
+
+    let blas = device
+        .create_blas(&BlasDescriptor {
+            label: Some("tri_blas"),
+            flags: AccelerationStructureFlags::PREFER_FAST_TRACE,
+            geometries: &[BlasTriangleGeometrySizeDescriptor {
+                vertex_format: VertexFormat::Float32x3,
+                vertex_count: 3,
+                index_format: None,
+                index_count: None,
+                flags: AccelerationStructureGeometryFlags::OPAQUE,
+            }],
+        })
+        .unwrap();
+
+    let tlas = device
+        .create_tlas(&TlasDescriptor {
+            label: Some("scene_tlas"),
+            max_instances: 1,
+            flags: AccelerationStructureFlags::PREFER_FAST_TRACE,
+        })
+        .unwrap();
+    assert_eq!(tlas.max_instances(), 1);
+
+    // Hardware Metal ray tracing compute kernel firing 2 rays:
+    // tid 0: origin=(0,0,0) dir=(0,0,1) -> hits triangle at distance 2.0
+    // tid 1: origin=(10,10,0) dir=(0,0,1) -> misses (-1.0)
+    let msl = r#"
+#include <metal_stdlib>
+#include <metal_raytracing>
+using namespace metal;
+using namespace metal::raytracing;
+
+kernel void trace_rays(
+    instance_acceleration_structure scene [[buffer(0)]],
+    device float* hits [[buffer(1)]],
+    uint tid [[thread_position_in_grid]]
+) {
+    if (tid >= 2) return;
+    ray r;
+    r.origin = (tid == 0) ? float3(0.0f, 0.0f, 0.0f) : float3(10.0f, 10.0f, 0.0f);
+    r.direction = float3(0.0f, 0.0f, 1.0f);
+    r.min_distance = 0.001f;
+    r.max_distance = 100.0f;
+
+    intersector<triangle_data, instancing> inter;
+    inter.assume_geometry_type(geometry_type::triangle);
+    auto res = inter.intersect(r, scene, 0xff);
+    if (res.type == intersection_type::triangle) {
+        hits[tid] = res.distance;
+    } else {
+        hits[tid] = -1.0f;
+    }
+}
+"#;
+    let shader = device
+        .create_shader_module(&ShaderModuleDescriptor {
+            label: Some("rt_msl"),
+            source: ShaderSource::Msl(msl),
+        })
+        .unwrap();
+    let bgl = device.create_bind_group_layout(&BindGroupLayoutDescriptor {
+        label: None,
+        entries: &[
+            BindGroupLayoutEntry {
+                binding: 0,
+                visibility: ShaderStages::COMPUTE,
+                ty: BindingType::AccelerationStructure,
+            },
+            BindGroupLayoutEntry {
+                binding: 1,
+                visibility: ShaderStages::COMPUTE,
+                ty: BindingType::Buffer {
+                    ty: BufferBindingType::Storage { read_only: false },
+                },
+            },
+        ],
+    });
+    let pipe = device
+        .create_compute_pipeline(&ComputePipelineDescriptor {
+            label: None,
+            layout: None,
+            module: &shader,
+            entry_point: "trace_rays",
+            workgroup_size: [2, 1, 1],
+        })
+        .unwrap();
+    let hits_buf = device
+        .create_buffer(&BufferDescriptor {
+            label: None,
+            size: 8,
+            usage: BufferUsages::STORAGE | BufferUsages::MAP_READ,
+            mapped_at_creation: false,
+        })
+        .unwrap();
+
+    // Build BLAS + TLAS, then trace rays!
+    let mut enc = device.create_command_encoder(&CommandEncoderDescriptor::default());
+    let geom = [BlasTriangleGeometry {
+        vertex_buffer: &vbuf,
+        vertex_offset: 0,
+        vertex_stride: 12,
+        vertex_format: VertexFormat::Float32x3,
+        vertex_count: 3,
+        index_buffer: None,
+        index_offset: 0,
+        index_format: None,
+        index_count: None,
+        flags: AccelerationStructureGeometryFlags::OPAQUE,
+    }];
+    let inst = [TlasInstance::new(&blas, TlasInstance::IDENTITY_TRANSFORM)];
+    enc.build_acceleration_structures(&[(&blas, &geom)], &[(&tlas, &inst)]);
+    queue.submit(vec![enc.finish()]).unwrap();
+    device.poll_wait();
+
+    let bg = device
+        .create_bind_group(&BindGroupDescriptor {
+            label: None,
+            layout: &bgl,
+            entries: &[
+                BindGroupEntry {
+                    binding: 0,
+                    resource: BindingResource::AccelerationStructure(&tlas),
+                },
+                BindGroupEntry {
+                    binding: 1,
+                    resource: BindingResource::Buffer {
+                        buffer: &hits_buf,
+                        offset: 0,
+                        size: None,
+                    },
+                },
+            ],
+        })
+        .unwrap();
+
+    let mut enc2 = device.create_command_encoder(&CommandEncoderDescriptor::default());
+    {
+        let mut pass = enc2.begin_compute_pass();
+        pass.set_pipeline(&pipe);
+        pass.set_bind_group(0, &bg);
+        pass.dispatch_workgroups(1, 1, 1);
+    }
+    queue.submit(vec![enc2.finish()]).unwrap();
+    let got = bytes_to_f32_vec(&hits_buf.read_blocking(&device, 0, 8).unwrap());
+    assert!((got[0] - 2.0).abs() < 1e-3, "ray 0 hit distance={}", got[0]);
+    assert!(
+        (got[1] + 1.0).abs() < 1e-3,
+        "ray 1 expected miss (-1.0), got {}",
+        got[1]
+    );
+}
