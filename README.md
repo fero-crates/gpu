@@ -5,7 +5,7 @@ Cross-platform, safe, WebGPU-inspired GPU compute and rendering library for Fero
 ## Features
 
 - **Safe, modern WebGPU-style API**: `Instance`, `Adapter`, `Device`, `Queue`, `Buffer`, `Texture`, `TextureView`, `Sampler`, `BindGroupLayout`, `BindGroup`, `PipelineLayout`, `ShaderModule`, `RenderPipeline`, `ComputePipeline`, `CommandEncoder`, `RenderPass`, `ComputePass`, `RenderBundle`, `QuerySet`, and `Surface`.
-- **Pure-Fero WGSL shader compiler**: Compiles `ShaderSource::Wgsl` directly to Apple MSL, Khronos SPIR-V 1.3, and Microsoft HLSL SM 5.1 (`wgsl_to_msl`, `wgsl_to_spirv`, `wgsl_to_hlsl`), plus native `ShaderSource::Msl`, `ShaderSource::SpirV`, and `ShaderSource::Hlsl` passthrough.
+- **Pure-Fero WGSL shader compiler**: Automatically compiles `ShaderSource::Wgsl` to Apple MSL, Khronos SPIR-V 1.3, and Microsoft HLSL SM 5.1, plus native `ShaderSource::Msl`, `ShaderSource::SpirV`, and `ShaderSource::Hlsl` passthrough.
 - **Native OS backends**:
   - **macOS**: Native `Metal.framework` + `QuartzCore.framework` (`CAMetalLayer`) via Objective-C runtime.
   - **Windows**: Native Direct3D 12 (`d3d12.dll` / `dxgi.dll` / `d3dcompiler_47.dll`) and dynamic Vulkan 1.1 (`vulkan-1.dll`) with runtime backend selection (`Backends::DX12`, `Backends::VULKAN`).

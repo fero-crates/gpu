@@ -19,7 +19,7 @@ use gpu::{
     TexelCopyBufferInfo, TexelCopyBufferLayout, TexelCopyTextureInfo, TextureAspect,
     TextureDescriptor, TextureDimension, TextureFormat, TextureSampleType, TextureUsages,
     TextureViewDescriptor, TextureViewDimension, VertexAttribute, VertexBufferLayout, VertexFormat,
-    VertexState, VertexStepMode, wgsl_to_hlsl, wgsl_to_msl, wgsl_to_spirv,
+    VertexState, VertexStepMode,
 };
 
 fn f32_slice_to_bytes(vals: &[f32]) -> Vec<u8> {
@@ -697,37 +697,6 @@ fragment float4 fs_quad(
     assert_eq!(&px[br..br + 4], &[255, 0, 255, 255]);
 }
 
-#[test]
-fn wgsl_compiler_to_msl_and_spirv() {
-    let wgsl = r#"
-@group(0) @binding(0) var<storage, read> input: array<f32>;
-@group(0) @binding(1) var<storage, read_write> output: array<f32>;
-
-@compute @workgroup_size(64, 1, 1)
-fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
-    let idx = gid.x;
-    output[idx] = input[idx] * 3.0 + 1.0;
-}
-"#;
-
-    let msl = wgsl_to_msl(wgsl).unwrap();
-    assert!(msl.contains("kernel void main("));
-    assert!(msl.contains("thread_position_in_grid"));
-    assert!(msl.contains("[[buffer(0)]]"));
-    assert!(msl.contains("[[buffer(1)]]"));
-
-    let spv = wgsl_to_spirv(wgsl).unwrap();
-    assert!(spv.len() >= 10);
-    assert_eq!(spv[0], 0x07230203); // SPIR-V magic
-    assert_eq!(spv[1], 0x00010300); // SPIR-V 1.3
-
-    // Syntax error in WGSL must return ShaderCompilation
-    assert!(matches!(
-        wgsl_to_msl("fn broken( { }"),
-        Err(GpuError::ShaderCompilation(_))
-    ));
-}
-
 #[cfg(target_os = "macos")]
 #[test]
 fn metal_wgsl_compute_and_render_end_to_end() {
@@ -989,47 +958,6 @@ fn fs_main(in: VertexOut) -> @location(0) vec4<f32> {
     assert_eq!(&px[0..4], &[0, 0, 0, 255]); // corner is black clear
     let mid = ((16 * w + 16) * 4) as usize;
     assert_eq!(&px[mid..mid + 4], &[0, 255, 0, 255]); // center is green WGSL triangle!
-}
-
-#[test]
-fn spirv_real_compute_instructions_and_validation() {
-    let wgsl = r#"
-@group(0) @binding(0) var<storage, read> src: array<f32>;
-@group(0) @binding(1) var<storage, read_write> dst: array<f32>;
-
-@compute @workgroup_size(64)
-fn saxpy(@builtin(global_invocation_id) gid: vec3<u32>) {
-    let i = gid.x;
-    dst[i] = src[i] * 2.5 + 1.0;
-}
-"#;
-    let spv = wgsl_to_spirv(wgsl).unwrap();
-    assert_eq!(spv[0], 0x07230203);
-    assert_eq!(spv[1], 0x00010300);
-    // Scan emitted SPIR-V instruction opcodes to verify real codegen (OpVariable=59, OpFMul=133,
-    // OpFAdd=129, OpStore=62)
-    let mut has_var = false;
-    let mut has_fmul = false;
-    let mut has_fadd = false;
-    let mut has_store = false;
-    let mut pc = 5usize;
-    while pc < spv.len() {
-        let word = spv[pc];
-        let wc = (word >> 16) as usize;
-        let op = (word & 0xffff) as u16;
-        assert!(wc >= 1 && pc + wc <= spv.len());
-        if op == 59 {
-            has_var = true;
-        } else if op == 133 {
-            has_fmul = true;
-        } else if op == 129 {
-            has_fadd = true;
-        } else if op == 62 {
-            has_store = true;
-        }
-        pc += wc;
-    }
-    assert!(has_var && has_fmul && has_fadd && has_store);
 }
 
 #[test]
@@ -1404,57 +1332,6 @@ fn paint(@builtin(global_invocation_id) gid: vec3<u32>) {
     assert_eq!(&px[q3..q3 + 4], &[255, 255, 0, 255]);
 }
 
-#[test]
-fn spirv_control_flow_sampling_and_helper_call() {
-    let wgsl = r#"
-@group(0) @binding(0) var tex: texture_2d<f32>;
-@group(0) @binding(1) var smp: sampler;
-
-fn boost(x: f32) -> f32 {
-    return x * 2.0;
-}
-
-@fragment
-fn fs_main(@location(0) uv: vec2<f32>) -> @location(0) vec4<f32> {
-    var acc: f32 = 0.0;
-    var i: u32 = 0u;
-    while i < 4u {
-        acc += 0.25;
-        i += 1u;
-    }
-    let s = textureSample(tex, smp, uv);
-    if acc > 0.5 {
-        let b = boost(acc);
-        return vec4<f32>(s.x * b, s.y, s.z, 1.0);
-    }
-    return s;
-}
-"#;
-    let spv = wgsl_to_spirv(wgsl).unwrap();
-    let mut has_sel_merge = false;
-    let mut has_loop_merge = false;
-    let mut has_branch_cond = false;
-    let mut has_sample = false;
-    let mut has_call = false;
-    let mut pc = 5usize;
-    while pc < spv.len() {
-        let word = spv[pc];
-        let wc = (word >> 16) as usize;
-        let op = (word & 0xffff) as u16;
-        assert!(wc >= 1 && pc + wc <= spv.len());
-        match op {
-            57 => has_call = true,         // OpFunctionCall
-            87 => has_sample = true,       // OpImageSampleImplicitLod
-            246 => has_loop_merge = true,  // OpLoopMerge
-            247 => has_sel_merge = true,   // OpSelectionMerge
-            250 => has_branch_cond = true, // OpBranchConditional
-            _ => {}
-        }
-        pc += wc;
-    }
-    assert!(has_sel_merge && has_loop_merge && has_branch_cond && has_sample && has_call);
-}
-
 #[cfg(target_os = "macos")]
 #[test]
 fn metal_wgsl_workgroup_shared_memory_barrier() {
@@ -1765,89 +1642,6 @@ fn fs_main() -> @location(0) vec4<f32> {
     assert_eq!(&px[0..4], &[255, 0, 255, 255]);
     let mid = ((8 * w + 8) * 4) as usize;
     assert_eq!(&px[mid..mid + 4], &[255, 0, 255, 255]);
-}
-
-#[test]
-fn spirv_struct_io_and_uniform_struct() {
-    let wgsl = r#"
-struct Uniforms {
-    mvp: mat4x4<f32>,
-    tint: vec4<f32>,
-};
-
-@group(0) @binding(0) var<uniform> u: Uniforms;
-
-struct VertexIn {
-    @location(0) pos: vec3<f32>,
-    @location(1) color: vec4<f32>,
-};
-
-struct VertexOut {
-    @builtin(position) pos: vec4<f32>,
-    @location(0) color: vec4<f32>,
-};
-
-@vertex
-fn vs_main(v: VertexIn) -> VertexOut {
-    var out: VertexOut;
-    out.pos = u.mvp * vec4<f32>(v.pos, 1.0);
-    out.color = v.color * u.tint;
-    return out;
-}
-
-@fragment
-fn fs_main(in: VertexOut) -> @location(0) vec4<f32> {
-    return in.color;
-}
-"#;
-    let spv = wgsl_to_spirv(wgsl).unwrap();
-    assert_eq!(spv[0], 0x07230203);
-    let mut has_struct = false;
-    let mut has_offset_64 = false;
-    let mut has_col_major = false;
-    let mut has_mat_stride_16 = false;
-    let mut has_builtin_pos = false;
-    let mut has_mat_mul = false;
-    let mut has_extract = false;
-    let mut has_construct = false;
-    let mut entry_points = 0u32;
-    let mut pc = 5usize;
-    while pc < spv.len() {
-        let word = spv[pc];
-        let wc = (word >> 16) as usize;
-        let op = (word & 0xffff) as u16;
-        assert!(wc >= 1 && pc + wc <= spv.len());
-        match op {
-            15 => entry_points += 1, // OpEntryPoint
-            30 => has_struct = true, // OpTypeStruct
-            71 => {
-                // OpDecorate BuiltIn(11) Position(0)
-                if wc >= 4 && spv[pc + 2] == 11 && spv[pc + 3] == 0 {
-                    has_builtin_pos = true;
-                }
-            }
-            72 => {
-                // OpMemberDecorate
-                if wc >= 5 && spv[pc + 3] == 35 && spv[pc + 4] == 64 {
-                    has_offset_64 = true;
-                }
-                if wc >= 4 && spv[pc + 3] == 5 {
-                    has_col_major = true;
-                }
-                if wc >= 5 && spv[pc + 3] == 7 && spv[pc + 4] == 16 {
-                    has_mat_stride_16 = true;
-                }
-            }
-            80 => has_construct = true, // OpCompositeConstruct
-            81 => has_extract = true,   // OpCompositeExtract
-            145 => has_mat_mul = true,  // OpMatrixTimesVector
-            _ => {}
-        }
-        pc += wc;
-    }
-    assert_eq!(entry_points, 2);
-    assert!(has_struct && has_offset_64 && has_col_major && has_mat_stride_16);
-    assert!(has_builtin_pos && has_mat_mul && has_extract && has_construct);
 }
 
 #[cfg(target_os = "macos")]
@@ -2238,138 +2032,6 @@ fn fs_white() -> @location(0) vec4<f32> {
     assert!(px[mid + 1] >= 126 && px[mid + 1] <= 129);
     assert_eq!(px[mid + 2], 0);
     assert_eq!(px[mid + 3], 255);
-}
-
-#[test]
-fn wgsl_compiler_to_hlsl_compute_and_render() {
-    let compute_wgsl = r#"
-@group(0) @binding(0) var<storage, read> src: array<f32>;
-@group(0) @binding(1) var<storage, read_write> dst: array<f32>;
-var<workgroup> shared_buf: array<f32, 64>;
-
-@compute @workgroup_size(64, 1, 1)
-fn main(@builtin(global_invocation_id) gid: vec3<u32>, @builtin(local_invocation_id) lid: vec3<u32>) {
-    shared_buf[lid.x] = src[gid.x];
-    workgroupBarrier();
-    dst[gid.x] = shared_buf[63u - lid.x];
-}
-"#;
-    let c_hlsl = wgsl_to_hlsl(compute_wgsl).unwrap();
-    assert!(c_hlsl.contains("StructuredBuffer<float> src : register(t0, space0);"));
-    assert!(c_hlsl.contains("RWStructuredBuffer<float> dst : register(u1, space0);"));
-    assert!(c_hlsl.contains("groupshared float shared_buf[64];"));
-    assert!(c_hlsl.contains("[numthreads(64, 1, 1)]"));
-    assert!(c_hlsl.contains("SV_DispatchThreadID"));
-    assert!(c_hlsl.contains("SV_GroupThreadID"));
-    assert!(c_hlsl.contains("GroupMemoryBarrierWithGroupSync()"));
-
-    let render_wgsl = r#"
-struct Uniforms {
-    mvp: mat4x4<f32>,
-    tint: vec4<f32>,
-};
-
-@group(0) @binding(0) var<uniform> u: Uniforms;
-@group(1) @binding(0) var tex: texture_2d<f32>;
-@group(1) @binding(1) var smp: sampler;
-
-struct VertexIn {
-    @location(0) pos: vec3<f32>,
-    @location(1) uv: vec2<f32>,
-};
-
-struct VertexOut {
-    @builtin(position) pos: vec4<f32>,
-    @location(0) uv: vec2<f32>,
-    @location(1) @interpolate(flat) id: u32,
-};
-
-@vertex
-fn vs_main(v: VertexIn, @builtin(vertex_index) vid: u32) -> VertexOut {
-    var out: VertexOut;
-    out.pos = u.mvp * vec4<f32>(v.pos, 1.0);
-    out.uv = v.uv;
-    out.id = vid;
-    return out;
-}
-
-@fragment
-fn fs_main(in: VertexOut) -> @location(0) vec4<f32> {
-    let s = textureSample(tex, smp, in.uv);
-    return mix(s, u.tint, fract(in.uv.x));
-}
-"#;
-    let r_hlsl = wgsl_to_hlsl(render_wgsl).unwrap();
-    assert!(r_hlsl.contains("cbuffer __cb_u : register(b0, space0)"));
-    assert!(r_hlsl.contains("Texture2D<float4> tex : register(t0, space1);"));
-    assert!(r_hlsl.contains("SamplerState smp : register(s1, space1);"));
-    assert!(r_hlsl.contains("float4 pos : SV_Position;"));
-    assert!(r_hlsl.contains("nointerpolation uint id : TEXCOORD1;"));
-    assert!(r_hlsl.contains("uint vid : SV_VertexID"));
-    assert!(r_hlsl.contains("mul(u.mvp, float4(v.pos, 1.0))"));
-    assert!(r_hlsl.contains("tex.Sample(smp, _wgsl_in.uv)"));
-    assert!(r_hlsl.contains("lerp(s, u.tint, frac(_wgsl_in.uv.x))"));
-    assert!(r_hlsl.contains(": SV_Target0"));
-
-    assert!(matches!(
-        wgsl_to_hlsl("fn broken( { }"),
-        Err(GpuError::ShaderCompilation(_))
-    ));
-}
-
-#[test]
-fn shader_hlsl_type_inference_spirv_swizzle_and_depth_compare() {
-    let wgsl = r#"
-@group(0) @binding(0) var shadow_map: texture_depth_2d;
-@group(0) @binding(1) var shadow_smp: sampler_comparison;
-
-struct FragIn {
-    @location(0) color: vec4<f32>,
-    @location(1) uv: vec2<f32>,
-};
-
-@fragment
-fn fs_shadow(in: FragIn) -> @location(0) vec4<f32> {
-    let rgb = in.color.bgr;
-    let shifted = rgb + vec3<f32>(0.1, 0.2, 0.3);
-    let xy = shifted.xy;
-    let lit = textureSampleCompare(shadow_map, shadow_smp, in.uv, 0.5);
-    return vec4<f32>(xy.x * lit, xy.y * lit, shifted.z, 1.0);
-}
-"#;
-    // 1. HLSL lexical type inference + depth comparison sampling
-    let hlsl = wgsl_to_hlsl(wgsl).unwrap();
-    assert!(hlsl.contains("Texture2D<float> shadow_map : register(t0, space0);"));
-    assert!(hlsl.contains("SamplerComparisonState shadow_smp : register(s1, space0);"));
-    assert!(hlsl.contains("const float3 rgb = _wgsl_in.color.bgr;"));
-    assert!(hlsl.contains("const float3 shifted = (rgb + float3(0.1, 0.2, 0.3));"));
-    assert!(hlsl.contains("const float2 xy = shifted.xy;"));
-    assert!(hlsl.contains("const float lit = shadow_map.SampleCmpLevelZero(shadow_smp, _wgsl_in.uv, 0.5);"));
-
-    // 2. MSL depth2d + sample_compare
-    let msl = wgsl_to_msl(wgsl).unwrap();
-    assert!(msl.contains("depth2d<float> shadow_map [[texture(0)]]"));
-    assert!(msl.contains("shadow_map.sample_compare(shadow_smp, in.uv, 0.5)"));
-
-    // 3. SPIR-V OpVectorShuffle (79) + OpImageSampleDrefImplicitLod (89)
-    let spv = wgsl_to_spirv(wgsl).unwrap();
-    let mut has_shuffle = false;
-    let mut has_dref_sample = false;
-    let mut pc = 5usize;
-    while pc < spv.len() {
-        let w = spv[pc];
-        let wc = (w >> 16) as usize;
-        let op = (w & 0xffff) as u16;
-        assert!(wc >= 1 && pc + wc <= spv.len());
-        if op == 79 {
-            has_shuffle = true;
-        }
-        if op == 89 {
-            has_dref_sample = true;
-        }
-        pc += wc;
-    }
-    assert!(has_shuffle && has_dref_sample);
 }
 
 #[test]
@@ -3122,71 +2784,6 @@ fn fs_main() -> @location(0) vec4<f32> {
     // Read back asynchronously using std::future::Future + std::task::block_on!
     let px = std::task::block_on(rb.read_async(&device, 0, 64)).unwrap();
     assert_eq!(&px[0..4], &[0, 255, 0, 255]);
-}
-
-#[test]
-fn subgroup_shader_codegen_all_backends() {
-    let wgsl = r#"
-enable subgroups;
-
-@group(0) @binding(0) var<storage, read_write> out_buf: array<f32>;
-
-@compute @workgroup_size(32, 1, 1)
-fn sub_reduce(
-    @builtin(subgroup_invocation_id) lane: u32,
-    @builtin(subgroup_size) sg_size: u32,
-) {
-    let sum = subgroupAdd(1.0);
-    let bcast = subgroupBroadcast(f32(lane), 7u);
-    let lo = subgroupMin(f32(lane));
-    let hi = subgroupMax(f32(lane));
-    if subgroupElect() {
-        out_buf[0] = sum;
-        out_buf[1] = bcast;
-        out_buf[2] = lo;
-        out_buf[3] = hi;
-        out_buf[4] = f32(sg_size);
-    }
-}
-"#;
-    let msl = wgsl_to_msl(wgsl).unwrap();
-    assert!(msl.contains("simd_sum("));
-    assert!(msl.contains("simd_broadcast("));
-    assert!(msl.contains("simd_is_first()"));
-    assert!(msl.contains("[[thread_index_in_simdgroup]]"));
-    assert!(msl.contains("[[threads_per_simdgroup]]"));
-
-    let hlsl = wgsl_to_hlsl(wgsl).unwrap();
-    assert!(hlsl.contains("WaveActiveSum("));
-    assert!(hlsl.contains("WaveReadLaneAt("));
-    assert!(hlsl.contains("WaveIsFirstLane()"));
-
-    let spv = wgsl_to_spirv(wgsl).unwrap();
-    let mut has_cap_gn = false;
-    let mut has_fadd = false;
-    let mut has_bcast = false;
-    let mut has_elect = false;
-    let mut pc = 5usize;
-    while pc < spv.len() {
-        let word = spv[pc];
-        let wc = (word >> 16) as usize;
-        let op = (word & 0xffff) as u16;
-        assert!(wc >= 1 && pc + wc <= spv.len());
-        if op == 17 && wc >= 2 && spv[pc + 1] == 61 {
-            has_cap_gn = true;
-        }
-        if op == 350 {
-            has_fadd = true;
-        }
-        if op == 340 {
-            has_bcast = true;
-        }
-        if op == 333 {
-            has_elect = true;
-        }
-        pc += wc;
-    }
-    assert!(has_cap_gn && has_fadd && has_bcast && has_elect);
 }
 
 #[cfg(target_os = "macos")]

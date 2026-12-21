@@ -165,7 +165,14 @@ kernel void saxpy(
 }
 
 #[bench]
-fn wgsl_compile_to_msl_bench(b: &mut Bencher) {
+fn wgsl_shader_module_creation_bench(b: &mut Bencher) {
+    let instance = Instance::new(Backends::PRIMARY);
+    let Ok(adapter) = instance.request_adapter(&RequestAdapterOptions::default()) else {
+        return;
+    };
+    let Ok((device, _queue)) = adapter.request_device(&DeviceDescriptor::default()) else {
+        return;
+    };
     let wgsl = r#"
 struct VertexIn {
     @location(0) pos: vec3<f32>,
@@ -194,7 +201,12 @@ fn fs_main(in: VertexOut) -> @location(0) vec4<f32> {
 "#;
     b.set_bytes(wgsl.len() as u64);
     b.iter(|| {
-        let msl = gpu::wgsl_to_msl(black_box(wgsl)).unwrap();
-        black_box(msl.len())
+        let m = device
+            .create_shader_module(&ShaderModuleDescriptor {
+                label: None,
+                source: ShaderSource::Wgsl(black_box(wgsl)),
+            })
+            .unwrap();
+        black_box(m)
     });
 }
