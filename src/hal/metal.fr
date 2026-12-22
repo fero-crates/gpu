@@ -45,6 +45,10 @@ extern "C" {
 #[link(name = "Foundation", kind = "framework")]
 extern "C" {}
 
+extern "C" {
+    fn setenv(name: *const u8, value: *const u8, overwrite: i32) -> i32;
+}
+
 #[link(name = "objc")]
 extern "C" {
     fn objc_getClass(name: *const u8) -> ObjcClass;
@@ -641,9 +645,30 @@ pub(crate) struct HalSurfaceTexture {
 
 impl HalInstance {
     pub(crate) fn new(backends: Backends) -> HalInstance {
-        HalInstance {
-            enabled: backends.contains(Backends::METAL),
+        let enabled = backends.contains(Backends::METAL);
+        if enabled && std::env::var_os("FERO_GPU_DEBUG").is_some() {
+            // Metal API validation is driven by environment variables that the framework reads
+            // when it initialises, so set them before the first Metal call. Values already
+            // present in the environment win (overwrite = 0). Errors and warnings are logged
+            // instead of aborting the process.
+            unsafe {
+                setenv(b"MTL_DEBUG_LAYER\0".as_ptr(), b"1\0".as_ptr(), 0);
+                setenv(
+                    b"MTL_DEBUG_LAYER_ERROR_MODE\0".as_ptr(),
+                    b"nslog\0".as_ptr(),
+                    0,
+                );
+                setenv(
+                    b"MTL_DEBUG_LAYER_WARNING_MODE\0".as_ptr(),
+                    b"nslog\0".as_ptr(),
+                    0,
+                );
+            }
+            eprintln!(
+                "[fero-gpu metal] Metal API validation requested (MTL_DEBUG_LAYER=1); set it in the environment before launch if validation messages do not appear"
+            );
         }
+        HalInstance { enabled }
     }
 
     pub(crate) fn enumerate_adapters(&self) -> Vec<HalAdapter> {

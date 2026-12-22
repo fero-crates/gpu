@@ -872,6 +872,12 @@ struct Dx12DeviceInner {
     smp_inc: u32,
     rtv_cursor: Mutex<u32>,
     dsv_cursor: Mutex<u32>,
+    /// Descriptor slots released by dropped views, reused before the cursor advances. RTV/DSV
+    /// heaps are not reset per submission (views live as long as the `TextureView`), so
+    /// without recycling a swapchain creating one view per frame would wrap the cursor and
+    /// overwrite long-lived views such as shadow-map targets.
+    rtv_free: Mutex<Vec<u32>>,
+    dsv_free: Mutex<Vec<u32>>,
     rt: Arc<Dx12Runtime>,
 }
 
@@ -924,6 +930,13 @@ impl Dx12DeviceInner {
         } else {
             None
         };
+        if (hr != S_OK || code_blob.is_null()) && self.rt.debug {
+            // FERO_GPU_DEBUG: show the generated HLSL with line numbers next to the error.
+            eprintln!("[fero-gpu dx12] HLSL compile failed; generated source:");
+            for (i, line) in hlsl.lines().enumerate() {
+                eprintln!("{:5} | {}", i + 1, line);
+            }
+        }
         if hr != S_OK || code_blob.is_null() {
             let msg = if !err_blob.is_null() {
                 let bytes = unsafe { d3d_blob_bytes(err_blob) };
@@ -1238,10 +1251,27 @@ struct Dx12TextureViewInner {
     format: TextureFormat,
     rtv_cpu: u64,
     dsv_cpu: u64,
+    rtv_slot: Option<u32>,
+    dsv_slot: Option<u32>,
     /// Explicit SRV description when the view reinterprets the resource (format or dimension
     /// override); `None` lets D3D12 derive the view from the resource.
     srv_desc: Option<D3d12TexSrvDesc>,
     _dev: Arc<Dx12DeviceInner>,
+}
+
+impl Drop for Dx12TextureViewInner {
+    fn drop(&mut self) {
+        if let Some(s) = self.rtv_slot {
+            if let Ok(mut free) = self._dev.rtv_free.lock() {
+                free.push(s);
+            }
+        }
+        if let Some(s) = self.dsv_slot {
+            if let Ok(mut free) = self._dev.dsv_free.lock() {
+                free.push(s);
+            }
+        }
+    }
 }
 
 #[derive(Clone)]
@@ -1715,6 +1745,8 @@ impl HalAdapter {
                     smp_inc,
                     rtv_cursor: Mutex::new(0),
                     dsv_cursor: Mutex::new(0),
+                    rtv_free: Mutex::new(Vec::new()),
+                    dsv_free: Mutex::new(Vec::new()),
                     draw_sig,
                     draw_indexed_sig,
                     dispatch_sig,
@@ -3155,6 +3187,12 @@ impl HalDevice {
                             let mut cur_roots: Vec<(Option<u32>, Option<u32>)> = Vec::new();
                             let mut cur_default_layout = false;
                             let mut uav_written = false;
+                            // Bind groups are WebGPU pass state: they may be set before the
+                            // pipeline and must survive pipeline changes. Every pipeline owns
+                            // its root signature (setting one clears all root arguments), so
+                            // the bound groups are (re)applied whenever a pipeline is set.
+                            let mut bound_bgs: Vec<(u32, &Vec<BoundEntry>, &Vec<u32>)> = Vec::new();
+                            let mut have_pipeline = false;
                             for c in commands.iter() {
                                 match c {
                                     ComputeCmd::SetPipeline(pipe) => {
@@ -3167,6 +3205,26 @@ impl HalDevice {
                                             set_pso(cl, p.inner.pso.raw());
                                             cur_roots = p.inner.group_roots.clone();
                                             cur_default_layout = p.inner.use_default_layout;
+                                            have_pipeline = true;
+                                            for &(g, e, d) in bound_bgs.iter() {
+                                                let slots = cur_roots
+                                                    .get(g as usize)
+                                                    .copied()
+                                                    .unwrap_or((Some(g), None));
+                                                self.bind_dx12_group(
+                                                    Dx12BindTarget {
+                                                        cmd_list: cl,
+                                                        is_compute: true,
+                                                        use_default_layout: cur_default_layout,
+                                                        root_slots: slots,
+                                                    },
+                                                    e,
+                                                    d,
+                                                    &mut cursors,
+                                                    &mut buf_states,
+                                                );
+                                                uav_written = true;
+                                            }
                                         }
                                     }
                                     ComputeCmd::SetBindGroup {
@@ -3174,6 +3232,13 @@ impl HalDevice {
                                         entries,
                                         dynamic_offsets,
                                     } => {
+                                        match bound_bgs.iter().position(|b| b.0 == *group) {
+                                            Some(i) => bound_bgs[i] = (*group, entries, dynamic_offsets),
+                                            None => bound_bgs.push((*group, entries, dynamic_offsets)),
+                                        }
+                                        if !have_pipeline {
+                                            continue;
+                                        }
                                         let slots = cur_roots
                                             .get(*group as usize)
                                             .copied()
@@ -3390,6 +3455,8 @@ impl HalDevice {
                             let mut cur_strides: Vec<u32> = Vec::new();
                             let mut cur_roots: Vec<(Option<u32>, Option<u32>)> = Vec::new();
                             let mut cur_default_layout = false;
+                            let mut bound_bgs: Vec<(u32, &Vec<BoundEntry>, &Vec<u32>)> = Vec::new();
+                            let mut have_pipeline = false;
                             let mut bound_vbs: Vec<Option<(ComRaw, u64, u64)>> = Vec::new();
                             let mut active_occ_query: Option<(ComRaw, u32)> = None;
                             let set_vb: extern "C" fn(
@@ -3414,6 +3481,25 @@ impl HalDevice {
                                             cur_strides = p.inner.vertex_strides.clone();
                                             cur_roots = p.inner.group_roots.clone();
                                             cur_default_layout = p.inner.use_default_layout;
+                                            have_pipeline = true;
+                                            for &(g, e, d) in bound_bgs.iter() {
+                                                let slots = cur_roots
+                                                    .get(g as usize)
+                                                    .copied()
+                                                    .unwrap_or((Some(g), None));
+                                                self.bind_dx12_group(
+                                                    Dx12BindTarget {
+                                                        cmd_list: cl,
+                                                        is_compute: false,
+                                                        use_default_layout: cur_default_layout,
+                                                        root_slots: slots,
+                                                    },
+                                                    e,
+                                                    d,
+                                                    &mut cursors,
+                                                    &mut buf_states,
+                                                );
+                                            }
                                             for (slot, entry) in bound_vbs.iter().enumerate() {
                                                 if let Some((res, sz, off)) = *entry {
                                                     let stride =
@@ -3439,6 +3525,13 @@ impl HalDevice {
                                         entries,
                                         dynamic_offsets,
                                     } => {
+                                        match bound_bgs.iter().position(|b| b.0 == *group) {
+                                            Some(i) => bound_bgs[i] = (*group, entries, dynamic_offsets),
+                                            None => bound_bgs.push((*group, entries, dynamic_offsets)),
+                                        }
+                                        if !have_pipeline {
+                                            continue;
+                                        }
                                         let slots = cur_roots
                                             .get(*group as usize)
                                             .copied()
@@ -3972,12 +4065,24 @@ impl HalTexture {
         let fmt = desc.format.unwrap_or(self.inner.format);
         let mut rtv_cpu = 0u64;
         let mut dsv_cpu = 0u64;
+        let mut rtv_slot: Option<u32> = None;
+        let mut dsv_slot: Option<u32> = None;
         unsafe {
             if self.inner.usage.contains(TextureUsages::RENDER_ATTACHMENT) {
                 if fmt.is_depth_stencil() {
-                    let mut cur = self.inner.dev.dsv_cursor.lock().unwrap();
-                    let slot = *cur % 64;
-                    *cur = cur.wrapping_add(1);
+                    let slot = {
+                        let mut free = self.inner.dev.dsv_free.lock().unwrap();
+                        match free.pop() {
+                            Some(s) => s,
+                            None => {
+                                let mut cur = self.inner.dev.dsv_cursor.lock().unwrap();
+                                let s = *cur % 64;
+                                *cur = cur.wrapping_add(1);
+                                s
+                            }
+                        }
+                    };
+                    dsv_slot = Some(slot);
                     dsv_cpu = cpu_heap_start(self.inner.dev.dsv_heap.raw())
                         + (slot as u64) * (self.inner.dev.dsv_inc as u64);
                     let create_dsv: extern "C" fn(ComRaw, ComRaw, *const u8, u64) =
@@ -3989,9 +4094,19 @@ impl HalTexture {
                         dsv_cpu,
                     );
                 } else {
-                    let mut cur = self.inner.dev.rtv_cursor.lock().unwrap();
-                    let slot = *cur % 256;
-                    *cur = cur.wrapping_add(1);
+                    let slot = {
+                        let mut free = self.inner.dev.rtv_free.lock().unwrap();
+                        match free.pop() {
+                            Some(s) => s,
+                            None => {
+                                let mut cur = self.inner.dev.rtv_cursor.lock().unwrap();
+                                let s = *cur % 256;
+                                *cur = cur.wrapping_add(1);
+                                s
+                            }
+                        }
+                    };
+                    rtv_slot = Some(slot);
                     rtv_cpu = cpu_heap_start(self.inner.dev.rtv_heap.raw())
                         + (slot as u64) * (self.inner.dev.rtv_inc as u64);
                     let create_rtv: extern "C" fn(ComRaw, ComRaw, *const u8, u64) =
@@ -4035,6 +4150,8 @@ impl HalTexture {
                 format: fmt,
                 rtv_cpu,
                 dsv_cpu,
+                rtv_slot,
+                dsv_slot,
                 srv_desc,
             }),
         })
@@ -4275,6 +4392,8 @@ impl HalSurfaceTexture {
                 format,
                 rtv_cpu: 0,
                 dsv_cpu: 0,
+                rtv_slot: None,
+                dsv_slot: None,
                 srv_desc: None,
             }),
         })

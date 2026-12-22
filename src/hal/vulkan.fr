@@ -1330,16 +1330,141 @@ struct VkInstanceInner {
     get_proc: FnGetInstanceProcAddr,
     instance: VkInstance,
     destroy_instance: Option<FnDestroyInstance>,
+    /// `FERO_GPU_DEBUG` validation messenger (`VK_EXT_debug_utils`); 0 when not installed.
+    debug_messenger: VkHandle,
+    destroy_debug_messenger: Option<FnDestroyDebugUtilsMessengerEXT>,
 }
 
 impl Drop for VkInstanceInner {
     fn drop(&mut self) {
-        if let Some(destroy) = self.destroy_instance {
-            if !self.instance.is_null() {
+        if !self.instance.is_null() {
+            if let (Some(destroy_msg), true) =
+                (self.destroy_debug_messenger, self.debug_messenger != 0)
+            {
+                destroy_msg(self.instance, self.debug_messenger, ptr::null());
+            }
+            if let Some(destroy) = self.destroy_instance {
                 destroy(self.instance, ptr::null());
             }
         }
     }
+}
+
+// ---------------------------------------------------------------------------
+// FERO_GPU_DEBUG: VK_LAYER_KHRONOS_validation + VK_EXT_debug_utils
+// ---------------------------------------------------------------------------
+
+const VK_STYPE_DEBUG_UTILS_MESSENGER_CREATE_INFO_EXT: u32 = 1000128004;
+const VK_LAYER_KHRONOS_VALIDATION: &[u8] = b"VK_LAYER_KHRONOS_validation\0";
+const VK_EXT_DEBUG_UTILS: &[u8] = b"VK_EXT_debug_utils\0";
+
+#[repr(C)]
+struct VkLayerProperties {
+    layer_name: [u8; 256],
+    spec_version: u32,
+    implementation_version: u32,
+    description: [u8; 256],
+}
+
+#[repr(C)]
+struct VkDebugUtilsMessengerCallbackDataEXT {
+    s_type: u32,
+    p_next: *const u8,
+    flags: u32,
+    p_message_id_name: *const u8,
+    message_id_number: i32,
+    p_message: *const u8,
+    // queue / command buffer labels and objects follow; not needed here
+}
+
+type FnDebugUtilsMessengerCallbackEXT =
+    extern "C" fn(u32, u32, *const VkDebugUtilsMessengerCallbackDataEXT, *mut u8) -> u32;
+
+#[repr(C)]
+struct VkDebugUtilsMessengerCreateInfoEXT {
+    s_type: u32,
+    p_next: *const u8,
+    flags: u32,
+    message_severity: u32,
+    message_type: u32,
+    pfn_user_callback: FnDebugUtilsMessengerCallbackEXT,
+    p_user_data: *mut u8,
+}
+
+type FnEnumerateInstanceLayerProperties =
+    extern "C" fn(*mut u32, *mut VkLayerProperties) -> VkResult;
+type FnCreateDebugUtilsMessengerEXT = extern "C" fn(
+    VkInstance,
+    *const VkDebugUtilsMessengerCreateInfoEXT,
+    *const u8,
+    *mut VkHandle,
+) -> VkResult;
+type FnDestroyDebugUtilsMessengerEXT = extern "C" fn(VkInstance, VkHandle, *const u8);
+
+/// Prints validation-layer messages to stderr in the same shape as the DX12 backend.
+extern "C" fn fero_vk_debug_callback(
+    severity: u32,
+    types: u32,
+    data: *const VkDebugUtilsMessengerCallbackDataEXT,
+    _user: *mut u8,
+) -> u32 {
+    let sev = match severity {
+        0x1000 => "ERROR",
+        0x100 => "WARNING",
+        0x10 => "INFO",
+        _ => "VERBOSE",
+    };
+    let kind = if types & 0x4 != 0 {
+        "performance"
+    } else if types & 0x2 != 0 {
+        "validation"
+    } else {
+        "general"
+    };
+    unsafe {
+        if data.is_null() {
+            return 0;
+        }
+        let d = &*data;
+        let id = if d.p_message_id_name.is_null() {
+            String::new()
+        } else {
+            CStr::from_ptr(d.p_message_id_name).to_string_lossy().into_owned()
+        };
+        let msg = if d.p_message.is_null() {
+            String::new()
+        } else {
+            CStr::from_ptr(d.p_message).to_string_lossy().into_owned()
+        };
+        eprintln!("[fero-gpu vulkan] {} {} ({}): {}", kind, sev, id, msg);
+    }
+    0 // VK_FALSE: never abort the triggering call
+}
+
+/// Whether `VK_LAYER_KHRONOS_validation` is installed (Vulkan SDK / distro package).
+unsafe fn validation_layer_available(get_proc: FnGetInstanceProcAddr) -> bool {
+    let p = get_proc(
+        ptr::null_mut(),
+        b"vkEnumerateInstanceLayerProperties\0".as_ptr(),
+    );
+    if p.is_null() {
+        return false;
+    }
+    let enumerate: FnEnumerateInstanceLayerProperties = transmute(p);
+    let mut count: u32 = 0;
+    if enumerate(&mut count as *mut u32, ptr::null_mut()) != VK_SUCCESS || count == 0 {
+        return false;
+    }
+    let mut props: Vec<VkLayerProperties> = Vec::with_capacity(count as usize);
+    for _ in 0..count {
+        props.push(std::mem::zeroed());
+    }
+    if enumerate(&mut count as *mut u32, props.as_mut_ptr()) != VK_SUCCESS {
+        return false;
+    }
+    props.iter().take(count as usize).any(|p| {
+        CStr::from_ptr(p.layer_name.as_ptr()).to_bytes() == &VK_LAYER_KHRONOS_VALIDATION[..VK_LAYER_KHRONOS_VALIDATION.len() - 1]
+    })
 }
 
 struct VkDeviceTable {
@@ -1928,25 +2053,67 @@ impl HalInstance {
             api_version: (1 << 22) | (1 << 12), // Vulkan 1.1
         };
 
+        // FERO_GPU_DEBUG: enable the Khronos validation layer and route its messages to stderr.
+        let debug = std::env::var_os("FERO_GPU_DEBUG").is_some();
+        let want_validation = debug && validation_layer_available(get_proc);
+        if debug && !want_validation {
+            eprintln!(
+                "[fero-gpu vulkan] VK_LAYER_KHRONOS_validation not found (install the Vulkan SDK or the validation layers package); running without validation"
+            );
+        }
+        let layers: [*const u8; 1] = [VK_LAYER_KHRONOS_VALIDATION.as_ptr()];
+        let messenger_info = VkDebugUtilsMessengerCreateInfoEXT {
+            s_type: VK_STYPE_DEBUG_UTILS_MESSENGER_CREATE_INFO_EXT,
+            p_next: ptr::null(),
+            flags: 0,
+            message_severity: 0x100 | 0x1000, // WARNING | ERROR
+            message_type: 0x1 | 0x2 | 0x4,    // GENERAL | VALIDATION | PERFORMANCE
+            pfn_user_callback: fero_vk_debug_callback,
+            p_user_data: ptr::null_mut(),
+        };
+
         // Try enabling VK_KHR_surface + platform WSI extensions, falling back gracefully for
-        // headless compute-only environments.
+        // headless compute-only environments; with validation requested, try each extension
+        // set with the layer first and without it if that fails.
         let full_exts = platform_instance_exts();
-        let attempts: [usize; 3] = [full_exts.len(), full_exts.len().min(2), 0];
+        let ext_counts: [usize; 3] = [full_exts.len(), full_exts.len().min(2), 0];
+        let mut attempts: Vec<(usize, bool)> = Vec::new();
+        if want_validation {
+            for &c in ext_counts.iter() {
+                attempts.push((c, true));
+            }
+        }
+        for &c in ext_counts.iter() {
+            attempts.push((c, false));
+        }
         let mut instance: VkInstance = ptr::null_mut();
         let mut res: VkResult = -1;
-        for &count in attempts.iter() {
+        let mut created_with_validation = false;
+        for &(count, with_validation) in attempts.iter() {
+            let mut exts: Vec<*const u8> = full_exts[..count].to_vec();
+            if with_validation {
+                exts.push(VK_EXT_DEBUG_UTILS.as_ptr());
+            }
             let info = VkInstanceCreateInfo {
                 s_type: VK_STYPE_INSTANCE_CREATE_INFO,
-                p_next: ptr::null(),
-                flags: 0,
-                p_application_info: &app as *const VkApplicationInfo,
-                enabled_layer_count: 0,
-                pp_enabled_layer_names: ptr::null(),
-                enabled_extension_count: count as u32,
-                pp_enabled_extension_names: if count > 0 {
-                    full_exts.as_ptr()
+                p_next: if with_validation {
+                    &messenger_info as *const VkDebugUtilsMessengerCreateInfoEXT as *const u8
                 } else {
                     ptr::null()
+                },
+                flags: 0,
+                p_application_info: &app as *const VkApplicationInfo,
+                enabled_layer_count: if with_validation { 1 } else { 0 },
+                pp_enabled_layer_names: if with_validation {
+                    layers.as_ptr()
+                } else {
+                    ptr::null()
+                },
+                enabled_extension_count: exts.len() as u32,
+                pp_enabled_extension_names: if exts.is_empty() {
+                    ptr::null()
+                } else {
+                    exts.as_ptr()
                 },
             };
             res = create_instance(
@@ -1955,6 +2122,7 @@ impl HalInstance {
                 &mut instance as *mut VkInstance,
             );
             if res == VK_SUCCESS && !instance.is_null() {
+                created_with_validation = with_validation;
                 break;
             }
         }
@@ -1972,11 +2140,40 @@ impl HalInstance {
         } else {
             None
         };
+
+        let mut debug_messenger: VkHandle = 0;
+        let mut destroy_debug_messenger: Option<FnDestroyDebugUtilsMessengerEXT> = None;
+        if created_with_validation {
+            let create_p = get_proc(instance, b"vkCreateDebugUtilsMessengerEXT\0".as_ptr());
+            let destroy_p = get_proc(instance, b"vkDestroyDebugUtilsMessengerEXT\0".as_ptr());
+            if !create_p.is_null() && !destroy_p.is_null() {
+                let create_msg: FnCreateDebugUtilsMessengerEXT = transmute(create_p);
+                if create_msg(
+                    instance,
+                    &messenger_info as *const VkDebugUtilsMessengerCreateInfoEXT,
+                    ptr::null(),
+                    &mut debug_messenger as *mut VkHandle,
+                ) == VK_SUCCESS
+                {
+                    destroy_debug_messenger = Some(transmute(destroy_p));
+                    eprintln!("[fero-gpu vulkan] validation layer enabled");
+                } else {
+                    debug_messenger = 0;
+                }
+            }
+        } else if want_validation {
+            eprintln!(
+                "[fero-gpu vulkan] instance creation with the validation layer failed; running without validation"
+            );
+        }
+
         Ok(Arc::new(VkInstanceInner {
             _lib: lib,
             get_proc,
             instance,
             destroy_instance,
+            debug_messenger,
+            destroy_debug_messenger,
         }))
     }
 
@@ -4129,6 +4326,8 @@ impl HalDevice {
                     }
                     RecordedCommand::ComputePass { commands } => {
                         let mut cur_pipe: Option<Arc<VkPipelineInner>> = None;
+                        // Bind groups set before the first pipeline are applied once it is known.
+                        let mut pending_bgs: Vec<(u32, &Vec<BoundEntry>, &Vec<u32>)> = Vec::new();
                         for c in commands.iter() {
                             match c {
                                 ComputeCmd::SetPipeline(pipe) => {
@@ -4140,6 +4339,19 @@ impl HalDevice {
                                                 bind(cb, 1, inner.pipeline); // COMPUTE
                                             }
                                             cur_pipe = Some(inner.clone());
+                                            let p = inner.clone();
+                                            for &(g, e, d) in pending_bgs.iter() {
+                                                self.bind_vk_descriptor_set(
+                                                    cb,
+                                                    1, // COMPUTE
+                                                    &p,
+                                                    g,
+                                                    e,
+                                                    d,
+                                                    &mut temp_desc_pools,
+                                                );
+                                            }
+                                            pending_bgs.clear();
                                         }
                                     }
                                 }
@@ -4158,6 +4370,11 @@ impl HalDevice {
                                             dynamic_offsets,
                                             &mut temp_desc_pools,
                                         );
+                                    } else {
+                                        match pending_bgs.iter().position(|b| b.0 == *group) {
+                                            Some(i) => pending_bgs[i] = (*group, entries, dynamic_offsets),
+                                            None => pending_bgs.push((*group, entries, dynamic_offsets)),
+                                        }
                                     }
                                 }
                                 ComputeCmd::DispatchWorkgroups { x, y, z } => {
@@ -4467,6 +4684,8 @@ impl HalDevice {
                                         }
                                         let mut cur_pipe: Option<Arc<VkPipelineInner>> = None;
                                         let mut active_occ_query: Option<(VkHandle, u32)> = None;
+                                        let mut pending_bgs: Vec<(u32, &Vec<BoundEntry>, &Vec<u32>)> =
+                                            Vec::new();
                                         for rc in commands.iter() {
                                             match rc {
                                                 RenderCmd::SetPipeline(pipe) => {
@@ -4479,6 +4698,19 @@ impl HalDevice {
                                                                 bind(cb, 0, inner.pipeline);
                                                             }
                                                             cur_pipe = Some(inner.clone());
+                                                            let p = inner.clone();
+                                                            for &(g, e, d) in pending_bgs.iter() {
+                                                                self.bind_vk_descriptor_set(
+                                                                    cb,
+                                                                    0, // GRAPHICS
+                                                                    &p,
+                                                                    g,
+                                                                    e,
+                                                                    d,
+                                                                    &mut temp_desc_pools,
+                                                                );
+                                                            }
+                                                            pending_bgs.clear();
                                                         }
                                                     }
                                                 }
@@ -4497,6 +4729,11 @@ impl HalDevice {
                                                             dynamic_offsets,
                                                             &mut temp_desc_pools,
                                                         );
+                                                    } else {
+                                                        match pending_bgs.iter().position(|b| b.0 == *group) {
+                                                            Some(i) => pending_bgs[i] = (*group, entries, dynamic_offsets),
+                                                            None => pending_bgs.push((*group, entries, dynamic_offsets)),
+                                                        }
                                                     }
                                                 }
                                                 RenderCmd::SetVertexBuffer {
