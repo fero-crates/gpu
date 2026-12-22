@@ -1519,11 +1519,8 @@ struct VkDebugUtilsMessengerCreateInfoEXT {
     p_user_data: *mut u8,
 }
 
-// Used only as `let` type annotations, which the dead-code lint does not count.
-#[allow(dead_code)]
 type FnEnumerateInstanceLayerProperties =
     extern "C" fn(*mut u32, *mut VkLayerProperties) -> VkResult;
-#[allow(dead_code)]
 type FnCreateDebugUtilsMessengerEXT = extern "C" fn(
     VkInstance,
     *const VkDebugUtilsMessengerCreateInfoEXT,
