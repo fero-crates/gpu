@@ -4441,12 +4441,15 @@ impl HalDevice {
                                         };
                                         begin_rp(cb, &rpbi as *const VkRenderPassBeginInfo, 0);
                                         // Default full-framebuffer viewport & scissor
+                                        // Use Vulkan 1.1 negative-height viewport so NDC +Y points
+                                        // upward, matching WebGPU, Metal, and Direct3D 12.
                                         if let Some(svp) = self.inner.fns.cmd_set_viewport {
+                                            let fh = view_inner.height.max(1) as f32;
                                             let vp = VkViewport {
                                                 x: 0.0,
-                                                y: 0.0,
+                                                y: fh,
                                                 width: view_inner.width.max(1) as f32,
-                                                height: view_inner.height.max(1) as f32,
+                                                height: -fh,
                                                 min_depth: 0.0,
                                                 max_depth: 1.0,
                                             };
@@ -4545,9 +4548,9 @@ impl HalDevice {
                                                     {
                                                         let vp = VkViewport {
                                                             x: *x,
-                                                            y: *y,
+                                                            y: *y + *height,
                                                             width: *width,
-                                                            height: *height,
+                                                            height: -*height,
                                                             min_depth: *min_depth,
                                                             max_depth: *max_depth,
                                                         };
