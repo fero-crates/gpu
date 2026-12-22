@@ -22,9 +22,39 @@ pub(crate) struct MslTranslation {
 }
 
 /// Translates a parsed WGSL [`Module`] into Apple Metal Shading Language (MSL).
+/// WGSL builtins that have no direct Metal Shading Language counterpart.
+const MSL_PRELUDE: &str = r#"// fero-gpu prelude: WGSL builtins without an MSL counterpart
+template <typename T> inline T __fero_radians(T d) { return d * T(0.017453292519943295); }
+template <typename T> inline T __fero_degrees(T r) { return r * T(57.29577951308232); }
+inline uint __fero_first_leading_bit(uint v) { return v == 0u ? 0xffffffffu : 31u - clz(v); }
+inline uint2 __fero_first_leading_bit(uint2 v) { return select(uint2(31u) - clz(v), uint2(0xffffffffu), v == uint2(0u)); }
+inline uint3 __fero_first_leading_bit(uint3 v) { return select(uint3(31u) - clz(v), uint3(0xffffffffu), v == uint3(0u)); }
+inline uint4 __fero_first_leading_bit(uint4 v) { return select(uint4(31u) - clz(v), uint4(0xffffffffu), v == uint4(0u)); }
+inline int __fero_first_leading_bit(int v) { int x = v < 0 ? ~v : v; return x == 0 ? -1 : 31 - int(clz(uint(x))); }
+inline int2 __fero_first_leading_bit(int2 v) { int2 x = select(v, ~v, v < int2(0)); return select(int2(31) - int2(clz(uint2(x))), int2(-1), x == int2(0)); }
+inline int3 __fero_first_leading_bit(int3 v) { int3 x = select(v, ~v, v < int3(0)); return select(int3(31) - int3(clz(uint3(x))), int3(-1), x == int3(0)); }
+inline int4 __fero_first_leading_bit(int4 v) { int4 x = select(v, ~v, v < int4(0)); return select(int4(31) - int4(clz(uint4(x))), int4(-1), x == int4(0)); }
+inline uint __fero_first_trailing_bit(uint v) { return v == 0u ? 0xffffffffu : ctz(v); }
+inline uint2 __fero_first_trailing_bit(uint2 v) { return select(ctz(v), uint2(0xffffffffu), v == uint2(0u)); }
+inline uint3 __fero_first_trailing_bit(uint3 v) { return select(ctz(v), uint3(0xffffffffu), v == uint3(0u)); }
+inline uint4 __fero_first_trailing_bit(uint4 v) { return select(ctz(v), uint4(0xffffffffu), v == uint4(0u)); }
+inline int __fero_first_trailing_bit(int v) { return v == 0 ? -1 : int(ctz(uint(v))); }
+inline int2 __fero_first_trailing_bit(int2 v) { return select(int2(ctz(uint2(v))), int2(-1), v == int2(0)); }
+inline int3 __fero_first_trailing_bit(int3 v) { return select(int3(ctz(uint3(v))), int3(-1), v == int3(0)); }
+inline int4 __fero_first_trailing_bit(int4 v) { return select(int4(ctz(uint4(v))), int4(-1), v == int4(0)); }
+inline float __fero_quantize_f16(float x) { return float(half(x)); }
+inline float2 __fero_quantize_f16(float2 x) { return float2(half2(x)); }
+inline float3 __fero_quantize_f16(float3 x) { return float3(half3(x)); }
+inline float4 __fero_quantize_f16(float4 x) { return float4(half4(x)); }
+inline uint __fero_pack2x16float(float2 v) { return as_type<uint>(half2(v)); }
+inline float2 __fero_unpack2x16float(uint u) { return float2(as_type<half2>(u)); }
+
+"#;
+
 pub(crate) fn emit_msl(module: &Module) -> GpuResult<MslTranslation> {
     let mut out = String::new();
     out.push_str("#include <metal_stdlib>\nusing namespace metal;\n\n");
+    out.push_str(MSL_PRELUDE);
 
     let helper_globals = compute_helper_globals(module);
     let ctx = MslCtx {
@@ -822,10 +852,85 @@ fn emit_expr(expr: &Expr, ctx: &MslCtx) -> String {
                     rendered_args[0], rendered_args[0]
                 );
             }
-            if callee.name == "atomicAdd" && rendered_args.len() == 2 {
+            if callee.name == "textureBarrier" && rendered_args.is_empty() {
+                return "threadgroup_barrier(mem_flags::mem_texture)".to_string();
+            }
+            if callee.name.starts_with("atomic") && !rendered_args.is_empty() {
+                let fetch = match callee.name.as_str() {
+                    "atomicAdd" => Some("atomic_fetch_add_explicit"),
+                    "atomicSub" => Some("atomic_fetch_sub_explicit"),
+                    "atomicMin" => Some("atomic_fetch_min_explicit"),
+                    "atomicMax" => Some("atomic_fetch_max_explicit"),
+                    "atomicAnd" => Some("atomic_fetch_and_explicit"),
+                    "atomicOr" => Some("atomic_fetch_or_explicit"),
+                    "atomicXor" => Some("atomic_fetch_xor_explicit"),
+                    "atomicExchange" => Some("atomic_exchange_explicit"),
+                    _ => None,
+                };
+                if let (Some(f), 2) = (fetch, rendered_args.len()) {
+                    return format!(
+                        "{}({}, {}, memory_order_relaxed)",
+                        f, rendered_args[0], rendered_args[1]
+                    );
+                }
+                if callee.name == "atomicLoad" && rendered_args.len() == 1 {
+                    return format!(
+                        "atomic_load_explicit({}, memory_order_relaxed)",
+                        rendered_args[0]
+                    );
+                }
+                if callee.name == "atomicStore" && rendered_args.len() == 2 {
+                    return format!(
+                        "atomic_store_explicit({}, {}, memory_order_relaxed)",
+                        rendered_args[0], rendered_args[1]
+                    );
+                }
+            }
+            if callee.name == "bitcast" && rendered_args.len() == 1 {
+                let target = match callee.generics.first() {
+                    Some(TypeArg::Type(t)) => msl_type(t),
+                    _ => "float".to_string(),
+                };
+                return format!("as_type<{}>({})", target, rendered_args[0]);
+            }
+            if callee.name == "textureSampleLevel" && rendered_args.len() == 4 {
                 return format!(
-                    "atomic_fetch_add_explicit({}, {}, memory_order_relaxed)",
-                    rendered_args[0], rendered_args[1]
+                    "{}.sample({}, {}, level({}))",
+                    rendered_args[0], rendered_args[1], rendered_args[2], rendered_args[3]
+                );
+            }
+            if callee.name == "textureSampleBias" && rendered_args.len() == 4 {
+                return format!(
+                    "{}.sample({}, {}, bias({}))",
+                    rendered_args[0], rendered_args[1], rendered_args[2], rendered_args[3]
+                );
+            }
+            if callee.name == "textureSampleGrad" && rendered_args.len() == 5 {
+                return format!(
+                    "{}.sample({}, {}, gradient2d({}, {}))",
+                    rendered_args[0],
+                    rendered_args[1],
+                    rendered_args[2],
+                    rendered_args[3],
+                    rendered_args[4]
+                );
+            }
+            if callee.name == "textureSampleCompareLevel" && rendered_args.len() == 4 {
+                return format!(
+                    "{}.sample_compare({}, {}, {}, level(0))",
+                    rendered_args[0], rendered_args[1], rendered_args[2], rendered_args[3]
+                );
+            }
+            if callee.name == "textureNumLevels" && rendered_args.len() == 1 {
+                return format!("{}.get_num_mip_levels()", rendered_args[0]);
+            }
+            if callee.name == "textureNumLayers" && rendered_args.len() == 1 {
+                return format!("{}.get_array_size()", rendered_args[0]);
+            }
+            if callee.name == "textureDimensions" && rendered_args.len() == 2 {
+                return format!(
+                    "uint2({}.get_width({}), {}.get_height({}))",
+                    rendered_args[0], rendered_args[1], rendered_args[0], rendered_args[1]
                 );
             }
             // Built-in WGSL texture operations
@@ -894,6 +999,32 @@ fn msl_callee_name(ty: &TypeExpr) -> String {
         | "vec2u" | "vec3u" | "vec4u" | "vec2i" | "vec3i" | "vec4i" | "mat2x2" | "mat3x3"
         | "mat4x4" | "mat2x2f" | "mat3x3f" | "mat4x4f" => msl_type(ty),
         "inverseSqrt" => "rsqrt".to_string(),
+        "faceForward" => "faceforward".to_string(),
+        "countOneBits" => "popcount".to_string(),
+        "reverseBits" => "reverse_bits".to_string(),
+        "countLeadingZeros" => "clz".to_string(),
+        "countTrailingZeros" => "ctz".to_string(),
+        "extractBits" => "extract_bits".to_string(),
+        "insertBits" => "insert_bits".to_string(),
+        "firstLeadingBit" => "__fero_first_leading_bit".to_string(),
+        "firstTrailingBit" => "__fero_first_trailing_bit".to_string(),
+        "dpdx" | "dpdxCoarse" | "dpdxFine" => "dfdx".to_string(),
+        "dpdy" | "dpdyCoarse" | "dpdyFine" => "dfdy".to_string(),
+        "fwidthCoarse" | "fwidthFine" => "fwidth".to_string(),
+        "round" | "roundEven" => "rint".to_string(),
+        "radians" => "__fero_radians".to_string(),
+        "degrees" => "__fero_degrees".to_string(),
+        "quantizeToF16" => "__fero_quantize_f16".to_string(),
+        "pack4x8snorm" => "pack_float_to_snorm4x8".to_string(),
+        "pack4x8unorm" => "pack_float_to_unorm4x8".to_string(),
+        "pack2x16snorm" => "pack_float_to_snorm2x16".to_string(),
+        "pack2x16unorm" => "pack_float_to_unorm2x16".to_string(),
+        "pack2x16float" => "__fero_pack2x16float".to_string(),
+        "unpack4x8snorm" => "unpack_snorm4x8_to_float".to_string(),
+        "unpack4x8unorm" => "unpack_unorm4x8_to_float".to_string(),
+        "unpack2x16snorm" => "unpack_snorm2x16_to_float".to_string(),
+        "unpack2x16unorm" => "unpack_unorm2x16_to_float".to_string(),
+        "unpack2x16float" => "__fero_unpack2x16float".to_string(),
         _ => ty.name.clone(),
     }
 }

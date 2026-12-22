@@ -100,6 +100,81 @@ const OP_LABEL: u16 = 248;
 const OP_BRANCH: u16 = 249;
 const OP_BRANCH_CONDITIONAL: u16 = 250;
 const OP_KILL: u16 = 252;
+// Additional core opcodes used by the builtin / operator coverage.
+const OP_TRANSPOSE: u16 = 84;
+const OP_VECTOR_EXTRACT_DYNAMIC: u16 = 77;
+const OP_IMAGE_SAMPLE_EXPLICIT_LOD: u16 = 88;
+const OP_IMAGE_SAMPLE_DREF_EXPLICIT_LOD: u16 = 90;
+const OP_IMAGE_FETCH: u16 = 95;
+const OP_IMAGE_READ: u16 = 98;
+const OP_IMAGE_WRITE: u16 = 99;
+const OP_IMAGE_QUERY_SIZE_LOD: u16 = 104;
+const OP_IMAGE_QUERY_SIZE: u16 = 103;
+const OP_IMAGE_QUERY_LEVELS: u16 = 106;
+const OP_QUANTIZE_TO_F16: u16 = 116;
+const OP_BITCAST: u16 = 124;
+const OP_SNEGATE: u16 = 126;
+const OP_UDIV: u16 = 134;
+const OP_SDIV: u16 = 135;
+const OP_UMOD: u16 = 137;
+const OP_SREM: u16 = 138;
+const OP_FREM: u16 = 140;
+const OP_VECTOR_TIMES_SCALAR: u16 = 142;
+const OP_MATRIX_TIMES_SCALAR: u16 = 143;
+const OP_VECTOR_TIMES_MATRIX: u16 = 144;
+const OP_MATRIX_TIMES_MATRIX: u16 = 146;
+const OP_ARRAY_LENGTH: u16 = 149;
+const OP_ANY: u16 = 154;
+const OP_ALL: u16 = 155;
+const OP_LOGICAL_EQUAL: u16 = 164;
+const OP_LOGICAL_NOT_EQUAL: u16 = 165;
+const OP_SELECT: u16 = 169;
+const OP_SGREATER_THAN: u16 = 173;
+const OP_SGREATER_THAN_EQUAL: u16 = 175;
+const OP_SLESS_THAN: u16 = 177;
+const OP_SLESS_THAN_EQUAL: u16 = 179;
+const OP_SHIFT_RIGHT_LOGICAL: u16 = 194;
+const OP_SHIFT_RIGHT_ARITHMETIC: u16 = 195;
+const OP_SHIFT_LEFT_LOGICAL: u16 = 196;
+const OP_BITWISE_OR: u16 = 197;
+const OP_BITWISE_XOR: u16 = 198;
+const OP_BITWISE_AND: u16 = 199;
+const OP_NOT: u16 = 200;
+const OP_BIT_FIELD_INSERT: u16 = 201;
+const OP_BIT_FIELD_S_EXTRACT: u16 = 202;
+const OP_BIT_FIELD_U_EXTRACT: u16 = 203;
+const OP_BIT_REVERSE: u16 = 204;
+const OP_BIT_COUNT: u16 = 205;
+const OP_DPDX: u16 = 207;
+const OP_DPDY: u16 = 208;
+const OP_FWIDTH: u16 = 209;
+const OP_DPDX_FINE: u16 = 210;
+const OP_DPDY_FINE: u16 = 211;
+const OP_FWIDTH_FINE: u16 = 212;
+const OP_DPDX_COARSE: u16 = 213;
+const OP_DPDY_COARSE: u16 = 214;
+const OP_FWIDTH_COARSE: u16 = 215;
+const OP_CONTROL_BARRIER: u16 = 224;
+const OP_ATOMIC_LOAD: u16 = 227;
+const OP_ATOMIC_STORE: u16 = 228;
+const OP_ATOMIC_EXCHANGE: u16 = 229;
+const OP_ATOMIC_IADD: u16 = 234;
+const OP_ATOMIC_ISUB: u16 = 235;
+const OP_ATOMIC_SMIN: u16 = 236;
+const OP_ATOMIC_UMIN: u16 = 237;
+const OP_ATOMIC_SMAX: u16 = 238;
+const OP_ATOMIC_UMAX: u16 = 239;
+const OP_ATOMIC_AND: u16 = 240;
+const OP_ATOMIC_OR: u16 = 241;
+const OP_ATOMIC_XOR: u16 = 242;
+
+const SC_WORKGROUP: u32 = 4;
+const SC_PRIVATE: u32 = 6;
+
+// Image operand masks
+const IMG_OP_BIAS: u32 = 0x1;
+const IMG_OP_LOD: u32 = 0x2;
+const IMG_OP_GRAD: u32 = 0x4;
 const OP_RETURN: u16 = 253;
 const OP_RETURN_VALUE: u16 = 254;
 // GroupNonUniform (Subgroup) opcodes (SPIR-V 1.3)
@@ -232,6 +307,10 @@ struct SpirvBuilder {
     array_elem_types: HashMap<u32, u32>,     // OpTypeArray id -> elem type id
     fn_vars: Vec<u32>,                       // Function-scoped OpVariable instructions
     uses_subgroups: bool,
+    uses_image_query: bool,
+    uses_derivative_control: bool,
+    /// Pointee type of the pointer most recently produced by `emit_lvalue_ptr`.
+    last_lvalue_ty: Option<u32>,
 }
 
 impl SpirvBuilder {
@@ -258,6 +337,9 @@ impl SpirvBuilder {
             array_elem_types: HashMap::new(),
             fn_vars: Vec::new(),
             uses_subgroups: false,
+            uses_image_query: false,
+            uses_derivative_control: false,
+            last_lvalue_ty: None,
         }
     }
 
@@ -337,10 +419,12 @@ impl SpirvBuilder {
                         OP_MEMBER_DECORATE,
                         &[id, idx as u32, DEC_COL_MAJOR],
                     );
+                    // Column stride: vec2 columns are 8 bytes, vec3/vec4 columns 16.
+                    let stride = if f.ty.name.starts_with("mat2") { 8 } else { 16 };
                     push_inst(
                         &mut self.annotations,
                         OP_MEMBER_DECORATE,
-                        &[id, idx as u32, DEC_MATRIX_STRIDE, 16],
+                        &[id, idx as u32, DEC_MATRIX_STRIDE, stride],
                     );
                 }
                 off += sz;
@@ -415,6 +499,7 @@ impl SpirvBuilder {
         let elem = match elem_key {
             "u32" => self.ty_u32(),
             "i32" => self.ty_i32(),
+            "bool" => self.ty_bool(),
             _ => self.ty_f32(),
         };
         let id = self.alloc_id();
@@ -427,15 +512,214 @@ impl SpirvBuilder {
         id
     }
 
-    fn ty_mat4f(&mut self) -> u32 {
-        if let Some(&id) = self.type_cache.get("mat4x4_f32") {
+    /// Square `f32` matrix type with `n` columns of `vecN<f32>`.
+    fn ty_mat(&mut self, n: u32) -> u32 {
+        let key = format!("mat{}x{}_f32", n, n);
+        if let Some(&id) = self.type_cache.get(&key) {
             return id;
         }
-        let col = self.ty_vec("f32", 4);
+        let col = self.ty_vec("f32", n);
         let id = self.alloc_id();
-        push_inst(&mut self.types_and_globals, OP_TYPE_MATRIX, &[id, col, 4]);
-        self.type_cache.insert("mat4x4_f32".to_string(), id);
+        push_inst(&mut self.types_and_globals, OP_TYPE_MATRIX, &[id, col, n]);
+        self.type_cache.insert(key, id);
         id
+    }
+
+    fn ty_mat4f(&mut self) -> u32 {
+        self.ty_mat(4)
+    }
+
+    /// Column count of a square matrix type id, if `ty` is one.
+    fn mat_dim(&self, ty: u32) -> Option<u32> {
+        for n in 2..=4u32 {
+            if self.type_cache.get(&format!("mat{}x{}_f32", n, n)) == Some(&ty) {
+                return Some(n);
+            }
+        }
+        None
+    }
+
+    /// Scalar kind (`'f'`, `'i'`, `'u'`, `'b'`) and lane count (1 for scalars) of a numeric or
+    /// boolean scalar/vector type id.
+    fn type_kind(&self, ty: u32) -> Option<(char, u32)> {
+        let kinds = [('f', "f32"), ('i', "i32"), ('u', "u32"), ('b', "bool")];
+        for &(k, key) in kinds.iter() {
+            if self.type_cache.get(key) == Some(&ty) {
+                return Some((k, 1));
+            }
+            for n in 2..=4u32 {
+                if self.type_cache.get(&format!("vec{}_{}", n, key)) == Some(&ty) {
+                    return Some((k, n));
+                }
+            }
+        }
+        None
+    }
+
+    fn ty_of_kind(&mut self, kind: char, lanes: u32) -> u32 {
+        let key = match kind {
+            'i' => "i32",
+            'u' => "u32",
+            'b' => "bool",
+            _ => "f32",
+        };
+        if lanes <= 1 {
+            match kind {
+                'i' => self.ty_i32(),
+                'u' => self.ty_u32(),
+                'b' => self.ty_bool(),
+                _ => self.ty_f32(),
+            }
+        } else {
+            self.ty_vec(key, lanes)
+        }
+    }
+
+    /// Replicates a scalar into a `lanes`-wide vector of the same kind.
+    fn splat(&mut self, body: &mut Vec<u32>, scalar: u32, kind: char, lanes: u32) -> u32 {
+        if lanes <= 1 {
+            return scalar;
+        }
+        let vty = self.ty_of_kind(kind, lanes);
+        let res = self.alloc_id();
+        let mut ops = vec![vty, res];
+        for _ in 0..lanes {
+            ops.push(scalar);
+        }
+        push_inst(body, OP_COMPOSITE_CONSTRUCT, &ops);
+        res
+    }
+
+    fn const_i32_id(&mut self, val: i32) -> u32 {
+        let bits = val as u32;
+        let key = format!("const_i32_{}", bits);
+        if let Some(&id) = self.type_cache.get(&key) {
+            return id;
+        }
+        let ty = self.ty_i32();
+        let id = self.alloc_id();
+        push_inst(&mut self.types_and_globals, OP_CONSTANT, &[ty, id, bits]);
+        self.type_cache.insert(key, id);
+        id
+    }
+
+    /// Converts a value between scalar kinds (per lane), e.g. `u32 -> f32`.
+    fn convert(
+        &mut self,
+        body: &mut Vec<u32>,
+        val: u32,
+        from: char,
+        to: char,
+        lanes: u32,
+    ) -> u32 {
+        if from == to {
+            return val;
+        }
+        let to_ty = self.ty_of_kind(to, lanes);
+        let res = self.alloc_id();
+        match (from, to) {
+            ('u', 'f') => push_inst(body, OP_CONVERT_U_TO_F, &[to_ty, res, val]),
+            ('i', 'f') => push_inst(body, OP_CONVERT_S_TO_F, &[to_ty, res, val]),
+            ('f', 'u') => push_inst(body, OP_CONVERT_F_TO_U, &[to_ty, res, val]),
+            ('f', 'i') => push_inst(body, OP_CONVERT_F_TO_S, &[to_ty, res, val]),
+            ('u', 'i') | ('i', 'u') => push_inst(body, OP_BITCAST, &[to_ty, res, val]),
+            ('b', _) => {
+                // bool -> number: select(1, 0)
+                let one = match to {
+                    'f' => self.const_f32_id(1.0),
+                    'i' => self.const_i32_id(1),
+                    _ => self.const_u32_id(1),
+                };
+                let zero = match to {
+                    'f' => self.const_f32_id(0.0),
+                    'i' => self.const_i32_id(0),
+                    _ => self.const_u32_id(0),
+                };
+                let one_v = self.splat(body, one, to, lanes);
+                let zero_v = self.splat(body, zero, to, lanes);
+                push_inst(body, OP_SELECT, &[to_ty, res, val, one_v, zero_v]);
+            }
+            (_, 'b') => {
+                // number -> bool: value != 0
+                let zero = match from {
+                    'f' => self.const_f32_id(0.0),
+                    'i' => self.const_i32_id(0),
+                    _ => self.const_u32_id(0),
+                };
+                let zero_v = self.splat(body, zero, from, lanes);
+                let op = if from == 'f' {
+                    OP_FORD_NOT_EQUAL
+                } else {
+                    OP_INOT_EQUAL
+                };
+                push_inst(body, op, &[to_ty, res, val, zero_v]);
+            }
+            _ => return val,
+        }
+        res
+    }
+
+    /// Image type for `texture_storage_2d<format, access>`.
+    fn ty_storage_image2d(&mut self, format: &str) -> u32 {
+        let key = format!("storage_image2d_{}", format);
+        if let Some(&id) = self.type_cache.get(&key) {
+            return id;
+        }
+        let (sampled_ty, fmt) = match format {
+            "rgba32float" => ("f32", 1),
+            "rgba16float" => ("f32", 2),
+            "r32float" => ("f32", 3),
+            "rgba8unorm" => ("f32", 4),
+            "rgba8snorm" => ("f32", 5),
+            "rg32float" => ("f32", 6),
+            "rg16float" => ("f32", 7),
+            "r16float" => ("f32", 9),
+            "rgba16unorm" => ("f32", 10),
+            "rgb10a2unorm" => ("f32", 11),
+            "rgba32sint" => ("i32", 21),
+            "rgba16sint" => ("i32", 22),
+            "rgba8sint" => ("i32", 23),
+            "r32sint" => ("i32", 24),
+            "rg32sint" => ("i32", 25),
+            "rgba32uint" => ("u32", 30),
+            "rgba16uint" => ("u32", 31),
+            "rgba8uint" => ("u32", 32),
+            "r32uint" => ("u32", 33),
+            "rg32uint" => ("u32", 35),
+            _ => ("f32", 0),
+        };
+        let st = match sampled_ty {
+            "i32" => self.ty_i32(),
+            "u32" => self.ty_u32(),
+            _ => self.ty_f32(),
+        };
+        let id = self.alloc_id();
+        // OpTypeImage: SampledType, Dim=2D(1), Depth=0, Arrayed=0, MS=0, Sampled=2 (storage), Format
+        push_inst(
+            &mut self.types_and_globals,
+            OP_TYPE_IMAGE,
+            &[id, st, 1, 0, 0, 0, 2, fmt],
+        );
+        self.type_cache.insert(key, id);
+        id
+    }
+
+    /// Texel type kind of a storage image global (`'f'`, `'i'`, `'u'`).
+    fn storage_image_kind(&self, name: &str) -> char {
+        let key = self.globals.get(name).map(|g| g.val_ty_id);
+        if let Some(ty) = key {
+            for (k, id) in self.type_cache.iter() {
+                if *id == ty && k.starts_with("storage_image2d_") {
+                    if k.ends_with("sint") {
+                        return 'i';
+                    }
+                    if k.ends_with("uint") {
+                        return 'u';
+                    }
+                }
+            }
+        }
+        'f'
     }
 
     fn ty_image2d(&mut self) -> u32 {
@@ -615,7 +899,20 @@ impl SpirvBuilder {
                 };
                 self.ty_vec(elem, count)
             }
+            "mat2x2" | "mat2x2f" => self.ty_mat(2),
+            "mat3x3" | "mat3x3f" => self.ty_mat(3),
             "mat4x4" | "mat4x4f" => self.ty_mat4f(),
+            "atomic" => match ty.generics.first() {
+                Some(TypeArg::Type(t)) if t.name == "i32" => self.ty_i32(),
+                _ => self.ty_u32(),
+            },
+            "texture_storage_2d" => {
+                let fmt = match ty.generics.first() {
+                    Some(TypeArg::Type(t)) => t.name.clone(),
+                    _ => "rgba8unorm".to_string(),
+                };
+                self.ty_storage_image2d(&fmt)
+            }
             "texture_2d" => self.ty_image2d(),
             "texture_depth_2d" => self.ty_depth_image2d(),
             "sampler" | "sampler_comparison" => self.ty_sampler(),
@@ -670,6 +967,37 @@ impl SpirvBuilder {
 
     fn emit_globals(&mut self, module: &Module) {
         for g in module.globals.iter() {
+            // Workgroup / private variables: plain OpVariables in their storage class.
+            if g.space == AddressSpace::Workgroup || g.space == AddressSpace::Private {
+                let sc = if g.space == AddressSpace::Workgroup {
+                    SC_WORKGROUP
+                } else {
+                    SC_PRIVATE
+                };
+                let val_ty = self.resolve_type(&g.ty);
+                let elem_ty = if g.ty.name == "array" {
+                    self.array_elem_types.get(&val_ty).copied()
+                } else {
+                    None
+                };
+                let ptr_ty = self.ty_ptr(sc, val_ty);
+                let var_id = self.alloc_id();
+                push_inst(&mut self.types_and_globals, OP_VARIABLE, &[ptr_ty, var_id, sc]);
+                let is_struct = self.structs.contains_key(&g.ty.name);
+                self.globals.insert(
+                    g.name.clone(),
+                    VarInfo {
+                        var_id,
+                        storage_class: sc,
+                        val_ty_id: val_ty,
+                        elem_ty_id: elem_ty,
+                        is_block_array: false,
+                        is_direct_struct: is_struct,
+                        is_opaque: false,
+                    },
+                );
+                continue;
+            }
             let group = get_attr_u32(&g.attrs, "group").unwrap_or(0);
             let binding = match get_attr_u32(&g.attrs, "binding") {
                 Some(b) => b,
@@ -678,6 +1006,7 @@ impl SpirvBuilder {
 
             if g.ty.name == "texture_2d"
                 || g.ty.name == "texture_depth_2d"
+                || g.ty.name == "texture_storage_2d"
                 || g.ty.name == "sampler"
                 || g.ty.name == "sampler_comparison"
             {
@@ -746,6 +1075,7 @@ impl SpirvBuilder {
                             OP_MEMBER_DECORATE,
                             &[bt, 0, DEC_OFFSET, 0],
                         );
+                        self.struct_fields.insert(bt, vec![("0".to_string(), t)]);
                         (bt, None)
                     };
 
@@ -1161,6 +1491,12 @@ impl SpirvBuilder {
                                 push_inst(body, OP_STORE, &[ptr_id, val_id]);
                                 continue;
                             }
+                            if let Some(g) = self.globals.get(vname).cloned() {
+                                if g.storage_class == SC_WORKGROUP || g.storage_class == SC_PRIVATE {
+                                    push_inst(body, OP_STORE, &[g.var_id, val_id]);
+                                    continue;
+                                }
+                            }
                         }
                         if let Some(dst_ptr) =
                             self.emit_lvalue_ptr(body, target, locals, local_vars)
@@ -1218,6 +1554,36 @@ impl SpirvBuilder {
                         }
                     }
 
+                    push_inst(body, OP_LABEL, &[merge_lbl]);
+                }
+                Stmt::Loop { body: lbody } => {
+                    let header_lbl = self.alloc_id();
+                    let body_lbl = self.alloc_id();
+                    let cont_lbl = self.alloc_id();
+                    let merge_lbl = self.alloc_id();
+                    push_inst(body, OP_BRANCH, &[header_lbl]);
+                    push_inst(body, OP_LABEL, &[header_lbl]);
+                    push_inst(body, OP_LOOP_MERGE, &[merge_lbl, cont_lbl, 0]);
+                    push_inst(body, OP_BRANCH, &[body_lbl]);
+                    push_inst(body, OP_LABEL, &[body_lbl]);
+                    let lt = Some(LoopTargets {
+                        continue_lbl: cont_lbl,
+                        merge_lbl,
+                    });
+                    let term = self.emit_stmts(
+                        body,
+                        lbody,
+                        locals,
+                        local_vars,
+                        entry_out,
+                        lt,
+                        returns_value,
+                    );
+                    if !term {
+                        push_inst(body, OP_BRANCH, &[cont_lbl]);
+                    }
+                    push_inst(body, OP_LABEL, &[cont_lbl]);
+                    push_inst(body, OP_BRANCH, &[header_lbl]);
                     push_inst(body, OP_LABEL, &[merge_lbl]);
                 }
                 Stmt::While { cond, body: lbody } => {
@@ -1390,6 +1756,40 @@ impl SpirvBuilder {
     ) -> Option<u32> {
         if let Expr::Field { base, field } = expr {
             if let Expr::Ident(ref vname) = **base {
+                // Single vector component of a `var` (local, workgroup or private).
+                let lane = match field.as_str() {
+                    "x" | "r" => Some(0u32),
+                    "y" | "g" => Some(1u32),
+                    "z" | "b" => Some(2u32),
+                    "w" | "a" => Some(3u32),
+                    _ => None,
+                };
+                if let Some(lane) = lane {
+                    let target = if let Some(&(var_id, vty)) = local_vars.get(vname) {
+                        Some((var_id, vty, SC_FUNCTION))
+                    } else if let Some(g) = self.globals.get(vname).cloned() {
+                        if g.storage_class == SC_WORKGROUP || g.storage_class == SC_PRIVATE {
+                            Some((g.var_id, g.val_ty_id, g.storage_class))
+                        } else {
+                            None
+                        }
+                    } else {
+                        None
+                    };
+                    if let Some((var_id, vty, sc)) = target {
+                        if let Some((kind, lanes)) = self.type_kind(vty) {
+                            if lanes > 1 && lane < lanes {
+                                let elem_ty = self.ty_of_kind(kind, 1);
+                                let idx_id = self.const_u32_id(lane);
+                                let ptr_ty = self.ty_ptr(sc, elem_ty);
+                                let chain = self.alloc_id();
+                                push_inst(body, OP_ACCESS_CHAIN, &[ptr_ty, chain, var_id, idx_id]);
+                                self.last_lvalue_ty = Some(elem_ty);
+                                return Some(chain);
+                            }
+                        }
+                    }
+                }
                 if let Some(&(var_id, struct_ty)) = local_vars.get(vname) {
                     if let Some(fields) = self.struct_fields.get(&struct_ty).cloned() {
                         if let Some((idx, (_, fty))) =
@@ -1399,6 +1799,7 @@ impl SpirvBuilder {
                             let ptr_ty = self.ty_ptr(SC_FUNCTION, *fty);
                             let chain = self.alloc_id();
                             push_inst(body, OP_ACCESS_CHAIN, &[ptr_ty, chain, var_id, idx_id]);
+                            self.last_lvalue_ty = Some(*fty);
                             return Some(chain);
                         }
                     }
@@ -1417,6 +1818,7 @@ impl SpirvBuilder {
                                     OP_ACCESS_CHAIN,
                                     &[ptr_ty, chain, ginfo.var_id, idx_id],
                                 );
+                                self.last_lvalue_ty = Some(*fty);
                                 return Some(chain);
                             }
                         }
@@ -1426,23 +1828,717 @@ impl SpirvBuilder {
         }
         if let Expr::Index { base, index } = expr {
             if let Expr::Ident(ref gname) = **base {
-                let ginfo = self.globals.get(gname).cloned()?;
-                if ginfo.is_block_array {
-                    let elem_ty = ginfo.elem_ty_id?;
-                    let (idx_id, _) = self.emit_expr(body, index, locals, local_vars)?;
-                    let zero_id = self.const_u32_id(0);
-                    let ptr_ty = self.ty_ptr(ginfo.storage_class, elem_ty);
-                    let chain = self.alloc_id();
-                    push_inst(
-                        body,
-                        OP_ACCESS_CHAIN,
-                        &[ptr_ty, chain, ginfo.var_id, zero_id, idx_id],
-                    );
-                    return Some(chain);
+                if let Some(ginfo) = self.globals.get(gname).cloned() {
+                    if ginfo.is_block_array {
+                        let elem_ty = ginfo.elem_ty_id?;
+                        let (idx_id, _) = self.emit_expr(body, index, locals, local_vars)?;
+                        let zero_id = self.const_u32_id(0);
+                        let ptr_ty = self.ty_ptr(ginfo.storage_class, elem_ty);
+                        let chain = self.alloc_id();
+                        push_inst(
+                            body,
+                            OP_ACCESS_CHAIN,
+                            &[ptr_ty, chain, ginfo.var_id, zero_id, idx_id],
+                        );
+                        self.last_lvalue_ty = Some(elem_ty);
+                        return Some(chain);
+                    }
+                    if let Some(elem_ty) = ginfo.elem_ty_id {
+                        // workgroup / private fixed array
+                        let (idx_id, _) = self.emit_expr(body, index, locals, local_vars)?;
+                        let ptr_ty = self.ty_ptr(ginfo.storage_class, elem_ty);
+                        let chain = self.alloc_id();
+                        push_inst(body, OP_ACCESS_CHAIN, &[ptr_ty, chain, ginfo.var_id, idx_id]);
+                        self.last_lvalue_ty = Some(elem_ty);
+                        return Some(chain);
+                    }
+                }
+                if let Some(&(var_id, arr_ty)) = local_vars.get(gname) {
+                    if let Some(&elem_ty) = self.array_elem_types.get(&arr_ty) {
+                        let (idx_id, _) = self.emit_expr(body, index, locals, local_vars)?;
+                        let ptr_ty = self.ty_ptr(SC_FUNCTION, elem_ty);
+                        let chain = self.alloc_id();
+                        push_inst(body, OP_ACCESS_CHAIN, &[ptr_ty, chain, var_id, idx_id]);
+                        self.last_lvalue_ty = Some(elem_ty);
+                        return Some(chain);
+                    }
                 }
             }
         }
+        if let Expr::Unary { op, expr: inner } = expr {
+            if op == "&" || op == "*" {
+                return self.emit_lvalue_ptr(body, inner, locals, local_vars);
+            }
+        }
         None
+    }
+
+    /// Pointer to the value named by an atomic / arrayLength argument (`&x`, `&buf[i]`, `&s.f`,
+    /// or a bare workgroup variable).
+    fn emit_ptr_arg(
+        &mut self,
+        body: &mut Vec<u32>,
+        expr: &Expr,
+        locals: &HashMap<String, (u32, u32)>,
+        local_vars: &HashMap<String, (u32, u32)>,
+    ) -> Option<(u32, u32, u32)> {
+        // returns (ptr_id, pointee_ty, storage_class)
+        let inner = match expr {
+            Expr::Unary { op, expr: e } if op == "&" => e.as_ref(),
+            other => other,
+        };
+        if let Expr::Ident(name) = inner {
+            if let Some(&(ptr_id, ty)) = local_vars.get(name) {
+                return Some((ptr_id, ty, SC_FUNCTION));
+            }
+            if let Some(g) = self.globals.get(name).cloned() {
+                if g.storage_class == SC_WORKGROUP || g.storage_class == SC_PRIVATE {
+                    return Some((g.var_id, g.val_ty_id, g.storage_class));
+                }
+                if !g.is_block_array && !g.is_opaque {
+                    let zero_id = self.const_u32_id(0);
+                    let inner_ty = match self.struct_fields.get(&g.val_ty_id) {
+                        Some(f) if !g.is_direct_struct => f.first().map(|x| x.1).unwrap_or(g.val_ty_id),
+                        _ => g.val_ty_id,
+                    };
+                    if g.is_direct_struct {
+                        return Some((g.var_id, g.val_ty_id, g.storage_class));
+                    }
+                    let ptr_ty = self.ty_ptr(g.storage_class, inner_ty);
+                    let chain = self.alloc_id();
+                    push_inst(body, OP_ACCESS_CHAIN, &[ptr_ty, chain, g.var_id, zero_id]);
+                    return Some((chain, inner_ty, g.storage_class));
+                }
+            }
+            return None;
+        }
+        let sc = match inner {
+            Expr::Index { base, .. } | Expr::Field { base, .. } => match **base {
+                Expr::Ident(ref n) => {
+                    if local_vars.contains_key(n) {
+                        SC_FUNCTION
+                    } else {
+                        self.globals.get(n).map(|g| g.storage_class).unwrap_or(SC_FUNCTION)
+                    }
+                }
+                _ => SC_FUNCTION,
+            },
+            _ => SC_FUNCTION,
+        };
+        let ptr = self.emit_lvalue_ptr(body, inner, locals, local_vars)?;
+        let pointee = match self.last_lvalue_ty {
+            Some(t) => t,
+            None => self.ty_u32(),
+        };
+        Some((ptr, pointee, sc))
+    }
+
+    /// GLSL.std.450 extended instructions (numeric builtins) with scalar-argument broadcasting.
+    fn emit_glsl_builtin(
+        &mut self,
+        body: &mut Vec<u32>,
+        name: &str,
+        eval_args: &[(u32, u32)],
+    ) -> Option<(u32, u32)> {
+        if eval_args.is_empty() {
+            return None;
+        }
+        let fty = self.ty_f32();
+        let uty = self.ty_u32();
+        let (a0, t0) = eval_args[0];
+        let (kind, _) = self.type_kind(t0).unwrap_or(('f', 1));
+        // Arguments that must share the lane count of the widest argument.
+        let broadcast = matches!(
+            name,
+            "min" | "max" | "clamp" | "mix" | "step" | "smoothstep" | "fma" | "pow"
+                | "atan2" | "faceForward" | "reflect" | "ldexp"
+        );
+        let mut args: Vec<(u32, u32)> = eval_args.to_vec();
+        if broadcast {
+            let mut lanes = 1u32;
+            for &(_, t) in args.iter() {
+                if let Some((_, l)) = self.type_kind(t) {
+                    lanes = lanes.max(l);
+                }
+            }
+            if lanes > 1 {
+                for i in 0..args.len() {
+                    let (aid, aty) = args[i];
+                    if let Some((ak, 1)) = self.type_kind(aty) {
+                        // ldexp's exponent keeps its integer kind
+                        let v = self.splat(body, aid, ak, lanes);
+                        args[i] = (v, self.ty_of_kind(ak, lanes));
+                    }
+                }
+            }
+        }
+        let t0 = args[0].1;
+        let a0 = if name == "saturate" { a0 } else { args[0].0 };
+        if name == "saturate" {
+            let (k, lanes) = self.type_kind(t0).unwrap_or(('f', 1));
+            let zero = self.const_f32_id(0.0);
+            let one = self.const_f32_id(1.0);
+            let z = self.splat(body, zero, k, lanes);
+            let o = self.splat(body, one, k, lanes);
+            let res = self.alloc_id();
+            push_inst(body, OP_EXT_INST, &[t0, res, self.glsl_ext_id, 43, a0, z, o]);
+            return Some((res, t0));
+        }
+        if name == "countLeadingZeros" {
+            // 31 - findUMsb(x); findUMsb(0) = -1 gives 32.
+            let msb = self.alloc_id();
+            push_inst(body, OP_EXT_INST, &[t0, msb, self.glsl_ext_id, 75, a0]);
+            let (k, lanes) = self.type_kind(t0).unwrap_or(('u', 1));
+            let c31 = if k == 'i' { self.const_i32_id(31) } else { self.const_u32_id(31) };
+            let c31v = self.splat(body, c31, k, lanes);
+            let res = self.alloc_id();
+            push_inst(body, OP_ISUB, &[t0, res, c31v, msb]);
+            return Some((res, t0));
+        }
+        if name == "countTrailingZeros" {
+            // min(findILsb(x), 32) as unsigned; findILsb(0) = -1 -> 32.
+            let lsb = self.alloc_id();
+            push_inst(body, OP_EXT_INST, &[t0, lsb, self.glsl_ext_id, 73, a0]);
+            let (k, lanes) = self.type_kind(t0).unwrap_or(('u', 1));
+            let c32 = if k == 'i' { self.const_i32_id(32) } else { self.const_u32_id(32) };
+            let c32v = self.splat(body, c32, k, lanes);
+            let res = self.alloc_id();
+            push_inst(body, OP_EXT_INST, &[t0, res, self.glsl_ext_id, 38, lsb, c32v]);
+            return Some((res, t0));
+        }
+        let v2f = self.ty_vec("f32", 2);
+        let v4f = self.ty_vec("f32", 4);
+        let (glsl_op, res_ty): (u32, u32) = match name {
+            "round" | "roundEven" => (2, t0),
+            "trunc" => (3, t0),
+            "abs" => (if kind == 'f' { 4 } else { 5 }, t0),
+            "sign" => (if kind == 'f' { 6 } else { 7 }, t0),
+            "floor" => (8, t0),
+            "ceil" => (9, t0),
+            "fract" => (10, t0),
+            "radians" => (11, t0),
+            "degrees" => (12, t0),
+            "sin" => (13, t0),
+            "cos" => (14, t0),
+            "tan" => (15, t0),
+            "asin" => (16, t0),
+            "acos" => (17, t0),
+            "atan" => (18, t0),
+            "sinh" => (19, t0),
+            "cosh" => (20, t0),
+            "tanh" => (21, t0),
+            "asinh" => (22, t0),
+            "acosh" => (23, t0),
+            "atanh" => (24, t0),
+            "atan2" => (25, t0),
+            "pow" => (26, t0),
+            "exp" => (27, t0),
+            "log" => (28, t0),
+            "exp2" => (29, t0),
+            "log2" => (30, t0),
+            "sqrt" => (31, t0),
+            "inverseSqrt" => (32, t0),
+            "determinant" => (33, fty),
+            "min" => (match kind { 'f' => 37, 'u' => 38, _ => 39 }, t0),
+            "max" => (match kind { 'f' => 40, 'u' => 41, _ => 42 }, t0),
+            "clamp" => (match kind { 'f' => 43, 'u' => 44, _ => 45 }, t0),
+            "mix" => (46, t0),
+            "step" => (48, args.get(1).map(|a| a.1).unwrap_or(t0)),
+            "smoothstep" => (49, args.get(2).map(|a| a.1).unwrap_or(t0)),
+            "fma" => (50, t0),
+            "ldexp" => (53, t0),
+            "pack4x8snorm" => (54, uty),
+            "pack4x8unorm" => (55, uty),
+            "pack2x16snorm" => (56, uty),
+            "pack2x16unorm" => (57, uty),
+            "pack2x16float" => (58, uty),
+            "unpack2x16snorm" => (60, v2f),
+            "unpack2x16unorm" => (61, v2f),
+            "unpack2x16float" => (62, v2f),
+            "unpack4x8snorm" => (63, v4f),
+            "unpack4x8unorm" => (64, v4f),
+            "length" => (66, fty),
+            "distance" => (67, fty),
+            "cross" => (68, t0),
+            "normalize" => (69, t0),
+            "faceForward" => (70, t0),
+            "reflect" => (71, t0),
+            "refract" => (72, t0),
+            "firstTrailingBit" => (73, t0),
+            "firstLeadingBit" => (if kind == 'i' { 74 } else { 75 }, t0),
+            _ => return None,
+        };
+        let res = self.alloc_id();
+        let mut ops = vec![res_ty, res, self.glsl_ext_id, glsl_op];
+        for &(aid, _) in args.iter() {
+            ops.push(aid);
+        }
+        push_inst(body, OP_EXT_INST, &ops);
+        Some((res, res_ty))
+    }
+
+    /// Core-instruction builtins: select, all/any, dot, transpose, bit ops, derivatives,
+    /// quantizeToF16, bitcast, barriers.
+    fn emit_core_builtin(
+        &mut self,
+        body: &mut Vec<u32>,
+        callee: &TypeExpr,
+        eval_args: &[(u32, u32)],
+    ) -> Option<Option<(u32, u32)>> {
+        let name = callee.name.as_str();
+        match name {
+            "workgroupBarrier" | "storageBarrier" | "textureBarrier" => {
+                let wg = self.const_u32_id(2); // Scope::Workgroup
+                let sem = match name {
+                    "storageBarrier" => 0x8 | 0x40,   // AcquireRelease | UniformMemory
+                    "textureBarrier" => 0x8 | 0x800,  // AcquireRelease | ImageMemory
+                    _ => 0x8 | 0x100,                 // AcquireRelease | WorkgroupMemory
+                };
+                let sem_id = self.const_u32_id(sem);
+                push_inst(body, OP_CONTROL_BARRIER, &[wg, wg, sem_id]);
+                Some(None)
+            }
+            "select" if eval_args.len() == 3 => {
+                let (f, fty) = eval_args[0];
+                let (t, _) = eval_args[1];
+                let (c, cty) = eval_args[2];
+                let (_, lanes) = self.type_kind(fty).unwrap_or(('f', 1));
+                let (_, cl) = self.type_kind(cty).unwrap_or(('b', 1));
+                let cond = if cl == 1 && lanes > 1 {
+                    self.splat(body, c, 'b', lanes)
+                } else {
+                    c
+                };
+                let res = self.alloc_id();
+                push_inst(body, OP_SELECT, &[fty, res, cond, t, f]);
+                Some(Some((res, fty)))
+            }
+            "all" | "any" if eval_args.len() == 1 => {
+                let (v, vty) = eval_args[0];
+                let bty = self.ty_bool();
+                if vty == bty {
+                    return Some(Some((v, bty)));
+                }
+                let res = self.alloc_id();
+                let op = if name == "all" { OP_ALL } else { OP_ANY };
+                push_inst(body, op, &[bty, res, v]);
+                Some(Some((res, bty)))
+            }
+            "transpose" if eval_args.len() == 1 => {
+                let (m, mty) = eval_args[0];
+                let res = self.alloc_id();
+                push_inst(body, OP_TRANSPOSE, &[mty, res, m]);
+                Some(Some((res, mty)))
+            }
+            "countOneBits" | "reverseBits" if eval_args.len() == 1 => {
+                let (v, vty) = eval_args[0];
+                let res = self.alloc_id();
+                let op = if name == "countOneBits" { OP_BIT_COUNT } else { OP_BIT_REVERSE };
+                push_inst(body, op, &[vty, res, v]);
+                Some(Some((res, vty)))
+            }
+            "extractBits" if eval_args.len() == 3 => {
+                let (v, vty) = eval_args[0];
+                let kind = self.type_kind(vty).map(|k| k.0).unwrap_or('u');
+                let res = self.alloc_id();
+                let op = if kind == 'i' { OP_BIT_FIELD_S_EXTRACT } else { OP_BIT_FIELD_U_EXTRACT };
+                push_inst(body, op, &[vty, res, v, eval_args[1].0, eval_args[2].0]);
+                Some(Some((res, vty)))
+            }
+            "insertBits" if eval_args.len() == 4 => {
+                let (v, vty) = eval_args[0];
+                let res = self.alloc_id();
+                push_inst(
+                    body,
+                    OP_BIT_FIELD_INSERT,
+                    &[vty, res, v, eval_args[1].0, eval_args[2].0, eval_args[3].0],
+                );
+                Some(Some((res, vty)))
+            }
+            "dpdx" | "dpdy" | "fwidth" | "dpdxFine" | "dpdyFine" | "fwidthFine" | "dpdxCoarse"
+            | "dpdyCoarse" | "fwidthCoarse"
+                if eval_args.len() == 1 =>
+            {
+                let (v, vty) = eval_args[0];
+                let op = match name {
+                    "dpdx" => OP_DPDX,
+                    "dpdy" => OP_DPDY,
+                    "fwidth" => OP_FWIDTH,
+                    "dpdxFine" => OP_DPDX_FINE,
+                    "dpdyFine" => OP_DPDY_FINE,
+                    "fwidthFine" => OP_FWIDTH_FINE,
+                    "dpdxCoarse" => OP_DPDX_COARSE,
+                    "dpdyCoarse" => OP_DPDY_COARSE,
+                    _ => OP_FWIDTH_COARSE,
+                };
+                if !matches!(name, "dpdx" | "dpdy" | "fwidth") {
+                    self.uses_derivative_control = true;
+                }
+                let res = self.alloc_id();
+                push_inst(body, op, &[vty, res, v]);
+                Some(Some((res, vty)))
+            }
+            "quantizeToF16" if eval_args.len() == 1 => {
+                let (v, vty) = eval_args[0];
+                let res = self.alloc_id();
+                push_inst(body, OP_QUANTIZE_TO_F16, &[vty, res, v]);
+                Some(Some((res, vty)))
+            }
+            "bitcast" if eval_args.len() == 1 => {
+                let (v, vty) = eval_args[0];
+                let (_, lanes) = self.type_kind(vty).unwrap_or(('f', 1));
+                let target = match callee.generics.first() {
+                    Some(TypeArg::Type(t)) => t.clone(),
+                    _ => return Some(Some((v, vty))),
+                };
+                let tk = match target.name.as_str() {
+                    "f32" | "vec2f" | "vec3f" | "vec4f" => 'f',
+                    "i32" | "vec2i" | "vec3i" | "vec4i" => 'i',
+                    "u32" | "vec2u" | "vec3u" | "vec4u" => 'u',
+                    "vec2" | "vec3" | "vec4" => match target.generics.first() {
+                        Some(TypeArg::Type(t)) if t.name == "i32" => 'i',
+                        Some(TypeArg::Type(t)) if t.name == "u32" => 'u',
+                        _ => 'f',
+                    },
+                    _ => 'f',
+                };
+                let tty = self.ty_of_kind(tk, lanes);
+                if tty == vty {
+                    return Some(Some((v, vty)));
+                }
+                let res = self.alloc_id();
+                push_inst(body, OP_BITCAST, &[tty, res, v]);
+                Some(Some((res, tty)))
+            }
+            _ => None,
+        }
+    }
+
+    /// Texture builtins beyond `textureSample` / `textureSampleCompare`.
+    fn emit_texture_builtin(
+        &mut self,
+        body: &mut Vec<u32>,
+        callee: &TypeExpr,
+        args: &[Expr],
+        eval_args: &[(u32, u32)],
+    ) -> Option<Option<(u32, u32)>> {
+        let name = callee.name.as_str();
+        let tex_name = match args.first() {
+            Some(Expr::Ident(n)) => n.clone(),
+            _ => String::new(),
+        };
+        let is_storage = self
+            .globals
+            .get(&tex_name)
+            .map(|g| {
+                let mut st = false;
+                for (k, id) in self.type_cache.iter() {
+                    if *id == g.val_ty_id && k.starts_with("storage_image2d_") {
+                        st = true;
+                    }
+                }
+                st
+            })
+            .unwrap_or(false);
+        let v4f = self.ty_vec("f32", 4);
+        match name {
+            "textureLoad" if eval_args.len() >= 2 => {
+                let (img, _) = eval_args[0];
+                let (coord, cty) = eval_args[1];
+                // Coordinates must be signed integers.
+                let (ck, cl) = self.type_kind(cty).unwrap_or(('i', 2));
+                let coord = self.convert(body, coord, ck, 'i', cl);
+                let res = self.alloc_id();
+                if is_storage {
+                    let k = self.storage_image_kind(&tex_name);
+                    let rty = self.ty_of_kind(k, 4);
+                    push_inst(body, OP_IMAGE_READ, &[rty, res, img, coord]);
+                    return Some(Some((res, rty)));
+                }
+                let lod = if eval_args.len() >= 3 {
+                    let (l, lty) = eval_args[2];
+                    let (lk, _) = self.type_kind(lty).unwrap_or(('u', 1));
+                    self.convert(body, l, lk, 'i', 1)
+                } else {
+                    self.const_i32_id(0)
+                };
+                push_inst(body, OP_IMAGE_FETCH, &[v4f, res, img, coord, IMG_OP_LOD, lod]);
+                Some(Some((res, v4f)))
+            }
+            "textureStore" if eval_args.len() == 3 => {
+                let (img, _) = eval_args[0];
+                let (coord, cty) = eval_args[1];
+                let (ck, cl) = self.type_kind(cty).unwrap_or(('i', 2));
+                let coord = self.convert(body, coord, ck, 'i', cl);
+                push_inst(body, OP_IMAGE_WRITE, &[img, coord, eval_args[2].0]);
+                Some(None)
+            }
+            "textureDimensions" if !eval_args.is_empty() => {
+                self.uses_image_query = true;
+                let (img, _) = eval_args[0];
+                let v2u = self.ty_vec("u32", 2);
+                let res = self.alloc_id();
+                if is_storage {
+                    push_inst(body, OP_IMAGE_QUERY_SIZE, &[v2u, res, img]);
+                } else {
+                    let lod = if eval_args.len() >= 2 {
+                        let (l, lty) = eval_args[1];
+                        let (lk, _) = self.type_kind(lty).unwrap_or(('u', 1));
+                        self.convert(body, l, lk, 'u', 1)
+                    } else {
+                        self.const_u32_id(0)
+                    };
+                    push_inst(body, OP_IMAGE_QUERY_SIZE_LOD, &[v2u, res, img, lod]);
+                }
+                Some(Some((res, v2u)))
+            }
+            "textureNumLevels" if eval_args.len() == 1 => {
+                self.uses_image_query = true;
+                let uty = self.ty_u32();
+                let res = self.alloc_id();
+                push_inst(body, OP_IMAGE_QUERY_LEVELS, &[uty, res, eval_args[0].0]);
+                Some(Some((res, uty)))
+            }
+            "textureSampleLevel" if eval_args.len() == 4 => {
+                let si_ty = self.ty_sampled_image2d();
+                let si = self.alloc_id();
+                push_inst(body, OP_SAMPLED_IMAGE, &[si_ty, si, eval_args[0].0, eval_args[1].0]);
+                let res = self.alloc_id();
+                push_inst(
+                    body,
+                    OP_IMAGE_SAMPLE_EXPLICIT_LOD,
+                    &[v4f, res, si, eval_args[2].0, IMG_OP_LOD, eval_args[3].0],
+                );
+                Some(Some((res, v4f)))
+            }
+            "textureSampleBias" if eval_args.len() == 4 => {
+                let si_ty = self.ty_sampled_image2d();
+                let si = self.alloc_id();
+                push_inst(body, OP_SAMPLED_IMAGE, &[si_ty, si, eval_args[0].0, eval_args[1].0]);
+                let res = self.alloc_id();
+                push_inst(
+                    body,
+                    OP_IMAGE_SAMPLE_IMPLICIT_LOD,
+                    &[v4f, res, si, eval_args[2].0, IMG_OP_BIAS, eval_args[3].0],
+                );
+                Some(Some((res, v4f)))
+            }
+            "textureSampleGrad" if eval_args.len() == 5 => {
+                let si_ty = self.ty_sampled_image2d();
+                let si = self.alloc_id();
+                push_inst(body, OP_SAMPLED_IMAGE, &[si_ty, si, eval_args[0].0, eval_args[1].0]);
+                let res = self.alloc_id();
+                push_inst(
+                    body,
+                    OP_IMAGE_SAMPLE_EXPLICIT_LOD,
+                    &[v4f, res, si, eval_args[2].0, IMG_OP_GRAD, eval_args[3].0, eval_args[4].0],
+                );
+                Some(Some((res, v4f)))
+            }
+            "textureSampleCompareLevel" if eval_args.len() == 4 => {
+                let si_ty = self.ty_sampled_depth_image2d();
+                let si = self.alloc_id();
+                push_inst(body, OP_SAMPLED_IMAGE, &[si_ty, si, eval_args[0].0, eval_args[1].0]);
+                let fty = self.ty_f32();
+                let zero = self.const_f32_id(0.0);
+                let res = self.alloc_id();
+                push_inst(
+                    body,
+                    OP_IMAGE_SAMPLE_DREF_EXPLICIT_LOD,
+                    &[fty, res, si, eval_args[2].0, eval_args[3].0, IMG_OP_LOD, zero],
+                );
+                Some(Some((res, fty)))
+            }
+            _ => None,
+        }
+    }
+
+    /// Builtins whose first argument is a pointer: atomics and `arrayLength`.
+    fn emit_pointer_builtin(
+        &mut self,
+        body: &mut Vec<u32>,
+        callee: &TypeExpr,
+        args: &[Expr],
+        locals: &HashMap<String, (u32, u32)>,
+        local_vars: &HashMap<String, (u32, u32)>,
+    ) -> Option<Option<(u32, u32)>> {
+        let name = callee.name.as_str();
+        if name == "arrayLength" && args.len() == 1 {
+            let inner = match &args[0] {
+                Expr::Unary { op, expr } if op == "&" => expr.as_ref(),
+                other => other,
+            };
+            if let Expr::Ident(gname) = inner {
+                if let Some(g) = self.globals.get(gname).cloned() {
+                    if g.is_block_array {
+                        let uty = self.ty_u32();
+                        let res = self.alloc_id();
+                        push_inst(body, OP_ARRAY_LENGTH, &[uty, res, g.var_id, 0]);
+                        return Some(Some((res, uty)));
+                    }
+                }
+            }
+            return None;
+        }
+        if !name.starts_with("atomic") || args.is_empty() {
+            return None;
+        }
+        let (ptr, pointee, sc) = self.emit_ptr_arg(body, &args[0], locals, local_vars)?;
+        let scope = if sc == SC_WORKGROUP { 2 } else { 1 }; // Workgroup / Device
+        let scope_id = self.const_u32_id(scope);
+        let sem_id = self.const_u32_id(0); // Relaxed
+        let kind = self.type_kind(pointee).map(|k| k.0).unwrap_or('u');
+        let value = if args.len() >= 2 {
+            self.emit_expr(body, &args[1], locals, local_vars).map(|v| v.0)
+        } else {
+            None
+        };
+        match name {
+            "atomicLoad" => {
+                let res = self.alloc_id();
+                push_inst(body, OP_ATOMIC_LOAD, &[pointee, res, ptr, scope_id, sem_id]);
+                Some(Some((res, pointee)))
+            }
+            "atomicStore" => {
+                let v = value?;
+                push_inst(body, OP_ATOMIC_STORE, &[ptr, scope_id, sem_id, v]);
+                Some(None)
+            }
+            "atomicAdd" | "atomicSub" | "atomicMin" | "atomicMax" | "atomicAnd" | "atomicOr"
+            | "atomicXor" | "atomicExchange" => {
+                let v = value?;
+                let op = match name {
+                    "atomicAdd" => OP_ATOMIC_IADD,
+                    "atomicSub" => OP_ATOMIC_ISUB,
+                    "atomicMin" => if kind == 'i' { OP_ATOMIC_SMIN } else { OP_ATOMIC_UMIN },
+                    "atomicMax" => if kind == 'i' { OP_ATOMIC_SMAX } else { OP_ATOMIC_UMAX },
+                    "atomicAnd" => OP_ATOMIC_AND,
+                    "atomicOr" => OP_ATOMIC_OR,
+                    "atomicXor" => OP_ATOMIC_XOR,
+                    _ => OP_ATOMIC_EXCHANGE,
+                };
+                let res = self.alloc_id();
+                push_inst(body, op, &[pointee, res, ptr, scope_id, sem_id, v]);
+                Some(Some((res, pointee)))
+            }
+            _ => None,
+        }
+    }
+
+    /// Emits a WGSL binary operator with scalar broadcasting, matrix products, integer
+    /// signedness and boolean/vector comparison typing.
+    fn emit_binary(
+        &mut self,
+        body: &mut Vec<u32>,
+        op: &str,
+        l0: u32,
+        lty0: u32,
+        r0: u32,
+        rty0: u32,
+    ) -> Option<(u32, u32)> {
+        // Matrix products.
+        if op == "*" {
+            let lm = self.mat_dim(lty0);
+            let rm = self.mat_dim(rty0);
+            if let Some(n) = lm {
+                let res = self.alloc_id();
+                if rm.is_some() {
+                    push_inst(body, OP_MATRIX_TIMES_MATRIX, &[lty0, res, l0, r0]);
+                    return Some((res, lty0));
+                }
+                if let Some((_, lanes)) = self.type_kind(rty0) {
+                    if lanes == 1 {
+                        push_inst(body, OP_MATRIX_TIMES_SCALAR, &[lty0, res, l0, r0]);
+                        return Some((res, lty0));
+                    }
+                    let vty = self.ty_vec("f32", n);
+                    push_inst(body, OP_MATRIX_TIMES_VECTOR, &[vty, res, l0, r0]);
+                    return Some((res, vty));
+                }
+                return Some((l0, lty0));
+            }
+            if let Some(n) = rm {
+                let res = self.alloc_id();
+                if let Some((_, lanes)) = self.type_kind(lty0) {
+                    if lanes == 1 {
+                        push_inst(body, OP_MATRIX_TIMES_SCALAR, &[rty0, res, r0, l0]);
+                        return Some((res, rty0));
+                    }
+                    let vty = self.ty_vec("f32", n);
+                    push_inst(body, OP_VECTOR_TIMES_MATRIX, &[vty, res, l0, r0]);
+                    return Some((res, vty));
+                }
+                return Some((l0, lty0));
+            }
+        }
+        let (lk, ll) = self.type_kind(lty0)?;
+        let (rk, rl) = self.type_kind(rty0)?;
+        let kind = if lk == 'b' && rk == 'b' { 'b' } else if lk == 'f' || rk == 'f' { 'f' } else if lk == 'i' || rk == 'i' { 'i' } else { lk };
+        let lanes = ll.max(rl);
+        // vector * scalar fast path
+        if op == "*" && kind == 'f' && ll != rl && (ll == 1 || rl == 1) {
+            let (vec, vty, sc) = if ll == 1 { (r0, rty0, l0) } else { (l0, lty0, r0) };
+            let res = self.alloc_id();
+            push_inst(body, OP_VECTOR_TIMES_SCALAR, &[vty, res, vec, sc]);
+            return Some((res, vty));
+        }
+        let l = if ll == 1 && lanes > 1 {
+            self.splat(body, l0, lk, lanes)
+        } else {
+            l0
+        };
+        let r = if rl == 1 && lanes > 1 {
+            self.splat(body, r0, rk, lanes)
+        } else {
+            r0
+        };
+        let num_ty = self.ty_of_kind(kind, lanes);
+        let bool_ty = self.ty_of_kind('b', lanes);
+        let (opcode, res_ty) = match (op, kind) {
+            ("+", 'f') => (OP_FADD, num_ty),
+            ("+", _) => (OP_IADD, num_ty),
+            ("-", 'f') => (OP_FSUB, num_ty),
+            ("-", _) => (OP_ISUB, num_ty),
+            ("*", 'f') => (OP_FMUL, num_ty),
+            ("*", _) => (OP_IMUL, num_ty),
+            ("/", 'f') => (OP_FDIV, num_ty),
+            ("/", 'i') => (OP_SDIV, num_ty),
+            ("/", _) => (OP_UDIV, num_ty),
+            ("%", 'f') => (OP_FREM, num_ty),
+            ("%", 'i') => (OP_SREM, num_ty),
+            ("%", _) => (OP_UMOD, num_ty),
+            ("&", 'b') | ("&&", _) => (OP_LOGICAL_AND, bool_ty),
+            ("|", 'b') | ("||", _) => (OP_LOGICAL_OR, bool_ty),
+            ("&", _) => (OP_BITWISE_AND, num_ty),
+            ("|", _) => (OP_BITWISE_OR, num_ty),
+            ("^", 'b') => (OP_LOGICAL_NOT_EQUAL, bool_ty),
+            ("^", _) => (OP_BITWISE_XOR, num_ty),
+            ("<<", _) => (OP_SHIFT_LEFT_LOGICAL, num_ty),
+            (">>", 'i') => (OP_SHIFT_RIGHT_ARITHMETIC, num_ty),
+            (">>", _) => (OP_SHIFT_RIGHT_LOGICAL, num_ty),
+            ("==", 'f') => (OP_FORD_EQUAL, bool_ty),
+            ("==", 'b') => (OP_LOGICAL_EQUAL, bool_ty),
+            ("==", _) => (OP_IEQUAL, bool_ty),
+            ("!=", 'f') => (OP_FORD_NOT_EQUAL, bool_ty),
+            ("!=", 'b') => (OP_LOGICAL_NOT_EQUAL, bool_ty),
+            ("!=", _) => (OP_INOT_EQUAL, bool_ty),
+            ("<", 'f') => (OP_FORD_LESS_THAN, bool_ty),
+            ("<", 'i') => (OP_SLESS_THAN, bool_ty),
+            ("<", _) => (OP_ULESS_THAN, bool_ty),
+            ("<=", 'f') => (OP_FORD_LESS_THAN_EQUAL, bool_ty),
+            ("<=", 'i') => (OP_SLESS_THAN_EQUAL, bool_ty),
+            ("<=", _) => (OP_ULESS_THAN_EQUAL, bool_ty),
+            (">", 'f') => (OP_FORD_GREATER_THAN, bool_ty),
+            (">", 'i') => (OP_SGREATER_THAN, bool_ty),
+            (">", _) => (OP_UGREATER_THAN, bool_ty),
+            (">=", 'f') => (OP_FORD_GREATER_THAN_EQUAL, bool_ty),
+            (">=", 'i') => (OP_SGREATER_THAN_EQUAL, bool_ty),
+            (">=", _) => (OP_UGREATER_THAN_EQUAL, bool_ty),
+            _ => return Some((l, num_ty)),
+        };
+        let res = self.alloc_id();
+        push_inst(body, opcode, &[res_ty, res, l, r]);
+        Some((res, res_ty))
     }
 
     fn emit_expr(
@@ -1463,7 +2559,10 @@ impl SpirvBuilder {
                     return Some(pair);
                 }
                 if let Some(g) = self.globals.get(name).cloned() {
-                    if g.is_opaque {
+                    if g.is_opaque
+                        || g.storage_class == SC_WORKGROUP
+                        || g.storage_class == SC_PRIVATE
+                    {
                         let loaded = self.alloc_id();
                         push_inst(body, OP_LOAD, &[g.val_ty_id, loaded, g.var_id]);
                         return Some((loaded, g.val_ty_id));
@@ -1481,6 +2580,11 @@ impl SpirvBuilder {
                 None
             }
             Expr::IntLit(s) => {
+                if let Some(stripped) = s.strip_suffix('i') {
+                    let v = stripped.parse::<i64>().unwrap_or(0) as i32;
+                    let id = self.const_i32_id(v);
+                    return Some((id, self.ty_i32()));
+                }
                 let v = parse_u32_lit(s).unwrap_or(0);
                 let id = self.const_u32_id(v);
                 Some((id, self.ty_u32()))
@@ -1594,6 +2698,38 @@ impl SpirvBuilder {
                 }
                 let (base_id, base_ty) = self.emit_expr(body, base, locals, local_vars)?;
                 let (idx_id, _) = self.emit_expr(body, index, locals, local_vars)?;
+                if let Some((kind, lanes)) = self.type_kind(base_ty) {
+                    if lanes > 1 {
+                        let elem_ty = self.ty_of_kind(kind, 1);
+                        let res = self.alloc_id();
+                        push_inst(
+                            body,
+                            OP_VECTOR_EXTRACT_DYNAMIC,
+                            &[elem_ty, res, base_id, idx_id],
+                        );
+                        return Some((res, elem_ty));
+                    }
+                }
+                if let Some(n) = self.mat_dim(base_ty) {
+                    let col_ty = self.ty_vec("f32", n);
+                    if let Expr::IntLit(lit) = &**index {
+                        if let Some(c) = parse_u32_lit(lit) {
+                            let res = self.alloc_id();
+                            push_inst(body, OP_COMPOSITE_EXTRACT, &[col_ty, res, base_id, c]);
+                            return Some((res, col_ty));
+                        }
+                    }
+                    let ptr_mat = self.ty_ptr(SC_FUNCTION, base_ty);
+                    let var_id = self.alloc_id();
+                    push_inst(&mut self.fn_vars, OP_VARIABLE, &[ptr_mat, var_id, SC_FUNCTION]);
+                    push_inst(body, OP_STORE, &[var_id, base_id]);
+                    let ptr_col = self.ty_ptr(SC_FUNCTION, col_ty);
+                    let chain = self.alloc_id();
+                    push_inst(body, OP_ACCESS_CHAIN, &[ptr_col, chain, var_id, idx_id]);
+                    let res = self.alloc_id();
+                    push_inst(body, OP_LOAD, &[col_ty, res, chain]);
+                    return Some((res, col_ty));
+                }
                 if let Some(&elem_ty) = self.array_elem_types.get(&base_ty) {
                     let ptr_arr = self.ty_ptr(SC_FUNCTION, base_ty);
                     let var_id = self.alloc_id();
@@ -1614,65 +2750,45 @@ impl SpirvBuilder {
             }
             Expr::Unary { op, expr } => {
                 let (v, ty) = self.emit_expr(body, expr, locals, local_vars)?;
+                let kind = self.type_kind(ty).map(|k| k.0).unwrap_or('f');
                 if op == "-" {
                     let res = self.alloc_id();
-                    push_inst(body, OP_FNEGATE, &[ty, res, v]);
+                    let opcode = if kind == 'f' { OP_FNEGATE } else { OP_SNEGATE };
+                    push_inst(body, opcode, &[ty, res, v]);
                     return Some((res, ty));
                 }
                 if op == "!" {
-                    let bty = self.ty_bool();
                     let res = self.alloc_id();
-                    push_inst(body, OP_LOGICAL_NOT, &[bty, res, v]);
-                    return Some((res, bty));
+                    push_inst(body, OP_LOGICAL_NOT, &[ty, res, v]);
+                    return Some((res, ty));
+                }
+                if op == "~" {
+                    let res = self.alloc_id();
+                    push_inst(body, OP_NOT, &[ty, res, v]);
+                    return Some((res, ty));
                 }
                 Some((v, ty))
             }
             Expr::Binary { op, lhs, rhs } => {
-                let (l, lty) = self.emit_expr(body, lhs, locals, local_vars)?;
-                let (r, rty) = self.emit_expr(body, rhs, locals, local_vars)?;
-                let u32_ty = self.ty_u32();
-                let i32_ty = self.ty_i32();
-                let bty = self.ty_bool();
-                let mat4_ty = self.ty_mat4f();
-                let is_int = lty == u32_ty || lty == i32_ty;
-                let (opcode, res_ty) = if op == "*" && lty == mat4_ty {
-                    (OP_MATRIX_TIMES_VECTOR, rty)
-                } else {
-                    match (op.as_str(), is_int) {
-                        ("+", true) => (OP_IADD, lty),
-                        ("+", false) => (OP_FADD, lty),
-                        ("-", true) => (OP_ISUB, lty),
-                        ("-", false) => (OP_FSUB, lty),
-                        ("*", true) => (OP_IMUL, lty),
-                        ("*", false) => (OP_FMUL, lty),
-                        ("/", false) => (OP_FDIV, lty),
-                        ("==", true) => (OP_IEQUAL, bty),
-                        ("==", false) => (OP_FORD_EQUAL, bty),
-                        ("!=", true) => (OP_INOT_EQUAL, bty),
-                        ("!=", false) => (OP_FORD_NOT_EQUAL, bty),
-                        ("<", true) => (OP_ULESS_THAN, bty),
-                        ("<", false) => (OP_FORD_LESS_THAN, bty),
-                        ("<=", true) => (OP_ULESS_THAN_EQUAL, bty),
-                        ("<=", false) => (OP_FORD_LESS_THAN_EQUAL, bty),
-                        (">", true) => (OP_UGREATER_THAN, bty),
-                        (">", false) => (OP_FORD_GREATER_THAN, bty),
-                        (">=", true) => (OP_UGREATER_THAN_EQUAL, bty),
-                        (">=", false) => (OP_FORD_GREATER_THAN_EQUAL, bty),
-                        ("&&", _) => (OP_LOGICAL_AND, bty),
-                        ("||", _) => (OP_LOGICAL_OR, bty),
-                        _ => return Some((l, lty)),
-                    }
-                };
-                let res = self.alloc_id();
-                push_inst(body, opcode, &[res_ty, res, l, r]);
-                Some((res, res_ty))
+                let (l0, lty0) = self.emit_expr(body, lhs, locals, local_vars)?;
+                let (r0, rty0) = self.emit_expr(body, rhs, locals, local_vars)?;
+                self.emit_binary(body, op, l0, lty0, r0, rty0)
             }
             Expr::Call { callee, args } => {
+                if let Some(r) = self.emit_pointer_builtin(body, callee, args, locals, local_vars) {
+                    return r;
+                }
                 let mut eval_args = Vec::with_capacity(args.len());
                 for a in args.iter() {
                     if let Some(pair) = self.emit_expr(body, a, locals, local_vars) {
                         eval_args.push(pair);
                     }
+                }
+                if let Some(r) = self.emit_texture_builtin(body, callee, args, &eval_args) {
+                    return r;
+                }
+                if let Some(r) = self.emit_core_builtin(body, callee, &eval_args) {
+                    return r;
                 }
                 if callee.name == "textureSample" && eval_args.len() == 3 {
                     let si_ty = self.ty_sampled_image2d();
@@ -1729,40 +2845,18 @@ impl SpirvBuilder {
                     }
                 }
                 match callee.name.as_str() {
-                    "f32" if eval_args.len() == 1 => {
+                    "f32" | "u32" | "i32" | "bool" if eval_args.len() == 1 => {
                         let (src, src_ty) = eval_args[0];
-                        let fty = self.ty_f32();
-                        if src_ty == fty {
-                            return Some((src, fty));
-                        }
-                        let res = self.alloc_id();
-                        let op = if src_ty == self.ty_i32() {
-                            OP_CONVERT_S_TO_F
-                        } else {
-                            OP_CONVERT_U_TO_F
+                        let to = match callee.name.as_str() {
+                            "f32" => 'f',
+                            "u32" => 'u',
+                            "i32" => 'i',
+                            _ => 'b',
                         };
-                        push_inst(body, op, &[fty, res, src]);
-                        Some((res, fty))
-                    }
-                    "u32" if eval_args.len() == 1 => {
-                        let (src, src_ty) = eval_args[0];
-                        let uty = self.ty_u32();
-                        if src_ty == uty {
-                            return Some((src, uty));
-                        }
-                        let res = self.alloc_id();
-                        push_inst(body, OP_CONVERT_F_TO_U, &[uty, res, src]);
-                        Some((res, uty))
-                    }
-                    "i32" if eval_args.len() == 1 => {
-                        let (src, src_ty) = eval_args[0];
-                        let ity = self.ty_i32();
-                        if src_ty == ity {
-                            return Some((src, ity));
-                        }
-                        let res = self.alloc_id();
-                        push_inst(body, OP_CONVERT_F_TO_S, &[ity, res, src]);
-                        Some((res, ity))
+                        let (from, lanes) = self.type_kind(src_ty)?;
+                        let res = self.convert(body, src, from, to, lanes);
+                        let ty = self.ty_of_kind(to, lanes);
+                        Some((res, ty))
                     }
                     "array" => {
                         let arr_ty = self.resolve_type(callee);
@@ -1774,15 +2868,61 @@ impl SpirvBuilder {
                         push_inst(body, OP_COMPOSITE_CONSTRUCT, &ops);
                         Some((res, arr_ty))
                     }
-                    "vec2" | "vec3" | "vec4" | "vec2f" | "vec3f" | "vec4f" => {
+                    "vec2" | "vec3" | "vec4" | "vec2f" | "vec3f" | "vec4f" | "vec2u" | "vec3u"
+                    | "vec4u" | "vec2i" | "vec3i" | "vec4i" => {
                         let ty = self.resolve_type(callee);
+                        let (tk, tl) = self.type_kind(ty)?;
+                        if eval_args.len() == 1 {
+                            let (a, at) = eval_args[0];
+                            let (ak, al) = self.type_kind(at)?;
+                            if al == tl {
+                                let v = self.convert(body, a, ak, tk, tl);
+                                return Some((v, ty));
+                            }
+                            if al == 1 {
+                                let sc = self.convert(body, a, ak, tk, 1);
+                                let v = self.splat(body, sc, tk, tl);
+                                return Some((v, ty));
+                            }
+                        }
                         let res = self.alloc_id();
                         let mut ops = vec![ty, res];
-                        for &(aid, _) in eval_args.iter() {
-                            ops.push(aid);
+                        for &(aid, aty) in eval_args.iter() {
+                            let (ak, al) = self.type_kind(aty).unwrap_or((tk, 1));
+                            ops.push(self.convert(body, aid, ak, tk, al));
                         }
                         push_inst(body, OP_COMPOSITE_CONSTRUCT, &ops);
                         Some((res, ty))
+                    }
+                    "mat2x2" | "mat3x3" | "mat4x4" | "mat2x2f" | "mat3x3f" | "mat4x4f" => {
+                        let n: u32 = match callee.name.as_bytes()[3] {
+                            b'2' => 2,
+                            b'3' => 3,
+                            _ => 4,
+                        };
+                        let mty = self.ty_mat(n);
+                        let col_ty = self.ty_vec("f32", n);
+                        let mut cols: Vec<u32> = Vec::new();
+                        if eval_args.len() == (n * n) as usize {
+                            for c in 0..n as usize {
+                                let cid = self.alloc_id();
+                                let mut ops = vec![col_ty, cid];
+                                for r in 0..n as usize {
+                                    ops.push(eval_args[c * (n as usize) + r].0);
+                                }
+                                push_inst(body, OP_COMPOSITE_CONSTRUCT, &ops);
+                                cols.push(cid);
+                            }
+                        } else {
+                            for &(aid, _) in eval_args.iter() {
+                                cols.push(aid);
+                            }
+                        }
+                        let res = self.alloc_id();
+                        let mut ops = vec![mty, res];
+                        ops.extend_from_slice(&cols);
+                        push_inst(body, OP_COMPOSITE_CONSTRUCT, &ops);
+                        Some((res, mty))
                     }
                     "dot" if eval_args.len() == 2 => {
                         let fty = self.ty_f32();
@@ -1877,37 +3017,7 @@ impl SpirvBuilder {
                         );
                         Some((res, v4u))
                     }
-                    "sin" | "cos" | "sqrt" | "abs" | "min" | "max" | "clamp" | "mix" | "length"
-                    | "normalize"
-                        if !eval_args.is_empty() =>
-                    {
-                        let glsl_op: u32 = match callee.name.as_str() {
-                            "abs" => 4,
-                            "sin" => 13,
-                            "cos" => 14,
-                            "sqrt" => 31,
-                            "min" => 37,
-                            "max" => 40,
-                            "clamp" => 43,
-                            "mix" => 46,
-                            "length" => 66,
-                            "normalize" => 69,
-                            _ => 4,
-                        };
-                        let res_ty = if callee.name == "length" {
-                            self.ty_f32()
-                        } else {
-                            eval_args[0].1
-                        };
-                        let res = self.alloc_id();
-                        let mut ops = vec![res_ty, res, self.glsl_ext_id, glsl_op];
-                        for &(aid, _) in eval_args.iter() {
-                            ops.push(aid);
-                        }
-                        push_inst(body, OP_EXT_INST, &ops);
-                        Some((res, res_ty))
-                    }
-                    _ => None,
+                    _ => self.emit_glsl_builtin(body, &callee.name, &eval_args),
                 }
             }
         }
@@ -1964,6 +3074,12 @@ pub(crate) fn emit_spirv(module: &Module) -> GpuResult<Vec<u32>> {
     words.push(0);
 
     push_inst(&mut words, OP_CAPABILITY, &[1]); // Shader
+    if b.uses_image_query {
+        push_inst(&mut words, OP_CAPABILITY, &[50]); // ImageQuery
+    }
+    if b.uses_derivative_control {
+        push_inst(&mut words, OP_CAPABILITY, &[51]); // DerivativeControl
+    }
     if b.uses_subgroups {
         push_inst(&mut words, OP_CAPABILITY, &[61]); // GroupNonUniform
         push_inst(&mut words, OP_CAPABILITY, &[62]); // GroupNonUniformVote

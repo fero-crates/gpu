@@ -2,10 +2,10 @@
 use gpu::{
     AccelerationStructureFlags, AccelerationStructureGeometryFlags, AddressMode, BlasDescriptor,
     BlasTriangleGeometry, BlasTriangleGeometrySizeDescriptor, Features, FilterMode, IndexFormat,
-    StorageTextureAccess, TlasDescriptor, TlasInstance,
+    TlasDescriptor, TlasInstance,
 };
 use gpu::{
-    Backends, BindGroupDescriptor, BindGroupEntry, BindGroupLayoutDescriptor, BindGroupLayoutEntry,
+    Backends, StorageTextureAccess, BindGroupDescriptor, BindGroupEntry, BindGroupLayoutDescriptor, BindGroupLayoutEntry,
     BindingResource, BindingType, BlendComponent, BlendFactor, BlendOperation, BlendState,
     BufferBindingType, BufferDescriptor, BufferInitDescriptor, BufferUsages, Color,
     ColorTargetState, ColorWrites, CommandEncoderDescriptor, CompareFunction,
@@ -4177,4 +4177,468 @@ fn fs_main(frag: VsOut) -> @location(0) vec4<f32> {
     assert!(px[0] >= 126 && px[0] <= 130, "linear sample = {}", px[0]);
     assert!(px[1] >= 52 && px[1] <= 58, "srgb-decoded sample = {}", px[1]);
     assert_eq!(px[3], 255);
+}
+
+/// WGSL exercising the builtin-function surface (same text as the shader-compiler coverage
+/// test); compiling it into real pipelines runs the native shader compiler over the output.
+const BUILTIN_COVERAGE_WGSL: &str = r#"
+struct Params {
+    f: vec4<f32>,
+    i: vec4<i32>,
+    u: vec4<u32>,
+    m: mat4x4<f32>,
+    m3: mat3x3<f32>,
+    m2: mat2x2<f32>,
+};
+
+@group(0) @binding(0) var<uniform> p: Params;
+@group(0) @binding(1) var<storage, read_write> out_f: array<f32>;
+@group(0) @binding(2) var<storage, read_write> out_u: array<u32>;
+@group(0) @binding(3) var<storage, read_write> counter: atomic<u32>;
+@group(0) @binding(4) var tex: texture_2d<f32>;
+@group(0) @binding(5) var smp: sampler;
+@group(0) @binding(6) var stex: texture_storage_2d<rgba8unorm, write>;
+@group(0) @binding(7) var dtex: texture_depth_2d;
+@group(0) @binding(8) var csmp: sampler_comparison;
+
+var<workgroup> wg_counter: atomic<u32>;
+var<workgroup> wg_arr: array<f32, 64>;
+
+@compute @workgroup_size(64, 1, 1)
+fn cs(@builtin(global_invocation_id) gid: vec3<u32>, @builtin(local_invocation_id) lid: vec3<u32>) {
+    let i = gid.x;
+    let x = p.f.x;
+    let v = p.f.xyz;
+    let v2 = p.f.xy;
+    var acc = 0.0;
+    acc += abs(x) + ceil(x) + floor(x) + fract(x) + trunc(x) + round(x) + sign(x) + sqrt(abs(x)) + inverseSqrt(abs(x) + 1.0);
+    acc += sin(x) + cos(x) + tan(x) + asin(clamp(x, -1.0, 1.0)) + acos(clamp(x, -1.0, 1.0)) + atan(x) + atan2(x, 2.0);
+    acc += sinh(x) + cosh(x) + tanh(x) + asinh(x) + acosh(abs(x) + 1.0) + atanh(clamp(x, -0.5, 0.5));
+    acc += exp(x) + exp2(x) + log(abs(x) + 1.0) + log2(abs(x) + 1.0) + pow(abs(x), 2.0) + min(x, 1.0) + max(x, 1.0);
+    acc += clamp(x, 0.0, 1.0) + mix(x, 1.0, 0.5) + step(0.5, x) + smoothstep(0.0, 1.0, x) + fma(x, 2.0, 1.0) + ldexp(x, 2i);
+    acc += saturate(x) + degrees(x) + radians(x) + quantizeToF16(x);
+    acc += length(v) + distance(v, vec3<f32>(1.0, 1.0, 1.0)) + dot(v, v) + length(cross(v, vec3<f32>(0.0, 1.0, 0.0)));
+    acc += length(normalize(v + vec3<f32>(0.1, 0.1, 0.1))) + length(reflect(v, vec3<f32>(0.0, 1.0, 0.0)));
+    acc += length(refract(v, vec3<f32>(0.0, 1.0, 0.0), 0.9)) + length(faceForward(v, v, v));
+    acc += determinant(p.m2) + determinant(p.m3) + determinant(p.m);
+    acc += (transpose(p.m) * p.f).x + (p.m * p.f).y + (p.f * p.m).z + (p.m * p.m)[0][0] + (p.m * 2.0)[1][1];
+    acc += (p.m3 * v).x + (p.m2 * v2).y;
+    acc += select(1.0, 2.0, x > 0.0) + f32(all(v > vec3<f32>(0.0, 0.0, 0.0))) + f32(any(v > vec3<f32>(0.0, 0.0, 0.0)));
+    acc += length(select(v, -v, v > vec3<f32>(0.0, 0.0, 0.0))) + length(min(v, 0.5)) + length(clamp(v, 0.0, 1.0));
+    acc += length(mix(v, vec3<f32>(1.0, 1.0, 1.0), 0.5)) + length(smoothstep(vec3<f32>(0.0, 0.0, 0.0), vec3<f32>(1.0, 1.0, 1.0), v));
+    acc += length(step(0.5, v)) + length(pow(abs(v), vec3<f32>(2.0, 2.0, 2.0)));
+    acc += f32(i % 7u) + f32(i / 3u) + f32(i32(i) % 5i) + f32(-i32(i)) + f32((i << 2u) | (i >> 1u)) + f32(i & 0xffu) + f32(i ^ 3u);
+    acc += f32(~i & 1u) + f32(countOneBits(i)) + f32(reverseBits(i) >> 28u) + f32(countLeadingZeros(i)) + f32(countTrailingZeros(i | 1u));
+    acc += f32(firstLeadingBit(i | 1u)) + f32(firstTrailingBit(i | 1u)) + f32(extractBits(i, 2u, 3u)) + f32(insertBits(i, 5u, 4u, 3u));
+    acc += f32(abs(i32(i) - 3i)) + f32(sign(i32(i) - 3i)) + f32(min(i32(i), 2i)) + f32(max(i, 2u)) + f32(clamp(i, 1u, 3u));
+    acc += f32(abs(p.i.x)) + f32(min(p.u.x, 1u));
+    acc += bitcast<f32>(bitcast<u32>(x)) + f32(bitcast<i32>(x) & 1i) + length(bitcast<vec2<f32>>(p.u.xy));
+    acc += f32(pack4x8snorm(p.f) & 1u) + f32(pack4x8unorm(p.f) & 1u) + f32(pack2x16snorm(v2) & 1u) + f32(pack2x16unorm(v2) & 1u) + f32(pack2x16float(v2) & 1u);
+    acc += unpack4x8snorm(p.u.x).x + unpack4x8unorm(p.u.x).y + unpack2x16snorm(p.u.x).x + unpack2x16unorm(p.u.x).y + unpack2x16float(p.u.x).x;
+    acc += textureSampleLevel(tex, smp, v2, 0.0).x + textureLoad(tex, vec2<i32>(0i, 0i), 0i).y + f32(textureDimensions(tex).x);
+    acc += f32(textureDimensions(tex, 0u).y) + f32(textureNumLevels(tex)) + f32(arrayLength(&out_f));
+    textureStore(stex, vec2<i32>(i32(i % 4u), 0i), vec4<f32>(acc, 0.0, 0.0, 1.0));
+    wg_arr[lid.x] = acc;
+    workgroupBarrier();
+    let prev = atomicAdd(&wg_counter, 1u);
+    atomicSub(&wg_counter, 0u);
+    atomicMin(&wg_counter, 100u);
+    atomicMax(&wg_counter, 0u);
+    atomicAnd(&wg_counter, 0xffffu);
+    atomicOr(&wg_counter, 0u);
+    atomicXor(&wg_counter, 0u);
+    let ex = atomicExchange(&wg_counter, prev);
+    let ld = atomicLoad(&wg_counter);
+    atomicStore(&wg_counter, ld + ex);
+    storageBarrier();
+    let c = atomicAdd(&counter, 1u) + atomicLoad(&counter) + atomicMax(&counter, 0u);
+    out_f[i] = acc + wg_arr[63u - lid.x] + f32(c & 0u);
+    out_u[i] = pack4x8unorm(vec4<f32>(fract(acc), 0.0, 0.0, 0.0));
+}
+
+@vertex
+fn vs(@builtin(vertex_index) vid: u32) -> @builtin(position) vec4<f32> {
+    let pts = array<vec2<f32>, 3>(vec2<f32>(-1.0, -1.0), vec2<f32>(3.0, -1.0), vec2<f32>(-1.0, 3.0));
+    return vec4<f32>(pts[vid], 0.0, 1.0);
+}
+
+@fragment
+fn fs(@builtin(position) pos: vec4<f32>) -> @location(0) vec4<f32> {
+    let uv = pos.xy * 0.001;
+    var c = textureSample(tex, smp, uv) + textureSampleBias(tex, smp, uv, 0.5);
+    c = c + textureSampleGrad(tex, smp, uv, dpdx(uv), dpdy(uv)) + textureSampleLevel(tex, smp, uv, 1.0);
+    c.x += textureSampleCompare(dtex, csmp, uv, 0.5) + textureSampleCompareLevel(dtex, csmp, uv, 0.5);
+    c.y += fwidth(uv.x) + dpdxCoarse(uv.y) + dpdyCoarse(uv.x) + dpdxFine(uv.y) + dpdyFine(uv.x) + fwidthCoarse(uv.y) + fwidthFine(uv.x);
+    return c;
+}
+"#;
+
+/// The native shader compiler of the active backend must accept every builtin mapping.
+#[test]
+fn builtin_coverage_pipelines_compile() {
+    let Some((device, _queue)) = try_request_gpu() else {
+        return;
+    };
+    let module = device
+        .create_shader_module(&ShaderModuleDescriptor {
+            label: Some("builtin_coverage"),
+            source: ShaderSource::Wgsl(BUILTIN_COVERAGE_WGSL),
+        })
+        .unwrap();
+    let all = ShaderStages::COMPUTE | ShaderStages::FRAGMENT | ShaderStages::VERTEX;
+    let bgl = device.create_bind_group_layout(&BindGroupLayoutDescriptor {
+        label: None,
+        entries: &[
+            BindGroupLayoutEntry {
+                binding: 0,
+                visibility: all,
+                ty: BindingType::Buffer {
+                    ty: BufferBindingType::Uniform,
+                },
+            },
+            BindGroupLayoutEntry {
+                binding: 1,
+                visibility: all,
+                ty: BindingType::Buffer {
+                    ty: BufferBindingType::Storage { read_only: false },
+                },
+            },
+            BindGroupLayoutEntry {
+                binding: 2,
+                visibility: all,
+                ty: BindingType::Buffer {
+                    ty: BufferBindingType::Storage { read_only: false },
+                },
+            },
+            BindGroupLayoutEntry {
+                binding: 3,
+                visibility: all,
+                ty: BindingType::Buffer {
+                    ty: BufferBindingType::Storage { read_only: false },
+                },
+            },
+            BindGroupLayoutEntry {
+                binding: 4,
+                visibility: all,
+                ty: BindingType::Texture {
+                    sample_type: TextureSampleType::Float { filterable: true },
+                    view_dimension: TextureViewDimension::D2,
+                },
+            },
+            BindGroupLayoutEntry {
+                binding: 5,
+                visibility: all,
+                ty: BindingType::Sampler(SamplerBindingType::Filtering),
+            },
+            BindGroupLayoutEntry {
+                binding: 6,
+                visibility: all,
+                ty: BindingType::StorageTexture {
+                    access: StorageTextureAccess::WriteOnly,
+                    format: TextureFormat::Rgba8Unorm,
+                    view_dimension: TextureViewDimension::D2,
+                },
+            },
+            BindGroupLayoutEntry {
+                binding: 7,
+                visibility: all,
+                ty: BindingType::Texture {
+                    sample_type: TextureSampleType::Depth,
+                    view_dimension: TextureViewDimension::D2,
+                },
+            },
+            BindGroupLayoutEntry {
+                binding: 8,
+                visibility: all,
+                ty: BindingType::Sampler(SamplerBindingType::Comparison),
+            },
+        ],
+    });
+    let pl = device.create_pipeline_layout(&PipelineLayoutDescriptor {
+        label: None,
+        bind_group_layouts: &[&bgl],
+    });
+    device
+        .create_compute_pipeline(&ComputePipelineDescriptor {
+            label: Some("coverage_cs"),
+            layout: Some(&pl),
+            module: &module,
+            entry_point: "cs",
+            workgroup_size: [64, 1, 1],
+        })
+        .expect("compute pipeline with every builtin must compile");
+    let targets = [ColorTargetState::opaque(TextureFormat::Rgba8Unorm)];
+    device
+        .create_render_pipeline(&RenderPipelineDescriptor {
+            label: Some("coverage_render"),
+            layout: Some(&pl),
+            vertex: VertexState {
+                module: &module,
+                entry_point: "vs",
+                buffers: &[],
+            },
+            primitive: PrimitiveState::default(),
+            depth_stencil: None,
+            multisample: MultisampleState::default(),
+            fragment: Some(FragmentState {
+                module: &module,
+                entry_point: "fs",
+                targets: &targets,
+            }),
+        })
+        .expect("render pipeline with derivative / sampling builtins must compile");
+}
+
+/// Numeric semantics of builtins whose mapping is non-trivial on at least one backend.
+#[test]
+fn builtin_numeric_semantics() {
+    let Some((device, queue)) = try_request_gpu() else {
+        return;
+    };
+    let wgsl = r#"
+@group(0) @binding(0) var<storage, read_write> out_f: array<f32>;
+@group(0) @binding(1) var<storage, read_write> out_u: array<u32>;
+@group(0) @binding(2) var<storage, read_write> counter: atomic<u32>;
+
+var<workgroup> wg_sum: atomic<u32>;
+
+@compute @workgroup_size(64, 1, 1)
+fn main(@builtin(local_invocation_id) lid: vec3<u32>) {
+    atomicAdd(&wg_sum, 1u);
+    atomicAdd(&counter, 1u);
+    workgroupBarrier();
+    if lid.x != 0u {
+        return;
+    }
+    out_f[0] = round(2.5);
+    out_f[1] = round(3.5);
+    out_f[2] = round(-2.5);
+    out_f[3] = trunc(-1.5);
+    out_f[4] = degrees(3.14159265);
+    out_f[5] = ldexp(1.0, 3i);
+    out_f[6] = fma(2.0, 3.0, 1.0);
+    out_f[7] = saturate(2.0);
+    out_f[8] = smoothstep(0.0, 1.0, 0.5);
+    out_f[9] = select(1.0, 2.0, true);
+    out_f[10] = f32(sign(-3i));
+    out_f[11] = f32(-5i / 2i);
+    out_f[12] = quantizeToF16(1.0001);
+    out_f[13] = unpack4x8unorm(0xff0080ffu).y;
+    out_f[14] = unpack2x16float(0x40003c00u).y;
+    out_f[15] = f32(atomicLoad(&wg_sum));
+    out_f[16] = distance(vec2<f32>(0.0, 0.0), vec2<f32>(3.0, 4.0));
+    out_f[17] = f32(all(vec2<bool>(true, false)));
+    out_f[18] = f32(any(vec2<bool>(true, false)));
+    out_f[19] = determinant(mat2x2<f32>(vec2<f32>(2.0, 0.0), vec2<f32>(0.0, 3.0)));
+    out_f[20] = transpose(mat2x2<f32>(vec2<f32>(1.0, 2.0), vec2<f32>(3.0, 4.0)))[0][1];
+    out_f[21] = f32(7u % 3u);
+    out_f[22] = fract(-0.25);
+    out_f[23] = step(0.5, 0.7);
+    out_f[24] = exp2(3.0);
+    out_f[25] = log2(8.0);
+    out_f[26] = asinh(0.0) + acosh(1.0) + atanh(0.0);
+    out_f[27] = length(cross(vec3<f32>(1.0, 0.0, 0.0), vec3<f32>(0.0, 1.0, 0.0)));
+    out_f[28] = (mat2x2<f32>(vec2<f32>(1.0, 2.0), vec2<f32>(3.0, 4.0)) * vec2<f32>(1.0, 1.0)).y;
+    out_f[29] = (vec2<f32>(1.0, 1.0) * mat2x2<f32>(vec2<f32>(1.0, 2.0), vec2<f32>(3.0, 4.0))).y;
+    out_u[0] = countLeadingZeros(1u);
+    out_u[1] = countLeadingZeros(0u);
+    out_u[2] = countTrailingZeros(8u);
+    out_u[3] = countTrailingZeros(0u);
+    out_u[4] = firstLeadingBit(0u);
+    out_u[5] = firstTrailingBit(8u);
+    out_u[6] = extractBits(0xf0u, 4u, 4u);
+    out_u[7] = insertBits(0u, 0xffu, 4u, 4u);
+    out_u[8] = pack4x8unorm(vec4<f32>(1.0, 0.5, 0.0, 1.0));
+    out_u[9] = pack2x16float(vec2<f32>(1.0, 2.0));
+    out_u[10] = bitcast<u32>(1.0);
+    out_u[11] = 1u << 4u;
+    out_u[12] = 0x80000000u >> 31u;
+    out_u[13] = ~0u;
+    out_u[14] = countOneBits(0xffu);
+    out_u[15] = reverseBits(1u);
+    out_u[16] = firstLeadingBit(0x00010000u);
+    out_u[17] = bitcast<u32>(-1i);
+    out_u[18] = u32(bitcast<i32>(0xfffffffeu) / 2i);
+    out_u[19] = pack4x8snorm(vec4<f32>(1.0, -1.0, 0.0, 0.0));
+}
+"#;
+    let module = device
+        .create_shader_module(&ShaderModuleDescriptor {
+            label: Some("builtin_numeric"),
+            source: ShaderSource::Wgsl(wgsl),
+        })
+        .unwrap();
+    let bgl = device.create_bind_group_layout(&BindGroupLayoutDescriptor {
+        label: None,
+        entries: &[
+            BindGroupLayoutEntry {
+                binding: 0,
+                visibility: ShaderStages::COMPUTE,
+                ty: BindingType::Buffer {
+                    ty: BufferBindingType::Storage { read_only: false },
+                },
+            },
+            BindGroupLayoutEntry {
+                binding: 1,
+                visibility: ShaderStages::COMPUTE,
+                ty: BindingType::Buffer {
+                    ty: BufferBindingType::Storage { read_only: false },
+                },
+            },
+            BindGroupLayoutEntry {
+                binding: 2,
+                visibility: ShaderStages::COMPUTE,
+                ty: BindingType::Buffer {
+                    ty: BufferBindingType::Storage { read_only: false },
+                },
+            },
+        ],
+    });
+    let pl = device.create_pipeline_layout(&PipelineLayoutDescriptor {
+        label: None,
+        bind_group_layouts: &[&bgl],
+    });
+    let pipe = device
+        .create_compute_pipeline(&ComputePipelineDescriptor {
+            label: None,
+            layout: Some(&pl),
+            module: &module,
+            entry_point: "main",
+            workgroup_size: [64, 1, 1],
+        })
+        .unwrap();
+    let mk = |size: u64| {
+        device
+            .create_buffer(&BufferDescriptor {
+                label: None,
+                size,
+                usage: BufferUsages::STORAGE | BufferUsages::COPY_SRC | BufferUsages::COPY_DST,
+                mapped_at_creation: false,
+            })
+            .unwrap()
+    };
+    let out_f = mk(32 * 4);
+    let out_u = mk(20 * 4);
+    let counter = mk(4);
+    queue.write_buffer(&counter, 0, &0u32.to_le_bytes()).unwrap();
+    let rb = device
+        .create_buffer(&BufferDescriptor {
+            label: None,
+            size: 32 * 4 + 20 * 4 + 4,
+            usage: BufferUsages::COPY_DST | BufferUsages::MAP_READ,
+            mapped_at_creation: false,
+        })
+        .unwrap();
+    let bg = device
+        .create_bind_group(&BindGroupDescriptor {
+            label: None,
+            layout: &bgl,
+            entries: &[
+                BindGroupEntry {
+                    binding: 0,
+                    resource: BindingResource::Buffer {
+                        buffer: &out_f,
+                        offset: 0,
+                        size: None,
+                    },
+                },
+                BindGroupEntry {
+                    binding: 1,
+                    resource: BindingResource::Buffer {
+                        buffer: &out_u,
+                        offset: 0,
+                        size: None,
+                    },
+                },
+                BindGroupEntry {
+                    binding: 2,
+                    resource: BindingResource::Buffer {
+                        buffer: &counter,
+                        offset: 0,
+                        size: None,
+                    },
+                },
+            ],
+        })
+        .unwrap();
+    let mut enc = device.create_command_encoder(&CommandEncoderDescriptor::default());
+    {
+        let mut pass = enc.begin_compute_pass();
+        pass.set_pipeline(&pipe);
+        pass.set_bind_group(0, &bg);
+        pass.dispatch_workgroups(1, 1, 1);
+    }
+    enc.copy_buffer_to_buffer(&out_f, 0, &rb, 0, 32 * 4);
+    enc.copy_buffer_to_buffer(&out_u, 0, &rb, 32 * 4, 20 * 4);
+    enc.copy_buffer_to_buffer(&counter, 0, &rb, 32 * 4 + 20 * 4, 4);
+    queue.submit(vec![enc.finish()]).unwrap();
+    let bytes = rb.read_blocking(&device, 0, 32 * 4 + 20 * 4 + 4).unwrap();
+    let f = bytes_to_f32_vec(&bytes[..32 * 4]);
+    let u: Vec<u32> = bytes[32 * 4..32 * 4 + 20 * 4]
+        .chunks(4)
+        .map(|c| u32::from_le_bytes([c[0], c[1], c[2], c[3]]))
+        .collect();
+    let count = u32::from_le_bytes([bytes[208], bytes[209], bytes[210], bytes[211]]);
+
+    let expect_f: [(usize, f32); 30] = [
+        (0, 2.0),
+        (1, 4.0),
+        (2, -2.0),
+        (3, -1.0),
+        (4, 180.0),
+        (5, 8.0),
+        (6, 7.0),
+        (7, 1.0),
+        (8, 0.5),
+        (9, 2.0),
+        (10, -1.0),
+        (11, -2.0),
+        (12, 1.0),
+        (13, 128.0 / 255.0),
+        (14, 2.0),
+        (15, 64.0),
+        (16, 5.0),
+        (17, 0.0),
+        (18, 1.0),
+        (19, 6.0),
+        (20, 3.0),
+        (21, 1.0),
+        (22, 0.75),
+        (23, 1.0),
+        (24, 8.0),
+        (25, 3.0),
+        (26, 0.0),
+        (27, 1.0),
+        (28, 6.0),
+        (29, 7.0),
+    ];
+    for &(i, e) in expect_f.iter() {
+        assert!((f[i] - e).abs() < 1e-3, "out_f[{}] = {} expected {}", i, f[i], e);
+    }
+    let expect_u: [(usize, u32); 20] = [
+        (0, 31),
+        (1, 32),
+        (2, 3),
+        (3, 32),
+        (4, 0xffff_ffff),
+        (5, 3),
+        (6, 0xf),
+        (7, 0xf0),
+        (8, 0xff00_80ff),
+        (9, 0x4000_3c00),
+        (10, 0x3f80_0000),
+        (11, 16),
+        (12, 1),
+        (13, 0xffff_ffff),
+        (14, 8),
+        (15, 0x8000_0000),
+        (16, 16),
+        (17, 0xffff_ffff),
+        (18, 0xffff_ffff),
+        (19, 0x0000_817f),
+    ];
+    for &(i, e) in expect_u.iter() {
+        assert_eq!(u[i], e, "out_u[{}] = {:#x} expected {:#x}", i, u[i], e);
+    }
+    assert_eq!(count, 64, "storage atomicAdd across the workgroup");
 }

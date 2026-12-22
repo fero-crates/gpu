@@ -474,11 +474,33 @@ impl Parser {
         })
     }
 
+    /// Splits a `>>` token into two `>` so nested generics such as `array<vec4<f32>>` close
+    /// correctly (the lexer cannot tell a shift from two closing angle brackets).
+    fn split_shr(&mut self) {
+        if *self.peek() == TokenKind::Shr {
+            let line = self.tokens[self.pos].line;
+            self.tokens[self.pos] = Token {
+                kind: TokenKind::Gt,
+                line,
+            };
+            self.tokens.insert(
+                self.pos + 1,
+                Token {
+                    kind: TokenKind::Gt,
+                    line,
+                },
+            );
+        }
+    }
+
     fn parse_type(&mut self) -> GpuResult<TypeExpr> {
         let name = self.expect_ident()?;
         let mut generics = Vec::new();
         if self.eat(&TokenKind::Lt) {
-            while *self.peek() != TokenKind::Gt && *self.peek() != TokenKind::Eof {
+            while *self.peek() != TokenKind::Gt
+                && *self.peek() != TokenKind::Shr
+                && *self.peek() != TokenKind::Eof
+            {
                 match self.peek().clone() {
                     TokenKind::IntLit(s) => {
                         self.bump();
@@ -493,6 +515,7 @@ impl Parser {
                     break;
                 }
             }
+            self.split_shr();
             self.expect(&TokenKind::Gt, "'>'")?;
         }
         Ok(TypeExpr { name, generics })
@@ -923,6 +946,12 @@ impl Parser {
                 TokenKind::Gt => {
                     depth -= 1;
                     if depth == 0 {
+                        return *self.peek_at(k + 1) == TokenKind::LParen;
+                    }
+                }
+                TokenKind::Shr => {
+                    depth -= 2;
+                    if depth <= 0 {
                         return *self.peek_at(k + 1) == TokenKind::LParen;
                     }
                 }
