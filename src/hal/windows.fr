@@ -132,7 +132,24 @@ impl HalInstance {
         out
     }
 
+    /// `FERO_GPU_BACKEND=vulkan` prefers Vulkan over Direct3D 12 when both are enabled
+    /// (`dx12` is the default); anything else keeps the default order.
+    fn prefer_vulkan() -> bool {
+        match std::env::var("FERO_GPU_BACKEND") {
+            Ok(v) => v.eq_ignore_ascii_case("vulkan") || v.eq_ignore_ascii_case("vk"),
+            Err(_) => false,
+        }
+    }
+
     pub(crate) fn request_adapter(&self, options: &RequestAdapterOptions) -> GpuResult<HalAdapter> {
+        let prefer_vulkan = Self::prefer_vulkan();
+        if prefer_vulkan {
+            if let Some(ref v) = self.vulkan {
+                if let Ok(a) = v.request_adapter(options) {
+                    return Ok(HalAdapter::Vulkan(a));
+                }
+            }
+        }
         if let Some(ref d) = self.dx12 {
             if let Ok(a) = d.request_adapter(options) {
                 return Ok(HalAdapter::Dx12(a));
@@ -149,6 +166,13 @@ impl HalInstance {
     }
 
     pub(crate) fn create_surface(&self, target: SurfaceTarget) -> GpuResult<HalSurface> {
+        if Self::prefer_vulkan() {
+            if let Some(ref v) = self.vulkan {
+                if let Ok(s) = v.create_surface(target) {
+                    return Ok(HalSurface::Vulkan(s));
+                }
+            }
+        }
         if let Some(ref d) = self.dx12 {
             if let Ok(s) = d.create_surface(target) {
                 return Ok(HalSurface::Dx12(s));

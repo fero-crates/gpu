@@ -61,20 +61,25 @@ fero run --example singularity -- --snapshot frame.ppm 180 0
 
 ### Misty Dawn Forest (`forest`)
 
-A 3D scene: a pine forest at daybreak with thick ground fog, a low sun and crepuscular light
-shafts (the Tyndall effect) breaking through the canopy, plus sunlit dust motes drifting in the
-beams. It exercises the 3D side of the API: instanced trunks and alpha-tested foliage cards
-from vertex/index buffers with instance data in storage buffers, a heightfield ground, a sun
-shadow map rendered to an `R32Float` target and read with `textureLoad`, a depth buffer, a
-compute pass for the dust, additive blending, and a per-pixel volumetric fog march that tests
-the shadow map at every step.
+A 3D scene: a beech and oak forest at daybreak with thick ground fog, a low sun and
+crepuscular light shafts (the Tyndall effect) breaking through the canopy, plus sunlit dust
+motes drifting in the beams. It exercises the 3D side of the API: trunks and branches from one
+instanced cylinder that the vertex shader bends and flares into roots, canopies of tens of
+thousands of leaf sprigs and a field of grass blades generated in the vertex shader from
+storage buffers, triangle-strip ferns, a detailed forest path (soil, pebbles, roots, leaves), a
+sun shadow map in an `R32Float` target, a 4x MSAA HDR pass with two colour targets resolved at
+the end of the pass and alpha-to-coverage for the leaf cut-outs, a half-resolution volumetric
+fog pass that marches the shadow map and is upsampled depth-aware in a final composite pass
+(ACES tone mapping), and a compute pass for the dust.
 
 ```sh
 fero run --example forest
 ```
 
-Drag the mouse to look around, `W`/`S`/`A`/`D` to walk, `F` cycles the fog density, `Space`
-pauses time. `fero run --example forest -- --snapshot forest.ppm 60` renders offscreen.
+FPS-style controls: the mouse looks around (the cursor is captured; `Esc` releases it, a click
+captures it again), `W`/`S`/`A`/`D` to walk, `F` cycles the fog density, `Space` pauses
+time. `--no-vsync` shows the uncapped frame rate in the title bar, and
+`fero run --example forest -- --snapshot forest.ppm 60` renders offscreen.
 
 ## Feature Flags
 
@@ -97,6 +102,18 @@ messages are printed to stderr prefixed with `[fero-gpu <backend>]`:
 - **WebGPU**: nothing to enable; the browser reports validation errors in its console.
 
 Validation adds CPU overhead to every call: use it while developing, not in release builds.
+
+On Windows the crate picks Direct3D 12 first and falls back to Vulkan. Set
+`FERO_GPU_BACKEND=vulkan` to try Vulkan first instead, which is handy for checking a shader
+against both backends on one machine:
+
+```sh
+FERO_GPU_BACKEND=vulkan FERO_GPU_DEBUG=1 fero run --example forest
+```
+
+With `FERO_GPU_DEBUG=1` the Vulkan backend also writes every SPIR-V module it creates to the
+system temp directory as `fero_gpu_shader_<n>.spv`, ready for `spirv-val` / `spirv-dis` from
+the Vulkan SDK.
 
 ## License
 

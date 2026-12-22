@@ -526,6 +526,10 @@ struct Params {
 var<workgroup> wg_counter: atomic<u32>;
 var<workgroup> wg_arr: array<f32, 64>;
 
+const STEPS: u32 = 4u;
+const HALF: f32 = 0.5;
+const OFFSET = vec2<f32>(0.25, 0.75);
+
 @compute @workgroup_size(64, 1, 1)
 fn cs(@builtin(global_invocation_id) gid: vec3<u32>, @builtin(local_invocation_id) lid: vec3<u32>) {
     let i = gid.x;
@@ -533,6 +537,16 @@ fn cs(@builtin(global_invocation_id) gid: vec3<u32>, @builtin(local_invocation_i
     let v = p.f.xyz;
     let v2 = p.f.xy;
     var acc = 0.0;
+    // module constants and abstract integer literals (i32 by default, u32 in u32 context)
+    for (var k = 0u; k < STEPS; k = k + 1u) {
+        acc += HALF + OFFSET.x;
+    }
+    for (var j = -1; j <= 1; j = j + 1) {
+        acc += f32(j) * 0.125;
+    }
+    var mixed: u32 = 3;
+    mixed = mixed + 2;
+    acc += f32(max(mixed, 1)) + f32(i * 2 + 1);
     acc += abs(x) + ceil(x) + floor(x) + fract(x) + trunc(x) + round(x) + sign(x) + sqrt(abs(x)) + inverseSqrt(abs(x) + 1.0);
     acc += sin(x) + cos(x) + tan(x) + asin(clamp(x, -1.0, 1.0)) + acos(clamp(x, -1.0, 1.0)) + atan(x) + atan2(x, 2.0);
     acc += sinh(x) + cosh(x) + tanh(x) + asinh(x) + acosh(abs(x) + 1.0) + atanh(clamp(x, -0.5, 0.5));
@@ -681,11 +695,11 @@ fn builtin_coverage_all_backends() {
         (145, "OpMatrixTimesVector"),
         (95, "OpImageFetch"),
         (99, "OpImageWrite"),
-        (104, "OpImageQuerySizeLod"),
+        (103, "OpImageQuerySizeLod"),
         (106, "OpImageQueryLevels"),
         (88, "OpImageSampleExplicitLod"),
         (90, "OpImageSampleDrefExplicitLod"),
-        (149, "OpArrayLength"),
+        (68, "OpArrayLength"),
         (224, "OpControlBarrier"),
         (234, "OpAtomicIAdd"),
         (229, "OpAtomicExchange"),

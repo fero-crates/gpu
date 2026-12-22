@@ -1,24 +1,33 @@
 //! Misty Dawn Forest — a 3D rendering showcase for the `gpu` crate.
 //!
-//! A pine forest at daybreak: thick ground fog, a low sun, and crepuscular light shafts
-//! (the Tyndall effect) breaking through the canopy, with sunlit dust motes drifting in the
-//! beams. Everything is pure WGSL and runs on Direct3D 12, Vulkan and Metal:
+//! A beech and oak forest at daybreak: thick ground fog, a low sun, and crepuscular light
+//! shafts (the Tyndall effect) breaking through the canopy, with sunlit dust motes drifting in
+//! the beams. Everything is pure WGSL and runs on Direct3D 12, Vulkan and Metal:
 //!
-//! - instanced pine trunks (tapered cylinders), foliage cards with procedurally alpha-tested
-//!   leaf masks, and a heightfield ground, all drawn with vertex + index buffers and
-//!   instance data pulled from storage buffers;
-//! - a sun shadow map rendered into an `R32Float` target, sampled with `textureLoad`;
-//! - per-pixel volumetric fog: a ray march from the camera to the surface (or the sky) that
-//!   tests the shadow map at every step and accumulates in-scattered sunlight with a
-//!   Henyey-Greenstein phase function, which is what makes the light shafts;
+//! - trunks and branches from one instanced cylinder mesh that the vertex shader tapers,
+//!   bends and flares into buttress roots, with procedural beech / oak bark and moss;
+//! - canopies of individually oriented leaf sprigs (tens of thousands of instances generated
+//!   in the vertex shader from a cluster buffer), ferns built from arching triangle-strip
+//!   fronds, and a field of grass blades on a camera-anchored grid;
+//! - a forest floor of leaf litter, moss and a trampled path;
+//! - a sun shadow map in an `R32Float` target (leaves alpha-tested), sampled with PCF;
+//! - a 4x MSAA HDR scene pass with two colour targets (`Rgba16Float` colour and `R16Float`
+//!   inverse view distance) resolved at the end of the pass, and alpha-to-coverage for the
+//!   leaf and fern cut-outs;
+//! - volumetric fog at half resolution: a ray march from the camera to the surface (or the
+//!   sky) that tests the shadow map at every step and accumulates in-scattered sunlight with
+//!   a Henyey-Greenstein phase function, which is what makes the light shafts;
+//! - a composite pass that upsamples the fog depth-aware over the HDR scene and applies ACES
+//!   tone mapping;
 //! - a compute pass animating dust motes rendered as additive billboards lit only inside the
-//!   beams;
-//! - a depth buffer, multiple render passes, additive blending and `discard`.
+//!   beams.
 //!
-//! Controls: drag the mouse to look around, `W`/`S` walk, `A`/`D` strafe, `F` cycles the fog
-//! density, `Space` pauses time, `Esc` quits.
+//! Controls (FPS style): the mouse looks around (the cursor is captured; `Esc` releases it,
+//! clicking the window captures it again), `W`/`S` walk, `A`/`D` strafe, `F` cycles the fog
+//! density, `Space` pauses time, `Esc` with the cursor released quits.
 //!
-//! `--snapshot <path.ppm> [frames]` renders offscreen without opening a window.
+//! `--snapshot <path.ppm> [frames]` renders offscreen without opening a window;
+//! `--no-vsync` presents immediately so the title bar shows the uncapped frame rate.
 
 use std::time::Instant;
 
@@ -29,7 +38,7 @@ use gpu::{
     ColorTargetState, ColorWrites, CommandEncoderDescriptor, CompareFunction, CompositeAlphaMode,
     ComputePipelineDescriptor, DepthStencilState, Device, DeviceDescriptor, Extent3d, Face,
     FragmentState, IndexFormat, Instance, LoadOp, MultisampleState, Origin3d,
-    PipelineLayoutDescriptor, PowerPreference, PresentMode, PrimitiveState, Queue,
+    PipelineLayoutDescriptor, PowerPreference, PresentMode, PrimitiveState, PrimitiveTopology, Queue,
     RenderPassColorAttachment, RenderPassDepthStencilAttachment, RenderPassDescriptor,
     RenderPipelineDescriptor, RequestAdapterOptions, ShaderModuleDescriptor, ShaderSource,
     ShaderStages, StencilState, StoreOp, SurfaceConfiguration, SurfaceTarget, TexelCopyBufferInfo,
@@ -40,11 +49,19 @@ use gpu::{
 };
 use window::{ElementState, Event, KeyCode, MouseButton, RawWindowHandle, Window, WindowAttributes};
 
-const SHADOW_SIZE: u32 = 2048;
+const SHADOW_SIZE: u32 = 3072;
 const DUST_COUNT: u32 = 8192;
 const DUST_WORKGROUP: u32 = 64;
-const TREE_COUNT: usize = 760;
-const CLUSTERS_PER_TREE: usize = 6;
+const TREE_COUNT: usize = 420;
+const BRANCHES_PER_TREE: usize = 8;
+const SHRUB_COUNT: usize = 260;
+const FERN_COUNT: usize = 1400;
+/// These four must match the constants of the same name in the shader.
+const LEAVES_PER_CLUSTER: u32 = 64;
+const GRASS_N: u32 = 880;
+const FRONDS: u32 = 9;
+const FROND_SEGS: u32 = 8;
+const MSAA: u32 = 4;
 const GROUND_GRID: usize = 160;
 const GROUND_EXTENT: f32 = 320.0;
 const FOG_LEVELS: [f32; 3] = [0.028, 0.05, 0.014];
@@ -57,23 +74,47 @@ const SCENE_WGSL: &str = r#"
 struct Globals {
     view_proj: mat4x4<f32>,
     light_view_proj: mat4x4<f32>,
-    cam_pos: vec4<f32>,
-    sun_dir: vec4<f32>,
-    sun_color: vec4<f32>,
-    fog_color: vec4<f32>,
-    cam_right: vec4<f32>,
-    cam_up: vec4<f32>,
-    cam_fwd: vec4<f32>,
-    params: vec4<f32>,
+    cam_pos: vec4<f32>,    // xyz, time
+    sun_dir: vec4<f32>,    // xyz, fog density
+    sun_color: vec4<f32>,  // rgb, shadow map size
+    fog_color: vec4<f32>,  // rgb, aspect
+    cam_right: vec4<f32>,  // xyz, tan(fov / 2)
+    cam_up: vec4<f32>,     // xyz, aspect
+    cam_fwd: vec4<f32>,    // xyz, far distance
+    params: vec4<f32>,     // dt, exposure, dust strength, 0
+    screen: vec4<f32>,     // width, height, fog width, fog height
 };
 
 @group(0) @binding(0) var<uniform> g: Globals;
 @group(0) @binding(1) var shadow_tex: texture_2d<f32>;
 @group(0) @binding(2) var<storage, read_write> dust: array<vec4<f32>>;
-@group(0) @binding(3) var<storage, read> trunks: array<vec4<f32>>;
-@group(0) @binding(4) var<storage, read> foliage: array<vec4<f32>>;
+@group(0) @binding(3) var<storage, read> limbs: array<vec4<f32>>;
+@group(0) @binding(4) var<storage, read> clusters: array<vec4<f32>>;
+@group(0) @binding(5) var scene_tex: texture_2d<f32>; // resolved HDR colour
+@group(0) @binding(6) var fog_tex: texture_2d<f32>;   // half-res in-scatter + transmittance
+@group(0) @binding(7) var dist_tex: texture_2d<f32>;  // resolved 1 / view distance
+@group(0) @binding(8) var<storage, read> ferns: array<vec4<f32>>;
 
-// ---- noise -----------------------------------------------------------------
+const PI: f32 = 3.14159265;
+const TAU: f32 = 6.2831853;
+const LEAVES_PER_CLUSTER: u32 = 64u;
+const GRASS_N: u32 = 880u;
+const GRASS_CELL: f32 = 0.062;
+const GRASS_RADIUS: f32 = 27.0;
+const FRONDS: u32 = 9u;
+const FROND_SEGS: u32 = 8u;
+
+// ---- hashing and noise -----------------------------------------------------
+
+fn pcg(v: u32) -> u32 {
+    let s = v * 747796405u + 2891336453u;
+    let w = ((s >> ((s >> 28u) + 4u)) ^ s) * 277803737u;
+    return (w >> 22u) ^ w;
+}
+
+fn rnd(h: u32) -> f32 {
+    return f32(pcg(h) >> 8u) / 16777216.0;
+}
 
 fn hash21(p: vec2<f32>) -> f32 {
     return fract(sin(dot(p, vec2<f32>(127.1, 311.7))) * 43758.5453);
@@ -94,6 +135,52 @@ fn fbm(p: vec2<f32>) -> f32 {
     return 0.5 * vnoise(p) + 0.25 * vnoise(p * 2.03 + vec2<f32>(1.7, 9.2)) + 0.125 * vnoise(p * 4.01 + vec2<f32>(8.3, 2.8));
 }
 
+fn fbm2(p: vec2<f32>) -> f32 {
+    return 0.6 * vnoise(p) + 0.4 * vnoise(p * 2.11 + vec2<f32>(5.2, 1.3));
+}
+
+// Cellular noise: (distance to the nearest jittered feature point, that cell's id,
+// offset from the point to the feature point).
+fn cells4(p: vec2<f32>) -> vec4<f32> {
+    let i = floor(p);
+    let f = fract(p);
+    var best = 8.0;
+    var id = 0.0;
+    var off = vec2<f32>(0.0, 0.0);
+    for (var y = -1; y <= 1; y = y + 1) {
+        for (var x = -1; x <= 1; x = x + 1) {
+            let o = vec2<f32>(f32(x), f32(y));
+            let h = hash21(i + o);
+            let fp = o + vec2<f32>(h, hash21(i + o + vec2<f32>(17.0, 31.0))) - f;
+            let d = dot(fp, fp);
+            if d < best {
+                best = d;
+                id = h;
+                off = fp;
+            }
+        }
+    }
+    return vec4<f32>(sqrt(best), id, off);
+}
+
+fn cells(p: vec2<f32>) -> vec2<f32> {
+    return cells4(p).xy;
+}
+
+// Same heightfield as the CPU-side `ground_height`.
+fn ground_height(x: f32, z: f32) -> f32 {
+    return 1.1 * sin(x * 0.071) * cos(z * 0.053 + 0.4)
+        + 0.55 * sin(x * 0.19 + 1.3) * sin(z * 0.23)
+        + 0.25 * sin(x * 0.61 + z * 0.37);
+}
+
+// Where grass grows (0..1): patchy, thinner on the trampled path along x = 0.
+fn grass_density(p: vec2<f32>) -> f32 {
+    let patches = 0.25 + 0.75 * smoothstep(0.3, 0.55, fbm(p * 0.07 + vec2<f32>(3.0, 11.0)));
+    let path = smoothstep(0.55, 2.2, abs(p.x + 0.35 * sin(p.y * 0.11)));
+    return patches * select(1.0, path, p.y > -10.0);
+}
+
 // ---- shadow map ------------------------------------------------------------
 
 fn shadow_depth(uv: vec2<f32>) -> f32 {
@@ -102,34 +189,67 @@ fn shadow_depth(uv: vec2<f32>) -> f32 {
     return textureLoad(shadow_tex, tc, 0i).x;
 }
 
-// 1 = lit, 0 = in shadow (single tap; used by the volumetric march)
-fn sun_visibility(wp: vec3<f32>) -> f32 {
+fn light_coords(wp: vec3<f32>) -> vec3<f32> {
     let lp = g.light_view_proj * vec4<f32>(wp, 1.0);
     let ndc = lp.xyz / lp.w;
-    let uv = vec2<f32>(ndc.x * 0.5 + 0.5, 0.5 - ndc.y * 0.5);
-    if uv.x < 0.0 || uv.x > 1.0 || uv.y < 0.0 || uv.y > 1.0 {
-        return 1.0;
-    }
-    let d = shadow_depth(uv);
-    return select(0.0, 1.0, ndc.z - 0.0012 <= d);
+    return vec3<f32>(ndc.x * 0.5 + 0.5, 0.5 - ndc.y * 0.5, ndc.z);
 }
 
-// 2x2 percentage-closer filtering for surfaces
-fn sun_visibility_soft(wp: vec3<f32>, bias: f32) -> f32 {
-    let lp = g.light_view_proj * vec4<f32>(wp, 1.0);
-    let ndc = lp.xyz / lp.w;
-    let uv = vec2<f32>(ndc.x * 0.5 + 0.5, 0.5 - ndc.y * 0.5);
-    if uv.x < 0.0 || uv.x > 1.0 || uv.y < 0.0 || uv.y > 1.0 {
+// 1 = lit, 0 = in shadow (single tap; volumetric march, dust, sky openness)
+fn sun_visibility(wp: vec3<f32>) -> f32 {
+    let lc = light_coords(wp);
+    if lc.x < 0.0 || lc.x > 1.0 || lc.y < 0.0 || lc.y > 1.0 {
         return 1.0;
     }
-    let texel = 1.0 / g.sun_color.w;
-    let z = ndc.z - bias;
-    var lit = 0.0;
-    lit += select(0.0, 1.0, z <= shadow_depth(uv + vec2<f32>(-0.5, -0.5) * texel));
-    lit += select(0.0, 1.0, z <= shadow_depth(uv + vec2<f32>(0.5, -0.5) * texel));
-    lit += select(0.0, 1.0, z <= shadow_depth(uv + vec2<f32>(-0.5, 0.5) * texel));
-    lit += select(0.0, 1.0, z <= shadow_depth(uv + vec2<f32>(0.5, 0.5) * texel));
-    return lit * 0.25;
+    return select(0.0, 1.0, lc.z - 0.0012 <= shadow_depth(lc.xy));
+}
+
+fn shadow_texel(c: vec2<i32>) -> f32 {
+    let m = i32(g.sun_color.w) - 1;
+    return textureLoad(shadow_tex, clamp(c, vec2<i32>(0, 0), vec2<i32>(m, m)), 0i).x;
+}
+
+// Depth comparison of the four nearest texels, bilinearly weighted: soft-edged even when
+// a texel covers many screen pixels.
+fn shadow_bilinear(uv: vec2<f32>, z: f32) -> f32 {
+    let tc = uv * g.sun_color.w - vec2<f32>(0.5, 0.5);
+    let i = floor(tc);
+    let f = tc - i;
+    let c = vec2<i32>(i);
+    let s00 = select(0.0, 1.0, z <= shadow_texel(c));
+    let s10 = select(0.0, 1.0, z <= shadow_texel(c + vec2<i32>(1, 0)));
+    let s01 = select(0.0, 1.0, z <= shadow_texel(c + vec2<i32>(0, 1)));
+    let s11 = select(0.0, 1.0, z <= shadow_texel(c + vec2<i32>(1, 1)));
+    return mix(mix(s00, s10, f.x), mix(s01, s11, f.x), f.y);
+}
+
+// Filtered sun visibility: four bilinear taps around the point when `wide`, else one.
+fn sun_visibility_soft(wp: vec3<f32>, bias: f32, wide: bool) -> f32 {
+    let lc = light_coords(wp);
+    if lc.x < 0.0 || lc.x > 1.0 || lc.y < 0.0 || lc.y > 1.0 {
+        return 1.0;
+    }
+    let z = lc.z - bias;
+    if wide {
+        let o = 0.5 / g.sun_color.w;
+        return 0.25 * (shadow_bilinear(lc.xy + vec2<f32>(-o, -o), z)
+            + shadow_bilinear(lc.xy + vec2<f32>(o, -o), z)
+            + shadow_bilinear(lc.xy + vec2<f32>(-o, o), z)
+            + shadow_bilinear(lc.xy + vec2<f32>(o, o), z));
+    }
+    return shadow_bilinear(lc.xy, z);
+}
+
+// How open the canopy is around a point (0 = dense cover, 1 = open sky): the sun shadow
+// map sampled a few metres around it, a cheap stand-in for sky occlusion.
+fn canopy_openness(wp: vec3<f32>) -> f32 {
+    var o = 0.0;
+    o += sun_visibility(wp + vec3<f32>(3.0, 1.0, 0.0));
+    o += sun_visibility(wp + vec3<f32>(-3.0, 1.0, 0.0));
+    o += sun_visibility(wp + vec3<f32>(0.0, 1.0, 3.0));
+    o += sun_visibility(wp + vec3<f32>(0.0, 1.0, -3.0));
+    o += sun_visibility(wp + vec3<f32>(0.0, 6.0, 0.0));
+    return o / 5.0;
 }
 
 // ---- volumetric fog --------------------------------------------------------
@@ -137,13 +257,13 @@ fn sun_visibility_soft(wp: vec3<f32>, bias: f32) -> f32 {
 fn fog_density(p: vec3<f32>) -> f32 {
     let time = g.cam_pos.w;
     let height = max(p.y, 0.0);
-    let wisps = 0.65 + 0.35 * fbm(p.xz * 0.09 + vec2<f32>(time * 0.05, time * 0.02));
-    return g.sun_dir.w * exp(-height * 0.14) * wisps;
+    let wisps = 0.55 + 0.45 * fbm2(p.xz * 0.075 + vec2<f32>(time * 0.045 + p.y * 0.06, time * 0.018));
+    return g.sun_dir.w * exp(-height * 0.15) * wisps;
 }
 
 fn hg_phase(cos_theta: f32, gg: f32) -> f32 {
     let denom = 1.0 + gg * gg - 2.0 * gg * cos_theta;
-    return (1.0 - gg * gg) / (4.0 * 3.14159265 * pow(max(denom, 0.0001), 1.5));
+    return (1.0 - gg * gg) / (4.0 * PI * pow(max(denom, 0.0001), 1.5));
 }
 
 struct FogResult {
@@ -151,20 +271,21 @@ struct FogResult {
     transmittance: f32,
 };
 
+const FOG_STEPS: u32 = 48u;
+
 fn march_fog(start: vec3<f32>, end: vec3<f32>, dither: f32) -> FogResult {
     let delta = end - start;
     let dist = length(delta);
     let dir = delta / max(dist, 0.0001);
-    let steps = 56.0;
-    let dt = dist / steps;
+    let dt = dist / f32(FOG_STEPS);
     let cos_theta = dot(dir, g.sun_dir.xyz);
-    let sun_phase = hg_phase(cos_theta, 0.66) * 4.0 * 3.14159265;
-    let sun = g.sun_color.xyz;
-    let ambient = g.fog_color.xyz * 0.2;
+    let sun_phase = (0.6 * hg_phase(cos_theta, 0.55) + 0.4 * hg_phase(cos_theta, 0.1)) * 4.0 * PI;
+    let sun = g.sun_color.xyz * 0.5;
+    let ambient = g.fog_color.xyz * 0.22;
     var transmittance = 1.0;
     var inscatter = vec3<f32>(0.0, 0.0, 0.0);
     var t = dt * dither;
-    for (var i = 0u; i < 56u; i = i + 1u) {
+    for (var i = 0u; i < FOG_STEPS; i = i + 1u) {
         let p = start + dir * t;
         let density = fog_density(p);
         let sigma = density * dt;
@@ -181,14 +302,78 @@ fn march_fog(start: vec3<f32>, end: vec3<f32>, dither: f32) -> FogResult {
     return out_r;
 }
 
+// ACES filmic curve (Narkowicz fit) with a touch of saturation, then gamma.
 fn tonemap(c: vec3<f32>) -> vec3<f32> {
-    let e = c * g.params.y;
-    let mapped = e / (e + vec3<f32>(1.0, 1.0, 1.0));
-    return pow(mapped, vec3<f32>(1.0 / 2.2, 1.0 / 2.2, 1.0 / 2.2));
+    let x = max(c * g.params.y, vec3<f32>(0.0, 0.0, 0.0));
+    let num = x * (x * 2.51 + vec3<f32>(0.03, 0.03, 0.03));
+    let den = x * (x * 2.43 + vec3<f32>(0.59, 0.59, 0.59)) + vec3<f32>(0.14, 0.14, 0.14);
+    let m = clamp(num / den, vec3<f32>(0.0, 0.0, 0.0), vec3<f32>(1.0, 1.0, 1.0));
+    let luma = dot(m, vec3<f32>(0.2126, 0.7152, 0.0722));
+    let sat = clamp(mix(vec3<f32>(luma, luma, luma), m, 1.12), vec3<f32>(0.0, 0.0, 0.0), vec3<f32>(1.0, 1.0, 1.0));
+    return pow(sat, vec3<f32>(1.0 / 2.2, 1.0 / 2.2, 1.0 / 2.2));
 }
 
 fn screen_dither(pos: vec2<f32>) -> f32 {
     return fract(52.9829189 * fract(dot(pos, vec2<f32>(0.06711056, 0.00583715))));
+}
+
+fn view_ray(ndc: vec2<f32>) -> vec3<f32> {
+    let tan_fov = g.cam_right.w;
+    let aspect = g.cam_up.w;
+    return normalize(g.cam_fwd.xyz + g.cam_right.xyz * (ndc.x * tan_fov * aspect) + g.cam_up.xyz * (ndc.y * tan_fov));
+}
+
+// ---- lighting ----------------------------------------------------------------
+
+struct Surface {
+    albedo: vec3<f32>,
+    normal: vec3<f32>,
+    ao: f32,            // local ambient occlusion
+    openness: f32,      // canopy openness (sky light)
+    translucency: f32,  // light transmitted through thin leaves / blades
+    gloss: f32,         // strength of a soft waxy highlight
+    bias: f32,          // shadow-map depth bias
+    wide_pcf: f32,     // 1 = 3x3 PCF, 0 = 2x2
+};
+
+fn shade(p: vec3<f32>, s: Surface) -> vec3<f32> {
+    let n = s.normal;
+    let l = g.sun_dir.xyz;
+    let v = normalize(g.cam_pos.xyz - p);
+    let lit = sun_visibility_soft(p + n * 0.05, s.bias, s.wide_pcf > 0.5);
+    let sun = g.sun_color.xyz * lit;
+    let ndl = max(dot(n, l), 0.0);
+    // sky light: brighter from above, cut down under dense canopy
+    let sky = g.fog_color.xyz * (0.34 + 0.24 * n.y) * (0.45 + 0.55 * s.openness) * s.ao;
+    // warm-green light bounced from the forest floor
+    let bounce = vec3<f32>(0.07, 0.075, 0.04) * (0.55 - 0.45 * n.y) * s.ao;
+    var c = s.albedo * (sun * ndl + sky + bounce);
+    // thin-surface transmission: diffuse through the leaf plus a forward-scatter glow when
+    // looking towards the sun
+    let back = max(dot(-n, l), 0.0) * 0.45 + pow(max(dot(-v, l), 0.0), 5.0) * 1.4;
+    c += s.albedo * vec3<f32>(1.3, 1.45, 0.55) * sun * (back * s.translucency);
+    // waxy sheen
+    let h = normalize(l + v);
+    let fres = 0.04 + 0.96 * pow(1.0 - max(dot(n, v), 0.0), 5.0);
+    c += sun * (pow(max(dot(n, h), 0.0), 48.0) * s.gloss * (0.25 + fres));
+    return c;
+}
+
+struct SceneTargets {
+    @location(0) color: vec4<f32>,
+    @location(1) inv_dist: vec4<f32>,
+};
+
+fn scene_out(p: vec3<f32>, color: vec3<f32>, alpha: f32) -> SceneTargets {
+    var o: SceneTargets;
+    o.color = vec4<f32>(color, alpha);
+    o.inv_dist = vec4<f32>(1.0 / max(length(p - g.cam_pos.xyz), 0.05), 0.0, 0.0, 0.0);
+    return o;
+}
+
+// Anti-aliased coverage from a signed distance (positive inside), for alpha-to-coverage.
+fn coverage(d: f32) -> f32 {
+    return clamp(d / max(fwidth(d), 0.0001) + 0.5, 0.0, 1.0);
 }
 
 // ---- geometry helpers ------------------------------------------------------
@@ -199,125 +384,664 @@ fn rotate_y(v: vec3<f32>, a: f32) -> vec3<f32> {
     return vec3<f32>(c * v.x + s * v.z, v.y, -s * v.x + c * v.z);
 }
 
-fn leaf_mask(uv: vec2<f32>, seed: f32) -> f32 {
-    let centered = uv * 2.0 - vec2<f32>(1.0, 1.0);
-    let d = length(centered * vec2<f32>(1.0, 1.25));
-    let n = fbm(uv * 6.0 + vec2<f32>(seed * 13.1, seed * 7.7));
-    return n * 1.45 - d * d * 1.1 + 0.12;
+fn rotate_x(v: vec3<f32>, a: f32) -> vec3<f32> {
+    let c = cos(a);
+    let s = sin(a);
+    return vec3<f32>(v.x, c * v.y - s * v.z, s * v.y + c * v.z);
 }
 
-// ---- main scene pass -------------------------------------------------------
+fn wind_at(p: vec3<f32>) -> f32 {
+    let t = g.cam_pos.w;
+    let gust = 0.6 + 0.4 * sin(t * 0.31 + p.x * 0.013 + p.z * 0.017);
+    return gust * (0.65 * sin(t * 1.3 + p.x * 0.21 + p.z * 0.15) + 0.35 * sin(t * 2.9 + p.x * 0.6 - p.z * 0.4));
+}
+
+// Lean of a trunk at relative height t (also mirrored on the CPU for branch bases).
+fn trunk_bend(t: f32, seed: f32) -> vec2<f32> {
+    return vec2<f32>(sin(t * 3.1 + seed * 9.0), cos(t * 2.3 + seed * 5.0)) * (0.35 * t);
+}
+
+struct LimbVertex {
+    @location(0) pos: vec3<f32>,
+    @location(1) normal: vec3<f32>,
+    @location(2) uv: vec2<f32>,
+};
+
+struct LimbPoint {
+    world: vec3<f32>,
+    normal: vec3<f32>,
+    bark_uv: vec2<f32>,   // (around the limb in metres, height above its base in metres)
+};
+
+// Limb instance: a = (base xyz, length), b = (radius, yaw, seed, tilt); tilt 0 = trunk.
+fn limb_point(v: LimbVertex, inst: u32) -> LimbPoint {
+    let a = limbs[inst * 2u];
+    let b = limbs[inst * 2u + 1u];
+    let t = v.pos.y;
+    let trunk = b.w < 0.001;
+    let hy = t * a.w;
+    var r = b.x * select(1.0 - 0.8 * t, 1.0 - 0.45 * t, trunk);
+    if trunk {
+        // buttress roots: lobed flare over the first metre or so
+        let ang = v.uv.x * TAU;
+        let lobes = 0.55 + 0.45 * cos(ang * 5.0 + b.z * 20.0);
+        r *= 1.0 + 1.1 * lobes * exp(-hy * 2.4);
+    }
+    var local = vec3<f32>(v.pos.x * r, hy, v.pos.z * r);
+    var world = a.xyz + rotate_y(rotate_x(local, b.w), b.y);
+    if trunk {
+        let bend = trunk_bend(t, b.z);
+        world += vec3<f32>(bend.x, 0.0, bend.y);
+    } else {
+        // branches arc upwards towards their tips
+        world.y += t * t * a.w * 0.22;
+    }
+    var o: LimbPoint;
+    o.world = world;
+    o.normal = rotate_y(rotate_x(v.normal, b.w), b.y);
+    o.bark_uv = vec2<f32>(v.uv.x * b.x * TAU, hy);
+    return o;
+}
+
+struct LeafPoint {
+    world: vec3<f32>,
+    shade_normal: vec3<f32>,
+    uv: vec2<f32>,
+    seed: f32,
+    tint: f32,
+    ao: f32,
+    openness: f32,
+};
+
+// One leaf sprig of a foliage cluster. Cluster: c0 = (centre, radius), c1 = (seed, tint, ...).
+// Far clusters drop sprigs and enlarge the rest so the canopy keeps its density.
+fn leaf_point(inst: u32, vid: u32) -> LeafPoint {
+    let ci = inst / LEAVES_PER_CLUSTER;
+    let j = inst % LEAVES_PER_CLUSTER;
+    let c0 = clusters[ci * 2u];
+    let c1 = clusters[ci * 2u + 1u];
+    let h = pcg(ci * LEAVES_PER_CLUSTER + j + 12345u);
+    let r1 = rnd(h);
+    let r2 = rnd(h ^ 0x9e3779b9u);
+    let r3 = rnd(h ^ 0x85ebca6bu);
+    let r4 = rnd(h ^ 0xc2b2ae35u);
+    let r5 = rnd(h ^ 0x27d4eb2fu);
+    let r6 = rnd(h ^ 0x165667b1u);
+
+    let cam_d = length(c0.xyz - g.cam_pos.xyz);
+    var size = 0.30 + 0.16 * r5;
+    var keep = true;
+    if cam_d > 90.0 {
+        keep = (j % 4u) == 0u;
+        size *= 1.9;
+    } else if cam_d > 45.0 {
+        keep = (j % 2u) == 0u;
+        size *= 1.4;
+    }
+
+    let z = r1 * 2.0 - 1.0;
+    let phi = r2 * TAU;
+    let rr = sqrt(max(1.0 - z * z, 0.0));
+    let dir = vec3<f32>(rr * cos(phi), z, rr * sin(phi));
+    let shell = 0.4 + 0.6 * sqrt(r3);
+    var offset = dir * (c0.w * shell);
+    offset.y *= 0.68;
+    var centre = c0.xyz + offset;
+    // sway: whole cluster plus a faster flutter per sprig
+    let w = wind_at(c0.xyz);
+    centre += vec3<f32>(1.0, 0.25, 0.5) * (w * 0.05 * c0.w) + dir * (sin(g.cam_pos.w * 4.1 + r4 * 40.0) * 0.02);
+
+    var n0 = normalize(dir + vec3<f32>(0.0, 0.9, 0.0) + (vec3<f32>(r4, r5, r6) - vec3<f32>(0.5, 0.5, 0.5)) * 1.4);
+    let ref_axis = select(vec3<f32>(1.0, 0.0, 0.0), vec3<f32>(0.0, 0.0, 1.0), abs(n0.x) > 0.9);
+    let t0 = normalize(cross(n0, ref_axis));
+    let ang = r6 * TAU;
+    let tx = t0 * cos(ang) + cross(n0, t0) * sin(ang);
+    let ty = cross(n0, tx);
+
+    let corners = array<vec2<f32>, 6>(
+        vec2<f32>(-1.0, -1.0), vec2<f32>(1.0, -1.0), vec2<f32>(1.0, 1.0),
+        vec2<f32>(-1.0, -1.0), vec2<f32>(1.0, 1.0), vec2<f32>(-1.0, 1.0));
+    let cuv = corners[vid % 6u];
+    var o: LeafPoint;
+    o.world = centre + (tx * cuv.x + ty * cuv.y) * select(0.0, size, keep);
+    // two-sided leaves: face the camera, then bend towards the cluster's outward normal so the
+    // canopy shades as a volume instead of as scattered cards
+    let n_face = n0 * select(-1.0, 1.0, dot(n0, g.cam_pos.xyz - centre) >= 0.0);
+    o.shade_normal = normalize(dir * 0.62 + n_face * 0.38);
+    o.uv = cuv;
+    o.seed = fract(c1.x * 7.31 + r4);
+    o.tint = c1.y;
+    o.ao = (0.3 + 0.7 * shell * shell) * (0.7 + 0.3 * (dir.y * 0.5 + 0.5));
+    o.openness = clamp(0.35 + 0.45 * dir.y * shell + 0.2 * shell, 0.0, 1.0);
+    return o;
+}
+
+// A sprig: a short stem carrying five leaves. Returns (signed distance, distance across the
+// leaf relative to its half-width, leaf index).
+fn sprig_shape(uv: vec2<f32>, seed: f32) -> vec3<f32> {
+    var best = 0.03 - abs(uv.x + uv.y * 0.04);
+    if uv.y < -1.0 || uv.y > 0.6 {
+        best = -1.0;
+    }
+    var across_rel = 1.0;
+    var leaf_id = 0.0;
+    for (var k = 0u; k < 5u; k = k + 1u) {
+        let fk = f32(k);
+        var side = select(-1.0, 1.0, (k % 2u) == 0u);
+        if k == 4u {
+            side = 0.0;
+        }
+        let origin = vec2<f32>(0.0, -0.78 + fk * 0.33);
+        let ang = side * (0.95 - fk * 0.1 + (seed - 0.5) * 0.3);
+        let d = vec2<f32>(sin(ang), cos(ang));
+        let perp = vec2<f32>(d.y, -d.x);
+        let q = uv - origin;
+        let len = select(0.66 - fk * 0.05, 0.5, k == 4u);
+        let x = dot(q, d) / len;
+        let w = 0.27 * 2.0 * sqrt(max(x * (1.0 - x), 0.0)) * (1.0 - 0.35 * x);
+        let ac = dot(q, perp);
+        let sd = w - abs(ac);
+        if sd > best {
+            best = sd;
+            across_rel = abs(ac) / max(w, 0.001);
+            leaf_id = fk;
+        }
+    }
+    return vec3<f32>(best, across_rel, leaf_id);
+}
+
+// ---- forest path -------------------------------------------------------------
+
+// Distance across the path from its centre line (the path wiggles gently along z).
+fn path_across(p: vec2<f32>) -> f32 {
+    return p.x + 0.35 * sin(p.y * 0.11);
+}
+
+// One fallen leaf per cell of a cellular pattern (when the cell id passes `threshold`):
+// a pointed oval with a midrib. Returns (colour, coverage).
+fn path_leaf(q_in: vec2<f32>, threshold: f32) -> vec4<f32> {
+    let lc = cells4(q_in);
+    if lc.y <= threshold {
+        return vec4<f32>(0.0, 0.0, 0.0, 0.0);
+    }
+    let ang = lc.y * 40.0;
+    let dir = vec2<f32>(cos(ang), sin(ang));
+    let q = vec2<f32>(dot(lc.zw, dir), dot(lc.zw, vec2<f32>(-dir.y, dir.x)));
+    let len = 0.3 + 0.16 * fract(lc.y * 31.0);
+    let x = clamp(q.x / len, -1.0, 1.0);
+    // widest behind the middle, tapering to a point at the tip
+    let w = 0.36 * len * sqrt(max(1.0 - x * x, 0.0)) * (1.0 - 0.35 * x);
+    let leaf = select(0.0, 1.0, abs(q.x) < len) * smoothstep(0.0, 0.012, w - abs(q.y));
+    let tint = fract(lc.y * 57.0);
+    var col = mix(vec3<f32>(0.22, 0.13, 0.065), vec3<f32>(0.4, 0.29, 0.15), tint);
+    col = mix(col, vec3<f32>(0.1, 0.075, 0.05), step(0.7, fract(lc.y * 113.0)));
+    col = mix(col, vec3<f32>(0.3, 0.3, 0.12), step(0.93, fract(lc.y * 71.0)));
+    col *= 0.8 + 0.25 * smoothstep(0.0, 0.01, abs(q.y));
+    col *= 0.85 + 0.3 * vnoise(q_in * 18.0);
+    return vec4<f32>(col, leaf);
+}
+
+struct PathSample {
+    albedo: vec3<f32>,
+    height: f32,   // relief in centimetres
+    gloss: f32,
+    ao: f32,
+};
+
+// Compacted soil with two worn tracks (damp in places), embedded pebbles, roots crossing
+// from the sides, fallen leaves and twigs.
+fn path_sample(p: vec2<f32>) -> PathSample {
+    let across = path_across(p);
+    // soil: broad tone, mottling and grit
+    let tone = fbm(p * 0.55);
+    var albedo = mix(vec3<f32>(0.14, 0.1, 0.066), vec3<f32>(0.25, 0.19, 0.125), tone);
+    albedo *= 0.75 + 0.45 * vnoise(p * 6.5);
+    albedo = mix(albedo, vec3<f32>(0.075, 0.055, 0.04), 0.6 * smoothstep(0.55, 0.8, fbm(p * 1.7 + vec2<f32>(4.0, 8.0))));
+    let grit = hash21(floor(p * 110.0));
+    albedo *= 0.86 + 0.28 * grit;
+    var h = 0.6 * vnoise(p * 2.7) + 0.35 * vnoise(p * 13.0) + 0.12 * grit;
+    var gloss = 0.0;
+    var ao = 1.0;
+
+    // two worn tracks, darker and lower, holding damp patches
+    let tk = (abs(across) - 0.36) / 0.17;
+    let track = exp(-tk * tk);
+    h -= 0.7 * track;
+    albedo *= 1.0 - 0.15 * track;
+    let damp = smoothstep(0.55, 0.72, fbm(p * 0.8 + vec2<f32>(13.0, 3.0))) * track;
+    albedo *= 1.0 - 0.4 * damp;
+    gloss = damp * 0.7;
+
+    // small gravel and crumbs of soil
+    let gc = cells4(p * 26.0);
+    let grain = select(0.0, 1.0, gc.y > 0.7) * smoothstep(0.32, 0.18, gc.x);
+    albedo = mix(albedo, mix(vec3<f32>(0.11, 0.085, 0.06), vec3<f32>(0.3, 0.27, 0.23), fract(gc.y * 17.0)), grain * 0.8);
+    h += grain * 0.25;
+
+    // a few pebbles, irregular and half sunk, with dirt on their lower part
+    let pc = cells4(p * 6.0);
+    let is_stone = select(0.0, 1.0, pc.y > 0.82);
+    let r = 0.1 + 0.22 * fract(pc.y * 13.7);
+    let wobble = 1.0 + 0.45 * (vnoise(p * 30.0 + vec2<f32>(pc.y * 50.0, 0.0)) - 0.5);
+    let pd = pc.x * wobble;
+    let stone = is_stone * smoothstep(r, r * 0.8, pd);
+    let dome = sqrt(max(1.0 - (pd * pd) / (r * r), 0.0));
+    var stone_col = mix(vec3<f32>(0.13, 0.125, 0.115), vec3<f32>(0.24, 0.225, 0.2), fract(pc.y * 7.1))
+        * (0.75 + 0.5 * vnoise(p * 60.0));
+    stone_col = mix(stone_col, albedo, 0.55 * (1.0 - dome));
+    albedo = mix(albedo, stone_col, stone);
+    h += stone * 1.2 * dome;
+    gloss = max(gloss, stone * 0.08);
+    ao *= 1.0 - 0.35 * is_stone * (1.0 - stone) * smoothstep(r * 1.4, r, pd);
+
+    // fallen leaves in two layers of different size, more towards the path edges
+    let edge_bias = 0.3 * smoothstep(0.3, 1.3, abs(across));
+    let l1 = path_leaf(p * 4.0 + vec2<f32>(7.3, 1.1), 0.8 - edge_bias);
+    let l2 = path_leaf(p * 6.5 + vec2<f32>(2.9, 5.4), 0.72 - edge_bias);
+    albedo = mix(albedo, l2.xyz, l2.w * (1.0 - stone));
+    albedo = mix(albedo, l1.xyz, l1.w * (1.0 - stone));
+    h += max(l1.w, l2.w) * 0.35;
+
+    // twigs: thin dark sticks
+    let tc = cells4(p * 1.9 + vec2<f32>(2.0, 9.0));
+    if tc.y < 0.22 {
+        let ang = tc.y * 70.0;
+        let dir = vec2<f32>(cos(ang), sin(ang));
+        let along = dot(tc.zw, dir) * (1.0 / 1.9);
+        let side = dot(tc.zw, vec2<f32>(-dir.y, dir.x)) * (1.0 / 1.9);
+        let half_len = 0.12 + 0.2 * fract(tc.y * 23.0);
+        let thick = 0.006 + 0.006 * fract(tc.y * 91.0);
+        let twig = smoothstep(thick, thick * 0.4, abs(side)) * smoothstep(half_len, half_len - 0.02, abs(along));
+        albedo = mix(albedo, vec3<f32>(0.1, 0.075, 0.05) * (0.8 + 0.4 * vnoise(p * 80.0)), twig);
+        h += twig * 0.6;
+    }
+
+    // roots running in from the sides of the path, every few metres
+    let period = 2.3;
+    let k = floor(p.y / period);
+    let exists = hash21(vec2<f32>(k, 3.7));
+    let ry = p.y + 0.5 * sin(p.x * 1.7 + k * 2.3) + 0.15 * sin(p.x * 5.3 + k);
+    let rd = abs(ry - (k + 0.5) * period);
+    let from_side = select(-1.0, 1.0, exists > 0.5);
+    let reach = smoothstep(-0.9 + exists, 0.6, across * from_side);
+    let rw = 0.095 * reach * select(0.0, 1.0, exists > 0.2 && exists < 0.9);
+    let root = smoothstep(rw, rw * 0.55, rd);
+    let root_col = mix(vec3<f32>(0.16, 0.12, 0.085), vec3<f32>(0.27, 0.23, 0.18), vnoise(vec2<f32>(p.x * 9.0, ry * 30.0)));
+    albedo = mix(albedo, root_col, root);
+    h += root * 2.0 * sqrt(max(1.0 - (rd * rd) / max(rw * rw, 0.00001), 0.0));
+    ao *= 1.0 - 0.35 * smoothstep(rw * 2.2, rw, rd) * (1.0 - root) * select(0.0, 1.0, rw > 0.0);
+
+    var o: PathSample;
+    o.albedo = albedo;
+    o.height = h;
+    o.gloss = gloss;
+    o.ao = ao;
+    return o;
+}
+
+// ---- scene pass: ground ----------------------------------------------------
 
 struct GroundVertex {
     @location(0) pos: vec3<f32>,
     @location(1) normal: vec3<f32>,
 };
 
-struct TrunkVertex {
-    @location(0) pos: vec3<f32>,
-    @location(1) normal: vec3<f32>,
-    @location(2) uv: vec2<f32>,
-};
-
-struct CardVertex {
-    @location(0) pos: vec3<f32>,
-    @location(1) uv: vec2<f32>,
-};
-
-struct SceneOut {
+struct GroundOut {
     @builtin(position) clip: vec4<f32>,
     @location(0) world: vec3<f32>,
     @location(1) normal: vec3<f32>,
-    @location(2) uv: vec2<f32>,
-    @location(3) extra: vec4<f32>,
+    @location(2) openness: f32,
 };
 
 @vertex
-fn vs_ground(v: GroundVertex) -> SceneOut {
-    var o: SceneOut;
+fn vs_ground(v: GroundVertex) -> GroundOut {
+    var o: GroundOut;
     o.clip = g.view_proj * vec4<f32>(v.pos, 1.0);
     o.world = v.pos;
     o.normal = v.normal;
-    o.uv = v.pos.xz * 0.5;
-    o.extra = vec4<f32>(0.0, 0.0, 0.0, 0.0);
-    return o;
-}
-
-@vertex
-fn vs_trunk(v: TrunkVertex, @builtin(instance_index) inst: u32) -> SceneOut {
-    let a = trunks[inst * 2u];
-    let b = trunks[inst * 2u + 1u];
-    let height = a.w;
-    let radius = b.x;
-    let rot = b.y;
-    let local = vec3<f32>(v.pos.x * radius, v.pos.y * height, v.pos.z * radius);
-    let world = a.xyz + rotate_y(local, rot);
-    var o: SceneOut;
-    o.clip = g.view_proj * vec4<f32>(world, 1.0);
-    o.world = world;
-    o.normal = rotate_y(v.normal, rot);
-    o.uv = vec2<f32>(v.uv.x * 4.0, v.uv.y * height * 0.5);
-    o.extra = vec4<f32>(1.0, b.z, 0.0, 0.0);
-    return o;
-}
-
-@vertex
-fn vs_foliage(v: CardVertex, @builtin(instance_index) inst: u32) -> SceneOut {
-    let a = foliage[inst * 2u];
-    let b = foliage[inst * 2u + 1u];
-    let size = a.w;
-    let local = vec3<f32>(v.pos.x * size * 1.7, v.pos.y * size, v.pos.z * size * 1.7);
-    let world = a.xyz + rotate_y(local, b.x * 6.2831);
-    var o: SceneOut;
-    o.clip = g.view_proj * vec4<f32>(world, 1.0);
-    o.world = world;
-    o.normal = normalize(vec3<f32>(local.x, 0.6 * size, local.z));
-    o.uv = v.uv;
-    o.extra = vec4<f32>(2.0, b.x, b.y, 0.0);
+    o.openness = canopy_openness(v.pos);
     return o;
 }
 
 @fragment
-fn fs_scene(f: SceneOut) -> @location(0) vec4<f32> {
-    let kind = f.extra.x;
-    let seed = f.extra.y;
-    var albedo = vec3<f32>(0.0, 0.0, 0.0);
-    var normal = normalize(f.normal);
-    var translucency = 0.0;
-    if kind < 0.5 {
-        // ground: mossy grass with patches
-        let patch = fbm(f.world.xz * 0.35);
-        albedo = mix(vec3<f32>(0.09, 0.14, 0.05), vec3<f32>(0.22, 0.25, 0.09), patch);
-    } else if kind < 1.5 {
-        // bark: vertical fibers
-        let fiber = fbm(vec2<f32>(f.uv.x * 7.0 + seed, f.uv.y * 1.2));
-        albedo = mix(vec3<f32>(0.10, 0.07, 0.05), vec3<f32>(0.22, 0.16, 0.11), fiber);
-    } else {
-        let mask = leaf_mask(f.uv, seed);
-        if mask < 0.3 {
-            discard;
+fn fs_ground(f: GroundOut) -> SceneTargets {
+    let p = f.world.xz;
+    let dist = length(f.world - g.cam_pos.xyz);
+    // leaf litter: individual fallen leaves from a cellular pattern
+    let c1 = cells(p * 4.2);
+    let c2 = cells(p * 9.5 + vec2<f32>(3.7, 1.9));
+    let litter_tone = mix(vec3<f32>(0.11, 0.065, 0.035), vec3<f32>(0.25, 0.15, 0.07), c1.y);
+    var litter = litter_tone * (0.75 + 0.5 * smoothstep(0.0, 0.5, c1.x));
+    litter = mix(litter, vec3<f32>(0.19, 0.12, 0.06) * (0.7 + 0.6 * c2.y), 0.35);
+    litter *= 0.8 + 0.4 * vnoise(p * 23.0);
+    // moss carpets
+    let moss_mask = smoothstep(0.48, 0.68, fbm(p * 0.19 + vec2<f32>(7.0, 2.0)));
+    let moss = vec3<f32>(0.055, 0.10, 0.03) * (0.7 + 0.6 * vnoise(p * 11.0));
+    var albedo = mix(litter, moss, moss_mask * 0.85);
+    // the trampled path (edges broken up by noise)
+    let edge = 0.2 * (vnoise(p * 2.2) - 0.5);
+    let path = (1.0 - smoothstep(0.55, 1.6, abs(path_across(p)) + edge)) * select(0.0, 1.0, p.y > -10.0);
+    // under the grass the ground reads dark green; beyond the grass radius it takes the
+    // blades' average colour so the far field matches
+    let dens = grass_density(p);
+    let under = vec3<f32>(0.045, 0.065, 0.025);
+    let far_grass = vec3<f32>(0.075, 0.105, 0.035);
+    albedo = mix(albedo, mix(under, far_grass, smoothstep(GRASS_RADIUS - 12.0, GRASS_RADIUS, dist)), dens * 0.9);
+
+    // small-scale relief from the litter cells
+    let e = 0.03;
+    let hx = cells((p + vec2<f32>(e, 0.0)) * 4.2).x - c1.x;
+    let hz = cells((p + vec2<f32>(0.0, e)) * 4.2).x - c1.x;
+    let fade = 1.0 - smoothstep(10.0, 40.0, dist);
+    var n = normalize(f.normal + vec3<f32>(-hx, 0.0, -hz) * (fade * 2.5));
+    var ao = 0.75 + 0.25 * smoothstep(0.05, 0.4, c1.x);
+    var gloss = 0.05 * moss_mask;
+
+    if path > 0.001 {
+        let ps = path_sample(p);
+        var pn = f.normal;
+        let pfade = 1.0 - smoothstep(6.0, 30.0, dist);
+        if pfade > 0.0 {
+            // relief normal from finite differences of the height field (cm -> m)
+            let pe = 0.008;
+            let hpx = path_sample(p + vec2<f32>(pe, 0.0)).height;
+            let hpz = path_sample(p + vec2<f32>(0.0, pe)).height;
+            let slope = vec2<f32>(hpx - ps.height, hpz - ps.height) * (0.01 / pe) * pfade;
+            pn = normalize(f.normal + vec3<f32>(-slope.x, 0.0, -slope.y));
         }
-        let tint = f.extra.z;
-        let leaf = fbm(f.uv * 14.0 + seed);
-        albedo = mix(vec3<f32>(0.05, 0.11, 0.04), vec3<f32>(0.11, 0.19, 0.06), leaf) * (0.8 + 0.4 * tint);
-        translucency = 0.45;
-        normal = normalize(normal + vec3<f32>(0.0, 0.5, 0.0));
+        albedo = mix(albedo, ps.albedo, path);
+        n = normalize(mix(n, pn, path));
+        ao = mix(ao, ps.ao, path);
+        gloss = mix(gloss, ps.gloss, path);
     }
 
-    let to_sun = g.sun_dir.xyz;
-    let bias = select(0.0018, 0.0035, kind > 1.5);
-    let lit = sun_visibility_soft(f.world + normal * 0.08, bias);
-    let n_dot_l = max(dot(normal, to_sun), 0.0);
-    let back = max(dot(-normal, to_sun), 0.0) * translucency;
-    let sun = g.sun_color.xyz * lit * (n_dot_l + back);
-    let sky_amb = g.fog_color.xyz * (0.16 + 0.14 * max(normal.y, 0.0));
-    var color = albedo * (sun + sky_amb);
+    var s: Surface;
+    s.albedo = albedo;
+    s.normal = n;
+    s.ao = ao;
+    s.openness = f.openness;
+    s.translucency = 0.0;
+    s.gloss = gloss;
+    s.bias = 0.0018;
+    s.wide_pcf = 1.0;
+    return scene_out(f.world, shade(f.world, s), 1.0);
+}
 
-    // volumetric fog between the camera and this surface
-    let dither = screen_dither(f.clip.xy);
-    let fog = march_fog(g.cam_pos.xyz, f.world, dither);
-    color = color * fog.transmittance + fog.inscatter;
-    return vec4<f32>(tonemap(color), 1.0);
+// ---- scene pass: trunks and branches ---------------------------------------
+
+struct LimbOut {
+    @builtin(position) clip: vec4<f32>,
+    @location(0) world: vec3<f32>,
+    @location(1) normal: vec3<f32>,
+    @location(2) bark_uv: vec2<f32>,
+    @location(3) info: vec4<f32>, // seed, is_branch, openness, length
+};
+
+@vertex
+fn vs_limb(v: LimbVertex, @builtin(instance_index) inst: u32) -> LimbOut {
+    let lp = limb_point(v, inst);
+    let b = limbs[inst * 2u + 1u];
+    var o: LimbOut;
+    o.clip = g.view_proj * vec4<f32>(lp.world, 1.0);
+    o.world = lp.world;
+    o.normal = lp.normal;
+    o.bark_uv = lp.bark_uv;
+    o.info = vec4<f32>(b.z, select(0.0, 1.0, b.w > 0.001), canopy_openness(lp.world), limbs[inst * 2u].w);
+    return o;
+}
+
+@fragment
+fn fs_bark(f: LimbOut) -> SceneTargets {
+    let seed = f.info.x;
+    let uvm = f.bark_uv + vec2<f32>(seed * 37.0, seed * 11.0);
+    let height = f.bark_uv.y;
+    let dist = length(f.world - g.cam_pos.xyz);
+    let detail = 1.0 - smoothstep(15.0, 60.0, dist);
+    var albedo: vec3<f32>;
+    var bump: f32;
+    if seed < 0.6 {
+        // beech: smooth grey bark, faint horizontal rings, lichen patches
+        let tone = 0.85 + 0.3 * fbm(uvm * vec2<f32>(1.6, 0.5));
+        albedo = vec3<f32>(0.30, 0.29, 0.265) * tone;
+        let rings = smoothstep(0.82, 0.95, vnoise(vec2<f32>(uvm.x * 0.8, uvm.y * 9.0)));
+        albedo *= 1.0 - 0.25 * rings;
+        let lichen = smoothstep(0.55, 0.72, fbm(uvm * 1.4 + vec2<f32>(5.0, 1.0)));
+        albedo = mix(albedo, vec3<f32>(0.34, 0.37, 0.27), lichen * 0.7);
+        bump = rings * 0.3 + vnoise(uvm * 14.0) * 0.15;
+    } else {
+        // oak: deep vertical fissures between flat ridges
+        let ridge = fbm(vec2<f32>(uvm.x * 3.2, uvm.y * 0.45));
+        let crack = 1.0 - smoothstep(0.03, 0.14, abs(vnoise(vec2<f32>(uvm.x * 7.0, uvm.y * 0.8)) - 0.5));
+        albedo = mix(vec3<f32>(0.15, 0.115, 0.085), vec3<f32>(0.24, 0.2, 0.16), ridge) * (1.0 - 0.6 * crack);
+        bump = ridge - crack * 0.8;
+    }
+    // moss creeping up the base and the shaded side
+    let moss_amt = smoothstep(2.6, 0.2, height) * (0.5 + 0.5 * fbm(uvm * 2.0)) + smoothstep(0.2, -0.6, dot(f.normal, g.sun_dir.xyz)) * 0.35 * fbm(uvm * 0.9);
+    albedo = mix(albedo, vec3<f32>(0.06, 0.12, 0.035) * (0.8 + 0.4 * vnoise(uvm * 18.0)), clamp(moss_amt, 0.0, 0.9) * (1.0 - f.info.y * 0.5));
+
+    // bump from the bark pattern, around and along the limb
+    let tangent = normalize(cross(vec3<f32>(0.0, 1.0, 0.0), f.normal) + vec3<f32>(0.0001, 0.0, 0.0));
+    let dx = dpdx(bump);
+    let dy = dpdy(bump);
+    let grad = vec2<f32>(dx, dy) * (2.0 * detail);
+    let n = normalize(f.normal + tangent * grad.x * 2.0 + vec3<f32>(0.0, 1.0, 0.0) * grad.y);
+
+    var s: Surface;
+    s.albedo = albedo;
+    s.normal = n;
+    s.ao = (0.55 + 0.45 * smoothstep(0.0, 2.5, height)) * select(1.0, 0.7, f.info.y > 0.5);
+    s.openness = f.info.z;
+    s.translucency = 0.0;
+    s.gloss = 0.03;
+    s.bias = 0.0022;
+    s.wide_pcf = 1.0;
+    return scene_out(f.world, shade(f.world, s), 1.0);
+}
+
+// ---- scene pass: leaves ----------------------------------------------------
+
+struct LeafOut {
+    @builtin(position) clip: vec4<f32>,
+    @location(0) world: vec3<f32>,
+    @location(1) normal: vec3<f32>,
+    @location(2) uv: vec2<f32>,
+    @location(3) info: vec4<f32>, // seed, tint, ao, openness
+};
+
+@vertex
+fn vs_leaf(@builtin(vertex_index) vid: u32, @builtin(instance_index) inst: u32) -> LeafOut {
+    let lp = leaf_point(inst, vid);
+    var o: LeafOut;
+    o.clip = g.view_proj * vec4<f32>(lp.world, 1.0);
+    o.world = lp.world;
+    o.normal = lp.shade_normal;
+    o.uv = lp.uv;
+    o.info = vec4<f32>(lp.seed, lp.tint, lp.ao, lp.openness);
+    return o;
+}
+
+@fragment
+fn fs_leaf(f: LeafOut) -> SceneTargets {
+    let shape = sprig_shape(f.uv, f.info.x);
+    let alpha = coverage(shape.x);
+    if alpha < 0.01 {
+        discard;
+    }
+    let leaf_var = hash21(vec2<f32>(f.info.x * 91.0, shape.z));
+    var albedo = mix(vec3<f32>(0.04, 0.085, 0.02), vec3<f32>(0.11, 0.17, 0.035), leaf_var);
+    // some trees are a fresher, yellower green
+    albedo = mix(albedo, vec3<f32>(0.16, 0.2, 0.04), f.info.y * 0.6);
+    // lighter midrib, darker towards the edges
+    albedo *= mix(1.2, 0.85, smoothstep(0.0, 0.9, shape.y));
+
+    var s: Surface;
+    s.albedo = albedo;
+    s.normal = normalize(f.normal);
+    s.ao = f.info.z;
+    s.openness = f.info.w;
+    s.translucency = 0.55;
+    s.gloss = 0.22;
+    s.bias = 0.004;
+    s.wide_pcf = 0.0;
+    return scene_out(f.world, shade(f.world, s), alpha);
+}
+
+// ---- scene pass: grass -----------------------------------------------------
+
+struct BladeOut {
+    @builtin(position) clip: vec4<f32>,
+    @location(0) world: vec3<f32>,
+    @location(1) normal: vec3<f32>,
+    @location(2) info: vec4<f32>, // height param t, seed, dry, openness
+};
+
+// Grass blades on a world-anchored grid around the camera, one triangle strip each.
+@vertex
+fn vs_grass(@builtin(vertex_index) vid: u32, @builtin(instance_index) inst: u32) -> BladeOut {
+    let half_n = i32(GRASS_N / 2u);
+    let base_cell = vec2<i32>(floor(g.cam_pos.xz / GRASS_CELL));
+    let cell = base_cell + vec2<i32>(i32(inst % GRASS_N) - half_n, i32(inst / GRASS_N) - half_n);
+    let h = pcg((u32(cell.x) * 73856093u) ^ (u32(cell.y) * 19349663u));
+    let r1 = rnd(h);
+    let r2 = rnd(h ^ 0x9e3779b9u);
+    let r3 = rnd(h ^ 0x85ebca6bu);
+    let r4 = rnd(h ^ 0xc2b2ae35u);
+    let r5 = rnd(h ^ 0x27d4eb2fu);
+    let r6 = rnd(h ^ 0x165667b1u);
+    let r7 = rnd(h ^ 0x61c88647u);
+
+    let xz = (vec2<f32>(cell) + vec2<f32>(r1, r2)) * GRASS_CELL;
+    let dist = length(xz - g.cam_pos.xz);
+    let dens = grass_density(xz);
+    let alive = select(0.0, 1.0, r3 < dens);
+    let fade = 1.0 - smoothstep(GRASS_RADIUS - 8.0, GRASS_RADIUS, dist);
+    // tufts: blades near a tuft centre grow taller, the rest stay short
+    let tuft = smoothstep(0.25, 0.85, vnoise(xz * 2.3 + vec2<f32>(4.1, 7.7)));
+    let height = (0.12 + 0.36 * r4 * r4 + 0.3 * tuft) * (0.6 + 0.4 * dens) * alive * fade;
+    let width = (0.016 + 0.012 * r1) * (1.0 + dist * 0.045) * alive;
+
+    let yaw = r5 * TAU;
+    let fdir = vec3<f32>(cos(yaw), 0.0, sin(yaw));
+    let right = vec3<f32>(-sin(yaw), 0.0, cos(yaw));
+    let lean = 0.15 + 0.4 * r6;
+    let wind = wind_at(vec3<f32>(xz.x, 0.0, xz.y)) * 0.22 + 0.05;
+    let wind_dir = vec3<f32>(0.94, 0.0, 0.34);
+
+    let level = f32(vid / 2u);
+    let side = f32(vid % 2u) - 0.5;
+    let t = min(level / 3.0, 1.0);
+    let w = width * pow(1.0 - t, 0.6);
+    let up = vec3<f32>(0.0, 1.0, 0.0);
+    let base = vec3<f32>(xz.x, ground_height(xz.x, xz.y), xz.y);
+    let bend = fdir * lean + wind_dir * wind;
+    let world = base + up * (height * t * (1.0 - 0.3 * t * lean)) + bend * (height * t * t) + right * (side * w);
+
+    let tangent = up * (1.0 - 0.6 * t * lean) + bend * (2.0 * t);
+    var n = normalize(cross(right, tangent));
+    n = n * select(-1.0, 1.0, dot(n, g.cam_pos.xyz - world) >= 0.0);
+    var o: BladeOut;
+    o.clip = g.view_proj * vec4<f32>(world, 1.0);
+    o.world = world;
+    o.normal = normalize(mix(up, n, 0.45));
+    o.info = vec4<f32>(t, r7, select(0.0, 1.0, r7 < 0.2), 0.3 + 0.7 * sun_visibility(base + vec3<f32>(1.5, 5.0, 0.0)));
+    return o;
+}
+
+@fragment
+fn fs_grass(f: BladeOut) -> SceneTargets {
+    let t = f.info.x;
+    let tone = 0.75 + 0.5 * f.info.y;
+    var albedo = mix(vec3<f32>(0.03, 0.055, 0.015), vec3<f32>(0.15, 0.21, 0.05) * tone, smoothstep(0.0, 0.7, t));
+    albedo = mix(albedo, vec3<f32>(0.26, 0.21, 0.1) * tone, f.info.z * smoothstep(0.05, 0.5, t));
+    var s: Surface;
+    s.albedo = albedo;
+    s.normal = normalize(f.normal);
+    s.ao = mix(0.25, 1.0, t);
+    s.openness = f.info.w;
+    s.translucency = 0.5 * t;
+    s.gloss = 0.12;
+    s.bias = 0.0025;
+    s.wide_pcf = 0.0;
+    return scene_out(f.world, shade(f.world, s), 1.0);
+}
+
+// ---- scene pass: ferns -----------------------------------------------------
+
+struct FrondOut {
+    @builtin(position) clip: vec4<f32>,
+    @location(0) world: vec3<f32>,
+    @location(1) normal: vec3<f32>,
+    @location(2) uv: vec2<f32>,
+    @location(3) info: vec4<f32>, // seed, openness, 0, 0
+};
+
+// Fern = FRONDS arching fronds, each a triangle strip. Fern: f0 = (pos, size), f1 = (yaw, seed).
+@vertex
+fn vs_fern(@builtin(vertex_index) vid: u32, @builtin(instance_index) inst: u32) -> FrondOut {
+    let fi = inst / FRONDS;
+    let k = inst % FRONDS;
+    let f0 = ferns[fi * 2u];
+    let f1 = ferns[fi * 2u + 1u];
+    let h = pcg(inst * 31u + 7u);
+    let yaw = f1.x + f32(k) * TAU / f32(FRONDS) + (rnd(h) - 0.5) * 0.5;
+    let len = f0.w * (0.75 + 0.45 * rnd(h ^ 0x9e3779b9u));
+    let elev = 0.95 + 0.35 * rnd(h ^ 0x85ebca6bu);
+    let fdir = vec3<f32>(cos(yaw), 0.0, sin(yaw));
+    let right = vec3<f32>(-sin(yaw), -0.12, cos(yaw));
+    let up = vec3<f32>(0.0, 1.0, 0.0);
+
+    let seg = f32(vid / 2u);
+    let side = f32(vid % 2u) * 2.0 - 1.0;
+    let t = seg / f32(FROND_SEGS);
+    let sway = wind_at(f0.xyz) * 0.04 * len * t;
+    let centre = f0.xyz + fdir * (len * t * 0.9) + up * (len * (sin(elev) * t - 0.85 * t * t) + sway);
+    let width = len * 0.28 * pow(sin(PI * min(t * 1.05, 1.0)), 0.6) * (1.0 - 0.35 * t) + 0.01;
+    let world = centre + right * (side * width);
+
+    let tangent = fdir * 0.9 + up * (sin(elev) - 1.7 * t);
+    var n = normalize(cross(tangent, right));
+    if n.y < 0.0 {
+        n = -n;
+    }
+    var o: FrondOut;
+    o.clip = g.view_proj * vec4<f32>(world, 1.0);
+    o.world = world;
+    o.normal = n;
+    o.uv = vec2<f32>(side, t);
+    o.info = vec4<f32>(fract(f1.y + f32(k) * 0.37), canopy_openness(f0.xyz), 0.0, 0.0);
+    return o;
+}
+
+@fragment
+fn fs_fern(f: FrondOut) -> SceneTargets {
+    let ax = abs(f.uv.x);
+    let t = f.uv.y;
+    // pinnae swept towards the tip, lobed edges, shorter near both ends
+    let reach = 1.0 - smoothstep(0.85, 1.0, t);
+    let tt = t * 18.0 - ax * 1.3;
+    let cell = fract(tt) - 0.5;
+    let half_w = 0.4 * (1.0 - ax * ax) * (0.82 + 0.18 * sin(ax * 32.0));
+    let d_pinna = min(half_w - abs(cell), (reach - ax) * 4.0) / 18.0;
+    let d_rachis = 0.05 - ax;
+    let alpha = max(coverage(d_pinna), coverage(d_rachis * 0.06));
+    if alpha < 0.01 {
+        discard;
+    }
+    let seed = f.info.x;
+    var albedo = mix(vec3<f32>(0.05, 0.11, 0.022), vec3<f32>(0.12, 0.2, 0.04), 0.4 + 0.6 * seed) * (0.85 + 0.3 * (1.0 - ax));
+    albedo = mix(albedo, vec3<f32>(0.08, 0.09, 0.03), smoothstep(0.03, 0.0, ax - 0.02));
+    var n = normalize(f.normal);
+    n = n * select(-1.0, 1.0, dot(n, g.cam_pos.xyz - f.world) >= 0.0);
+    var s: Surface;
+    s.albedo = albedo;
+    s.normal = normalize(n + vec3<f32>(0.0, 0.3, 0.0));
+    s.ao = 0.55 + 0.45 * smoothstep(0.0, 0.6, t);
+    s.openness = f.info.y;
+    s.translucency = 0.5;
+    s.gloss = 0.15;
+    s.bias = 0.003;
+    s.wide_pcf = 0.0;
+    return scene_out(f.world, shade(f.world, s), alpha);
 }
 
 // ---- shadow pass -----------------------------------------------------------
@@ -325,88 +1049,134 @@ fn fs_scene(f: SceneOut) -> @location(0) vec4<f32> {
 struct ShadowOut {
     @builtin(position) clip: vec4<f32>,
     @location(0) uv: vec2<f32>,
-    @location(1) extra: vec2<f32>,
+    @location(1) seed: f32,
 };
 
 @vertex
 fn vs_shadow_ground(v: GroundVertex) -> ShadowOut {
     var o: ShadowOut;
     o.clip = g.light_view_proj * vec4<f32>(v.pos, 1.0);
-    o.uv = vec2<f32>(0.5, 0.5);
-    o.extra = vec2<f32>(0.0, 0.0);
+    o.uv = vec2<f32>(0.0, 0.0);
+    o.seed = 0.0;
     return o;
 }
 
 @vertex
-fn vs_shadow_trunk(v: TrunkVertex, @builtin(instance_index) inst: u32) -> ShadowOut {
-    let a = trunks[inst * 2u];
-    let b = trunks[inst * 2u + 1u];
-    let local = vec3<f32>(v.pos.x * b.x, v.pos.y * a.w, v.pos.z * b.x);
-    let world = a.xyz + rotate_y(local, b.y);
+fn vs_shadow_limb(v: LimbVertex, @builtin(instance_index) inst: u32) -> ShadowOut {
+    let lp = limb_point(v, inst);
     var o: ShadowOut;
-    o.clip = g.light_view_proj * vec4<f32>(world, 1.0);
-    o.uv = v.uv;
-    o.extra = vec2<f32>(1.0, b.z);
+    o.clip = g.light_view_proj * vec4<f32>(lp.world, 1.0);
+    o.uv = vec2<f32>(0.0, 0.0);
+    o.seed = 0.0;
     return o;
 }
 
 @vertex
-fn vs_shadow_foliage(v: CardVertex, @builtin(instance_index) inst: u32) -> ShadowOut {
-    let a = foliage[inst * 2u];
-    let b = foliage[inst * 2u + 1u];
-    let size = a.w;
-    let local = vec3<f32>(v.pos.x * size * 1.7, v.pos.y * size, v.pos.z * size * 1.7);
-    let world = a.xyz + rotate_y(local, b.x * 6.2831);
+fn vs_shadow_leaf(@builtin(vertex_index) vid: u32, @builtin(instance_index) inst: u32) -> ShadowOut {
+    let lp = leaf_point(inst, vid);
     var o: ShadowOut;
-    o.clip = g.light_view_proj * vec4<f32>(world, 1.0);
-    o.uv = v.uv;
-    o.extra = vec2<f32>(2.0, b.x);
+    o.clip = g.light_view_proj * vec4<f32>(lp.world, 1.0);
+    o.uv = lp.uv;
+    o.seed = lp.seed;
     return o;
 }
 
 @fragment
 fn fs_shadow(f: ShadowOut) -> @location(0) vec4<f32> {
-    if f.extra.x > 1.5 {
-        if leaf_mask(f.uv, f.extra.y) < 0.3 {
-            discard;
-        }
-    }
-    let depth = f.clip.z;
-    return vec4<f32>(depth, 0.0, 0.0, 1.0);
+    return vec4<f32>(f.clip.z, 0.0, 0.0, 1.0);
 }
 
-// ---- sky -------------------------------------------------------------------
+@fragment
+fn fs_shadow_leaf(f: ShadowOut) -> @location(0) vec4<f32> {
+    if sprig_shape(f.uv, f.seed).x < 0.0 {
+        discard;
+    }
+    return vec4<f32>(f.clip.z, 0.0, 0.0, 1.0);
+}
 
-struct SkyOut {
+// ---- full-screen passes: sky, fog, composite -------------------------------
+
+struct ScreenOut {
     @builtin(position) clip: vec4<f32>,
     @location(0) ndc: vec2<f32>,
 };
 
 @vertex
-fn vs_sky(@builtin(vertex_index) vid: u32) -> SkyOut {
+fn vs_screen(@builtin(vertex_index) vid: u32) -> ScreenOut {
     let pts = array<vec2<f32>, 3>(vec2<f32>(-1.0, -1.0), vec2<f32>(3.0, -1.0), vec2<f32>(-1.0, 3.0));
     let p = pts[vid];
-    var o: SkyOut;
+    var o: ScreenOut;
     o.clip = vec4<f32>(p, 1.0, 1.0);
     o.ndc = p;
     return o;
 }
 
+// Sky, drawn after the scene where nothing else covered the far plane.
 @fragment
-fn fs_sky(f: SkyOut) -> @location(0) vec4<f32> {
-    let tan_fov = g.cam_right.w;
-    let aspect = g.cam_up.w;
-    let dir = normalize(g.cam_fwd.xyz + g.cam_right.xyz * (f.ndc.x * tan_fov * aspect) + g.cam_up.xyz * (f.ndc.y * tan_fov));
+fn fs_sky(f: ScreenOut) -> SceneTargets {
+    let dir = view_ray(f.ndc);
     let up = clamp(dir.y, 0.0, 1.0);
-    var sky = mix(vec3<f32>(0.62, 0.60, 0.56), vec3<f32>(0.30, 0.46, 0.74), pow(up, 0.55));
-    let sun_cos = dot(dir, g.sun_dir.xyz);
-    let glow = pow(max(sun_cos, 0.0), 30.0) * 0.12 + pow(max(sun_cos, 0.0), 400.0) * 1.2;
-    sky += g.sun_color.xyz * glow;
-    let far_dist = select(g.cam_fwd.w, 90.0 / max(dir.y, 0.02), dir.y > 0.0) ;
-    let end = g.cam_pos.xyz + dir * min(far_dist, g.cam_fwd.w);
+    let horizon = vec3<f32>(0.90, 0.74, 0.56);
+    let zenith = vec3<f32>(0.33, 0.50, 0.80);
+    var sky = mix(horizon, zenith, pow(up, 0.6));
+    let sun_cos = max(dot(dir, g.sun_dir.xyz), 0.0);
+    let glow = pow(sun_cos, 6.0) * 0.22 + pow(sun_cos, 160.0) * 1.6 + pow(sun_cos, 3000.0) * 10.0;
+    sky += g.sun_color.xyz * glow * 0.6;
+    let far_dist = min(select(g.cam_fwd.w, 90.0 / max(dir.y, 0.02), dir.y > 0.0), g.cam_fwd.w);
+    var o: SceneTargets;
+    o.color = vec4<f32>(sky, 1.0);
+    o.inv_dist = vec4<f32>(1.0 / far_dist, 0.0, 0.0, 0.0);
+    return o;
+}
+
+fn view_dist(px: vec2<i32>) -> f32 {
+    let max_px = vec2<i32>(i32(g.screen.x) - 1, i32(g.screen.y) - 1);
+    let inv = textureLoad(dist_tex, clamp(px, vec2<i32>(0, 0), max_px), 0i).x;
+    return 1.0 / max(inv, 0.00001);
+}
+
+// Half-resolution volumetric march; each fog texel marches to the distance of the
+// top-left full-resolution pixel it covers.
+@fragment
+fn fs_fog(f: ScreenOut) -> @location(0) vec4<f32> {
+    let dist = min(view_dist(vec2<i32>(f.clip.xy) * 2), g.cam_fwd.w);
+    let dir = view_ray(f.ndc);
     let dither = screen_dither(f.clip.xy);
-    let fog = march_fog(g.cam_pos.xyz, end, dither);
-    let color = sky * fog.transmittance + fog.inscatter;
+    let fog = march_fog(g.cam_pos.xyz, g.cam_pos.xyz + dir * dist, dither);
+    return vec4<f32>(fog.inscatter, fog.transmittance);
+}
+
+fn fog_tap_weight(q: vec2<i32>, spatial: f32, dist: f32) -> f32 {
+    let ref_dist = view_dist(q * 2);
+    let rel = abs(ref_dist - dist) / max(min(ref_dist, dist), 1.0);
+    return spatial / (0.02 + rel * 30.0);
+}
+
+// Depth-aware upsample of the half-res fog (3x3 tent filter, which also smooths the
+// per-pixel march dither), applied over the HDR scene, then tone mapping.
+@fragment
+fn fs_composite(f: ScreenOut) -> @location(0) vec4<f32> {
+    let px = vec2<i32>(f.clip.xy);
+    let scene = textureLoad(scene_tex, px, 0i);
+    let dist = view_dist(px);
+    let fog_max = vec2<i32>(i32(g.screen.z) - 1, i32(g.screen.w) - 1);
+    let fq = f.clip.xy * 0.5 - vec2<f32>(0.5, 0.5);
+    let qc = vec2<i32>(floor(fq + vec2<f32>(0.5, 0.5)));
+    var fog = vec4<f32>(0.0, 0.0, 0.0, 0.0);
+    var wsum = 0.0;
+    for (var j = -1; j <= 1; j = j + 1) {
+        for (var i = -1; i <= 1; i = i + 1) {
+            let q = qc + vec2<i32>(i, j);
+            let d = abs(fq - vec2<f32>(q));
+            let tent = max(1.5 - d.x, 0.0) * max(1.5 - d.y, 0.0);
+            let qq = clamp(q, vec2<i32>(0, 0), fog_max);
+            let w = fog_tap_weight(qq, tent, dist);
+            fog += textureLoad(fog_tex, qq, 0i) * w;
+            wsum += w;
+        }
+    }
+    fog = fog / max(wsum, 0.0001);
+    let color = scene.xyz * fog.w + fog.xyz;
     return vec4<f32>(tonemap(color), 1.0);
 }
 
@@ -469,13 +1239,16 @@ fn vs_dust(@builtin(vertex_index) vid: u32, @builtin(instance_index) inst: u32) 
 }
 
 @fragment
-fn fs_dust(f: DustOut) -> @location(0) vec4<f32> {
+fn fs_dust(f: DustOut) -> SceneTargets {
     let d = length(f.uv);
     if d > 1.0 {
         discard;
     }
     let soft = (1.0 - d) * (1.0 - d);
-    return vec4<f32>(tonemap(f.glow * soft), 1.0);
+    var o: SceneTargets;
+    o.color = vec4<f32>(f.glow * soft, 0.0);
+    o.inv_dist = vec4<f32>(0.0, 0.0, 0.0, 0.0);
+    return o;
 }
 "#;
 
@@ -588,6 +1361,19 @@ fn ground_height(x: f32, z: f32) -> f32 {
         + 0.25 * (x * 0.61 + z * 0.37).sin()
 }
 
+/// Horizontal lean of a trunk at relative height `t` (mirrors `trunk_bend` in the shader).
+fn trunk_bend(t: f32, seed: f32) -> [f32; 2] {
+    [
+        (t * 3.1 + seed * 9.0).sin() * 0.6 * t,
+        (t * 2.3 + seed * 5.0).cos() * 0.6 * t,
+    ]
+}
+
+/// The walkable path the camera follows, kept clear of trunks and undergrowth.
+fn on_path(x: f32, z: f32, half_width: f32) -> bool {
+    x.abs() < half_width && z > -10.0
+}
+
 fn push_f32s(out: &mut Vec<u8>, vals: &[f32]) {
     for v in vals.iter() {
         out.extend_from_slice(&v.to_le_bytes());
@@ -634,20 +1420,20 @@ fn build_ground() -> (Vec<u8>, Vec<u8>, u32) {
     (vb, ib, indices.len() as u32)
 }
 
-/// Unit tapered cylinder (radius 1 at the base, height 1): pos, normal, uv.
-fn build_trunk_mesh() -> (Vec<u8>, Vec<u8>, u32) {
-    let segments = 14usize;
-    let rings = 7usize;
+/// Unit cylinder (radius 1, height 1) shared by trunks and branches: pos, normal, uv. The
+/// shader tapers, flares, bends and orients it per instance. Rings are packed towards the
+/// base where the root flare needs them.
+fn build_limb_mesh() -> (Vec<u8>, Vec<u8>, u32) {
+    let segments = 18usize;
+    let rings = 16usize;
     let mut verts: Vec<f32> = Vec::new();
     for r in 0..rings {
-        let t = r as f32 / (rings - 1) as f32;
-        let radius = 1.0 - 0.72 * t;
+        let t = (r as f32 / (rings - 1) as f32).powf(1.6);
         for s in 0..=segments {
-            let a = s as f32 / segments as f32 * std::f32::consts::TAU;
-            let (sa, ca) = a.sin_cos();
-            // slight taper tilts the normal upward
-            let nrm = v3_normalize([ca, 0.28, sa]);
-            verts.extend_from_slice(&[ca * radius, t, sa * radius, nrm[0], nrm[1], nrm[2], s as f32 / segments as f32, t]);
+            let u = s as f32 / segments as f32;
+            let (sa, ca) = (u * std::f32::consts::TAU).sin_cos();
+            let nrm = v3_normalize([ca, 0.12, sa]);
+            verts.extend_from_slice(&[ca, t, sa, nrm[0], nrm[1], nrm[2], u, t]);
         }
     }
     let mut indices: Vec<u32> = Vec::new();
@@ -668,74 +1454,138 @@ fn build_trunk_mesh() -> (Vec<u8>, Vec<u8>, u32) {
     (vb, ib, indices.len() as u32)
 }
 
-/// Three crossed vertical quads (unit size) with uvs: 18 vertices, no index buffer.
-fn build_card_mesh() -> (Vec<u8>, u32) {
-    let mut verts: Vec<f32> = Vec::new();
-    for k in 0..3 {
-        let a = k as f32 * std::f32::consts::PI / 3.0;
-        let (sa, ca) = a.sin_cos();
-        let corners = [
-            (-1.0f32, -1.0f32, 0.0f32, 1.0f32),
-            (1.0, -1.0, 1.0, 1.0),
-            (1.0, 1.0, 1.0, 0.0),
-            (-1.0, -1.0, 0.0, 1.0),
-            (1.0, 1.0, 1.0, 0.0),
-            (-1.0, 1.0, 0.0, 0.0),
-        ];
-        for &(x, y, u, v) in corners.iter() {
-            verts.extend_from_slice(&[x * ca, y, x * sa, u, v]);
-        }
-    }
-    let mut vb = Vec::new();
-    push_f32s(&mut vb, &verts);
-    (vb, 18)
+/// Instance data for the whole forest, each record 2 x vec4:
+/// - limbs: (base xyz, length), (radius, yaw, seed, tilt) — trunks have tilt 0;
+/// - leaf clusters: (centre xyz, radius), (seed, tint, 0, 0) — LEAVES_PER_CLUSTER sprigs each;
+/// - ferns: (root xyz, frond length), (yaw, seed, 0, 0) — FRONDS fronds each.
+struct ForestData {
+    limbs: Vec<u8>,
+    limb_count: u32,
+    clusters: Vec<u8>,
+    cluster_count: u32,
+    ferns: Vec<u8>,
+    fern_count: u32,
 }
 
-/// Tree placement: trunk instances (2 x vec4 each) and foliage cluster instances (2 x vec4).
-fn build_forest() -> (Vec<u8>, u32, Vec<u8>, u32) {
+fn build_forest() -> ForestData {
     let mut rng = Rng(0x9e3779b97f4a7c15);
-    let mut trunks: Vec<f32> = Vec::new();
+    let mut limbs: Vec<f32> = Vec::new();
     let mut clusters: Vec<f32> = Vec::new();
+    let mut ferns: Vec<f32> = Vec::new();
     let mut placed = 0usize;
     let mut attempts = 0usize;
     while placed < TREE_COUNT && attempts < TREE_COUNT * 20 {
         attempts += 1;
         let x = rng.range(-95.0, 95.0);
         let z = rng.range(-30.0, 175.0);
-        // keep a walkable corridor along the camera path
-        if x.abs() < 2.6 && z > -10.0 {
+        if on_path(x, z, 2.8) {
             continue;
         }
-        let height = rng.range(13.0, 27.0);
-        let radius = rng.range(0.22, 0.42) * (height / 18.0);
+        let height = rng.range(16.0, 30.0);
+        let radius = rng.range(0.2, 0.36) * (height / 18.0);
         let rot = rng.range(0.0, std::f32::consts::TAU);
         let seed = rng.next_f32();
+        let tint = rng.next_f32();
         let base = ground_height(x, z) - 0.3;
-        trunks.extend_from_slice(&[x, base, z, height, radius, rot, seed, 0.0]);
-        for c in 0..CLUSTERS_PER_TREE {
-            let t = 0.36 + 0.64 * (c as f32 + rng.range(0.0, 0.6)) / CLUSTERS_PER_TREE as f32;
-            let y = base + height * t.min(0.99);
-            let size = (1.0 - t) * 4.4 + 1.8;
-            let jitter_x = rng.range(-0.6, 0.6);
-            let jitter_z = rng.range(-0.6, 0.6);
+        limbs.extend_from_slice(&[x, base, z, height, radius, rot, seed, 0.0]);
+        // Branches spiral up the upper half of the trunk (golden-angle spacing), angle
+        // outwards and arc up towards their tips, carrying three leaf clusters each.
+        for b in 0..BRANCHES_PER_TREE {
+            let t = 0.48 + 0.44 * (b as f32 + rng.range(0.0, 0.8)) / BRANCHES_PER_TREE as f32;
+            let yaw = rot + b as f32 * 2.39996 + rng.range(-0.35, 0.35);
+            let tilt = rng.range(0.75, 1.15) * (1.0 - 0.3 * t);
+            let len = (1.0 - t) * 7.5 + 2.5;
+            let br = radius * (0.2 + 0.18 * (1.0 - t));
+            let bend = trunk_bend(t, seed);
+            let bp = [x + bend[0], base + height * t, z + bend[1]];
+            limbs.extend_from_slice(&[bp[0], bp[1], bp[2], len, br, yaw, seed, tilt]);
+            let dir = [yaw.sin() * tilt.sin(), tilt.cos(), yaw.cos() * tilt.sin()];
+            for along in [0.97f32, 0.72, 0.46].iter() {
+                let size = len * 0.2 + rng.range(0.8, 1.3);
+                let mut at = v3_add(bp, v3_scale(dir, len * along));
+                at[1] += along * along * len * 0.22 + size * 0.15;
+                clusters.extend_from_slice(&[
+                    at[0] + rng.range(-0.3, 0.3),
+                    at[1],
+                    at[2] + rng.range(-0.3, 0.3),
+                    size,
+                    rng.next_f32(),
+                    tint,
+                    0.0,
+                    0.0,
+                ]);
+            }
+        }
+        // crown
+        let top = trunk_bend(1.0, seed);
+        for _ in 0..2 {
             clusters.extend_from_slice(&[
-                x + jitter_x,
-                y,
-                z + jitter_z,
-                size,
+                x + top[0] + rng.range(-1.0, 1.0),
+                base + height * rng.range(0.94, 1.0),
+                z + top[1] + rng.range(-1.0, 1.0),
+                rng.range(2.2, 3.0),
                 rng.next_f32(),
-                rng.next_f32(),
+                tint,
                 0.0,
                 0.0,
             ]);
         }
         placed += 1;
     }
-    let mut tb = Vec::new();
-    push_f32s(&mut tb, &trunks);
-    let mut cb = Vec::new();
-    push_f32s(&mut cb, &clusters);
-    (tb, placed as u32, cb, (placed * CLUSTERS_PER_TREE) as u32)
+    // saplings and shrubs: low leaf clusters between the trunks
+    for _ in 0..SHRUB_COUNT {
+        let x = rng.range(-95.0, 95.0);
+        let z = rng.range(-30.0, 175.0);
+        if on_path(x, z, 2.4) || x * x + (z + 2.0) * (z + 2.0) < 60.0 {
+            continue;
+        }
+        let size = rng.range(0.7, 1.5);
+        clusters.extend_from_slice(&[
+            x,
+            ground_height(x, z) + size * 0.7,
+            z,
+            size,
+            rng.next_f32(),
+            rng.next_f32() * 0.6,
+            0.0,
+            0.0,
+        ]);
+    }
+    // ferns grow in loose patches
+    while ferns.len() / 8 < FERN_COUNT {
+        let cx = rng.range(-70.0, 70.0);
+        let cz = rng.range(-20.0, 150.0);
+        let patch = 4 + (rng.next_f32() * 8.0) as usize;
+        for _ in 0..patch {
+            let x = cx + rng.range(-3.5, 3.5);
+            let z = cz + rng.range(-3.5, 3.5);
+            if on_path(x, z, 1.3) {
+                continue;
+            }
+            ferns.extend_from_slice(&[
+                x,
+                ground_height(x, z) - 0.03,
+                z,
+                rng.range(0.6, 1.25),
+                rng.range(0.0, std::f32::consts::TAU),
+                rng.next_f32(),
+                0.0,
+                0.0,
+            ]);
+        }
+    }
+    let mut out = ForestData {
+        limbs: Vec::new(),
+        limb_count: (limbs.len() / 8) as u32,
+        clusters: Vec::new(),
+        cluster_count: (clusters.len() / 8) as u32,
+        ferns: Vec::new(),
+        fern_count: (ferns.len() / 8) as u32,
+    };
+    push_f32s(&mut out.limbs, &limbs);
+    push_f32s(&mut out.clusters, &clusters);
+    push_f32s(&mut out.ferns, &ferns);
+    out
 }
 
 fn build_dust(cam: [f32; 3]) -> Vec<u8> {
@@ -778,42 +1628,52 @@ impl Camera {
 struct Frame {
     time: f32,
     dt: f32,
-    aspect: f32,
+    width: u32,
+    height: u32,
     fog_density: f32,
     dust_strength: f32,
 }
 
 const SUN_DIR: [f32; 3] = [0.40, 0.37, 0.84];
+/// Warm, low dawn sun (HDR radiance) and the cool colour of light scattered by the mist.
+const SUN_COLOR: [f32; 3] = [3.0, 2.45, 1.75];
+const FOG_COLOR: [f32; 3] = [0.58, 0.66, 0.78];
+const EXPOSURE: f32 = 1.0;
 const FOVY: f32 = 62.0 * std::f32::consts::PI / 180.0;
 const FAR: f32 = 420.0;
+/// Radians of camera turn per unit of mouse motion.
+const MOUSE_SENSITIVITY: f32 = 0.0022;
 
 fn pack_globals(cam: &Camera, frame: &Frame) -> Vec<u8> {
     let fwd = cam.forward();
     let right = cam.right();
     let up = v3_cross(right, fwd);
+    let aspect = frame.width as f32 / frame.height as f32;
     let view = look_at(cam.pos, v3_add(cam.pos, fwd), [0.0, 1.0, 0.0]);
-    let proj = perspective(FOVY, frame.aspect, 0.3, FAR);
+    let proj = perspective(FOVY, aspect, 0.1, FAR);
     let view_proj = mat_mul(&proj, &view);
 
     // Sun shadow box centred ahead of the camera
     let sun = v3_normalize(SUN_DIR);
-    let focus = v3_add(cam.pos, v3_scale([fwd[0], 0.0, fwd[2]], 55.0));
+    let focus = v3_add(cam.pos, v3_scale([fwd[0], 0.0, fwd[2]], 40.0));
     let light_eye = v3_add(focus, v3_scale(sun, 160.0));
     let light_view = look_at(light_eye, focus, [0.0, 1.0, 0.0]);
-    let light_proj = ortho(-95.0, 95.0, -95.0, 95.0, 1.0, 360.0);
+    let light_proj = ortho(-72.0, 72.0, -72.0, 72.0, 1.0, 360.0);
     let light_view_proj = mat_mul(&light_proj, &light_view);
 
-    let mut out = Vec::with_capacity(256);
+    let (fog_w, fog_h) = fog_size(frame.width, frame.height);
+    let mut out = Vec::with_capacity(512);
     push_f32s(&mut out, &view_proj);
     push_f32s(&mut out, &light_view_proj);
     push_f32s(&mut out, &[cam.pos[0], cam.pos[1], cam.pos[2], frame.time]);
     push_f32s(&mut out, &[sun[0], sun[1], sun[2], frame.fog_density]);
-    push_f32s(&mut out, &[1.0 * 2.0, 0.76 * 2.0, 0.48 * 2.0, SHADOW_SIZE as f32]);
-    push_f32s(&mut out, &[0.72, 0.70, 0.66, frame.aspect]);
+    push_f32s(&mut out, &[SUN_COLOR[0], SUN_COLOR[1], SUN_COLOR[2], SHADOW_SIZE as f32]);
+    push_f32s(&mut out, &[FOG_COLOR[0], FOG_COLOR[1], FOG_COLOR[2], aspect]);
     push_f32s(&mut out, &[right[0], right[1], right[2], (FOVY * 0.5).tan()]);
-    push_f32s(&mut out, &[up[0], up[1], up[2], frame.aspect]);
+    push_f32s(&mut out, &[up[0], up[1], up[2], aspect]);
     push_f32s(&mut out, &[fwd[0], fwd[1], fwd[2], 380.0]);
-    push_f32s(&mut out, &[frame.dt, 1.05, frame.dust_strength, 0.0]);
+    push_f32s(&mut out, &[frame.dt, EXPOSURE, frame.dust_strength, 0.0]);
+    push_f32s(&mut out, &[frame.width as f32, frame.height as f32, fog_w as f32, fog_h as f32]);
     out
 }
 
@@ -822,49 +1682,143 @@ struct ForestApp {
     ground_vb: gpu::Buffer,
     ground_ib: gpu::Buffer,
     ground_indices: u32,
-    trunk_vb: gpu::Buffer,
-    trunk_ib: gpu::Buffer,
-    trunk_indices: u32,
-    trunk_count: u32,
-    card_vb: gpu::Buffer,
-    card_verts: u32,
+    limb_vb: gpu::Buffer,
+    limb_ib: gpu::Buffer,
+    limb_indices: u32,
+    limb_count: u32,
     cluster_count: u32,
-    _trunk_inst: gpu::Buffer,
-    _cluster_inst: gpu::Buffer,
-    _dust: gpu::Buffer,
+    fern_count: u32,
+    limb_inst: gpu::Buffer,
+    cluster_inst: gpu::Buffer,
+    fern_inst: gpu::Buffer,
+    dust: gpu::Buffer,
     _shadow_tex: Texture,
     shadow_view: TextureView,
     _shadow_depth: Texture,
     shadow_depth_view: TextureView,
     _dummy_tex: Texture,
+    dummy_view: TextureView,
+    bgl: gpu::BindGroupLayout,
     bg_shadow: gpu::BindGroup,
-    bg_main: gpu::BindGroup,
+    bg_scene: gpu::BindGroup,
     shadow_ground: gpu::RenderPipeline,
-    shadow_trunk: gpu::RenderPipeline,
-    shadow_foliage: gpu::RenderPipeline,
+    shadow_limb: gpu::RenderPipeline,
+    shadow_leaf: gpu::RenderPipeline,
     sky: gpu::RenderPipeline,
     ground: gpu::RenderPipeline,
-    trunk: gpu::RenderPipeline,
-    foliage: gpu::RenderPipeline,
+    limb: gpu::RenderPipeline,
+    leaf: gpu::RenderPipeline,
+    grass: gpu::RenderPipeline,
+    fern: gpu::RenderPipeline,
+    fog: gpu::RenderPipeline,
+    composite: gpu::RenderPipeline,
     dust_sim: gpu::ComputePipeline,
     dust_draw: gpu::RenderPipeline,
-    depth: Option<(u32, u32, Texture, TextureView)>,
+    targets: Option<Targets>,
 }
 
-fn create_depth(device: &Device, width: u32, height: u32) -> (Texture, TextureView) {
+/// Size-dependent render targets: the multisampled scene (HDR colour, inverse view distance,
+/// depth), their single-sample resolves, and the half-resolution fog buffer, plus the bind
+/// groups that read them.
+struct Targets {
+    width: u32,
+    height: u32,
+    _depth_ms: Texture,
+    depth_ms_view: TextureView,
+    _color_ms: Texture,
+    color_ms_view: TextureView,
+    _dist_ms: Texture,
+    dist_ms_view: TextureView,
+    _hdr: Texture,
+    hdr_view: TextureView,
+    _dist: Texture,
+    dist_view: TextureView,
+    _fog: Texture,
+    fog_view: TextureView,
+    bg_fog: gpu::BindGroup,
+    bg_composite: gpu::BindGroup,
+}
+
+fn create_target(
+    device: &Device,
+    label: &str,
+    width: u32,
+    height: u32,
+    format: TextureFormat,
+    samples: u32,
+    usage: TextureUsages,
+) -> (Texture, TextureView) {
     let tex = device
         .create_texture(&TextureDescriptor {
-            label: Some("forest_depth"),
+            label: Some(label),
             size: Extent3d::d2(width, height),
             mip_level_count: 1,
-            sample_count: 1,
+            sample_count: samples,
             dimension: TextureDimension::D2,
-            format: TextureFormat::Depth32Float,
-            usage: TextureUsages::RENDER_ATTACHMENT,
+            format,
+            usage,
         })
         .unwrap();
     let view = tex.create_view(&TextureViewDescriptor::default()).unwrap();
     (tex, view)
+}
+
+const HDR_FORMAT: TextureFormat = TextureFormat::Rgba16Float;
+/// Inverse view distance; resolvable on every backend.
+const DIST_FORMAT: TextureFormat = TextureFormat::R16Float;
+
+/// All passes share one layout. Buffers: globals, dust, limbs, leaf clusters, ferns.
+/// Textures: shadow map, resolved HDR scene, fog, resolved inverse distance.
+fn build_bind_group(
+    device: &Device,
+    bgl: &gpu::BindGroupLayout,
+    label: &str,
+    buffers: [&gpu::Buffer; 5],
+    textures: [&TextureView; 4],
+) -> gpu::BindGroup {
+    let buf = |binding: u32, buffer: &gpu::Buffer| BindGroupEntry {
+        binding,
+        resource: BindingResource::Buffer {
+            buffer,
+            offset: 0,
+            size: None,
+        },
+    };
+    let tex = |binding: u32, view: &TextureView| BindGroupEntry {
+        binding,
+        resource: BindingResource::TextureView(view),
+    };
+    device
+        .create_bind_group(&BindGroupDescriptor {
+            label: Some(label),
+            layout: bgl,
+            entries: &[
+                buf(0, buffers[0]),
+                tex(1, textures[0]),
+                buf(2, buffers[1]),
+                buf(3, buffers[2]),
+                buf(4, buffers[3]),
+                tex(5, textures[1]),
+                tex(6, textures[2]),
+                tex(7, textures[3]),
+                buf(8, buffers[4]),
+            ],
+        })
+        .unwrap()
+}
+
+/// Fog is marched at half resolution in each axis.
+fn fog_size(width: u32, height: u32) -> (u32, u32) {
+    ((width + 1) / 2, (height + 1) / 2)
+}
+
+/// Pipeline options that vary between the passes.
+struct PipeOpts {
+    depth: Option<DepthStencilState>,
+    cull: Option<Face>,
+    samples: u32,
+    alpha_to_coverage: bool,
+    strip: bool,
 }
 
 impl ForestApp {
@@ -878,9 +1832,8 @@ impl ForestApp {
 
         // ---- geometry ----------------------------------------------------
         let (ground_vb_bytes, ground_ib_bytes, ground_indices) = build_ground();
-        let (trunk_vb_bytes, trunk_ib_bytes, trunk_indices) = build_trunk_mesh();
-        let (card_vb_bytes, card_verts) = build_card_mesh();
-        let (trunk_inst_bytes, trunk_count, cluster_inst_bytes, cluster_count) = build_forest();
+        let (limb_vb_bytes, limb_ib_bytes, limb_indices) = build_limb_mesh();
+        let forest = build_forest();
 
         let mk_init = |label: &str, bytes: &[u8], usage: BufferUsages| {
             device
@@ -893,11 +1846,11 @@ impl ForestApp {
         };
         let ground_vb = mk_init("ground_vb", &ground_vb_bytes, BufferUsages::VERTEX);
         let ground_ib = mk_init("ground_ib", &ground_ib_bytes, BufferUsages::INDEX);
-        let trunk_vb = mk_init("trunk_vb", &trunk_vb_bytes, BufferUsages::VERTEX);
-        let trunk_ib = mk_init("trunk_ib", &trunk_ib_bytes, BufferUsages::INDEX);
-        let card_vb = mk_init("card_vb", &card_vb_bytes, BufferUsages::VERTEX);
-        let trunk_inst = mk_init("trunk_instances", &trunk_inst_bytes, BufferUsages::STORAGE);
-        let cluster_inst = mk_init("foliage_instances", &cluster_inst_bytes, BufferUsages::STORAGE);
+        let limb_vb = mk_init("limb_vb", &limb_vb_bytes, BufferUsages::VERTEX);
+        let limb_ib = mk_init("limb_ib", &limb_ib_bytes, BufferUsages::INDEX);
+        let limb_inst = mk_init("limb_instances", &forest.limbs, BufferUsages::STORAGE);
+        let cluster_inst = mk_init("leaf_clusters", &forest.clusters, BufferUsages::STORAGE);
+        let fern_inst = mk_init("ferns", &forest.ferns, BufferUsages::STORAGE);
         let dust = mk_init(
             "dust",
             &build_dust(cam.pos),
@@ -906,30 +1859,35 @@ impl ForestApp {
         let globals = device
             .create_buffer(&BufferDescriptor {
                 label: Some("globals"),
-                size: 256,
+                size: 512,
                 usage: BufferUsages::UNIFORM | BufferUsages::COPY_DST,
                 mapped_at_creation: false,
             })
             .unwrap();
 
         // ---- shadow map targets ------------------------------------------
-        let shadow_tex = device
-            .create_texture(&TextureDescriptor {
-                label: Some("shadow_map"),
-                size: Extent3d::d2(SHADOW_SIZE, SHADOW_SIZE),
-                mip_level_count: 1,
-                sample_count: 1,
-                dimension: TextureDimension::D2,
-                format: TextureFormat::R32Float,
-                usage: TextureUsages::RENDER_ATTACHMENT | TextureUsages::TEXTURE_BINDING,
-            })
-            .unwrap();
-        let shadow_view = shadow_tex.create_view(&TextureViewDescriptor::default()).unwrap();
-        let (shadow_depth, shadow_depth_view) = create_depth(device, SHADOW_SIZE, SHADOW_SIZE);
-        // The shadow pass cannot read the texture it renders; bind a tiny stand-in instead.
+        let (shadow_tex, shadow_view) = create_target(
+            device,
+            "shadow_map",
+            SHADOW_SIZE,
+            SHADOW_SIZE,
+            TextureFormat::R32Float,
+            1,
+            TextureUsages::RENDER_ATTACHMENT | TextureUsages::TEXTURE_BINDING,
+        );
+        let (shadow_depth, shadow_depth_view) = create_target(
+            device,
+            "shadow_depth",
+            SHADOW_SIZE,
+            SHADOW_SIZE,
+            TextureFormat::Depth32Float,
+            1,
+            TextureUsages::RENDER_ATTACHMENT,
+        );
+        // A pass cannot read a texture it renders into; bind a tiny stand-in in those slots.
         let dummy_tex = device
             .create_texture(&TextureDescriptor {
-                label: Some("shadow_dummy"),
+                label: Some("dummy_tex"),
                 size: Extent3d::d2(4, 4),
                 mip_level_count: 1,
                 sample_count: 1,
@@ -957,8 +1915,23 @@ impl ForestApp {
             .unwrap();
         let dummy_view = dummy_tex.create_view(&TextureViewDescriptor::default()).unwrap();
 
-        // ---- bind groups -------------------------------------------------
+        // ---- bind group layout -------------------------------------------
         let all = ShaderStages::VERTEX | ShaderStages::FRAGMENT | ShaderStages::COMPUTE;
+        let tex_entry = |binding: u32| BindGroupLayoutEntry {
+            binding,
+            visibility: all,
+            ty: BindingType::Texture {
+                sample_type: TextureSampleType::Float { filterable: false },
+                view_dimension: TextureViewDimension::D2,
+            },
+        };
+        let storage_entry = |binding: u32, read_only: bool| BindGroupLayoutEntry {
+            binding,
+            visibility: all,
+            ty: BindingType::Buffer {
+                ty: BufferBindingType::Storage { read_only },
+            },
+        };
         let bgl = device.create_bind_group_layout(&BindGroupLayoutDescriptor {
             label: Some("forest_bgl"),
             entries: &[
@@ -969,85 +1942,16 @@ impl ForestApp {
                         ty: BufferBindingType::Uniform,
                     },
                 },
-                BindGroupLayoutEntry {
-                    binding: 1,
-                    visibility: all,
-                    ty: BindingType::Texture {
-                        sample_type: TextureSampleType::Float { filterable: false },
-                        view_dimension: TextureViewDimension::D2,
-                    },
-                },
-                BindGroupLayoutEntry {
-                    binding: 2,
-                    visibility: all,
-                    ty: BindingType::Buffer {
-                        ty: BufferBindingType::Storage { read_only: false },
-                    },
-                },
-                BindGroupLayoutEntry {
-                    binding: 3,
-                    visibility: all,
-                    ty: BindingType::Buffer {
-                        ty: BufferBindingType::Storage { read_only: true },
-                    },
-                },
-                BindGroupLayoutEntry {
-                    binding: 4,
-                    visibility: all,
-                    ty: BindingType::Buffer {
-                        ty: BufferBindingType::Storage { read_only: true },
-                    },
-                },
+                tex_entry(1),
+                storage_entry(2, false),
+                storage_entry(3, true),
+                storage_entry(4, true),
+                tex_entry(5),
+                tex_entry(6),
+                tex_entry(7),
+                storage_entry(8, true),
             ],
         });
-        let make_bg = |label: &str, tex_view: &TextureView| {
-            device
-                .create_bind_group(&BindGroupDescriptor {
-                    label: Some(label),
-                    layout: &bgl,
-                    entries: &[
-                        BindGroupEntry {
-                            binding: 0,
-                            resource: BindingResource::Buffer {
-                                buffer: &globals,
-                                offset: 0,
-                                size: None,
-                            },
-                        },
-                        BindGroupEntry {
-                            binding: 1,
-                            resource: BindingResource::TextureView(tex_view),
-                        },
-                        BindGroupEntry {
-                            binding: 2,
-                            resource: BindingResource::Buffer {
-                                buffer: &dust,
-                                offset: 0,
-                                size: None,
-                            },
-                        },
-                        BindGroupEntry {
-                            binding: 3,
-                            resource: BindingResource::Buffer {
-                                buffer: &trunk_inst,
-                                offset: 0,
-                                size: None,
-                            },
-                        },
-                        BindGroupEntry {
-                            binding: 4,
-                            resource: BindingResource::Buffer {
-                                buffer: &cluster_inst,
-                                offset: 0,
-                                size: None,
-                            },
-                        },
-                    ],
-                })
-                .unwrap()
-        };
-        let bg_shadow = make_bg("bg_shadow", &dummy_view);
-        let bg_main = make_bg("bg_main", &shadow_view);
         let layout = device.create_pipeline_layout(&PipelineLayoutDescriptor {
             label: Some("forest_pl"),
             bind_group_layouts: &[&bgl],
@@ -1071,7 +1975,7 @@ impl ForestApp {
             step_mode: VertexStepMode::Vertex,
             attributes: &ground_attrs,
         }];
-        let trunk_attrs = [
+        let limb_attrs = [
             VertexAttribute {
                 format: VertexFormat::Float32x3,
                 offset: 0,
@@ -1088,27 +1992,10 @@ impl ForestApp {
                 shader_location: 2,
             },
         ];
-        let trunk_vbl = [VertexBufferLayout {
+        let limb_vbl = [VertexBufferLayout {
             array_stride: 32,
             step_mode: VertexStepMode::Vertex,
-            attributes: &trunk_attrs,
-        }];
-        let card_attrs = [
-            VertexAttribute {
-                format: VertexFormat::Float32x3,
-                offset: 0,
-                shader_location: 0,
-            },
-            VertexAttribute {
-                format: VertexFormat::Float32x2,
-                offset: 12,
-                shader_location: 1,
-            },
-        ];
-        let card_vbl = [VertexBufferLayout {
-            array_stride: 20,
-            step_mode: VertexStepMode::Vertex,
-            attributes: &card_attrs,
+            attributes: &limb_attrs,
         }];
 
         // ---- pipelines ---------------------------------------------------
@@ -1119,30 +2006,39 @@ impl ForestApp {
             stencil: StencilState::default(),
         };
         let shadow_targets = [ColorTargetState::opaque(TextureFormat::R32Float)];
-        let scene_targets = [ColorTargetState::opaque(target_format)];
-        let additive_targets = [ColorTargetState {
-            format: target_format,
-            blend: Some(BlendState {
-                color: BlendComponent {
-                    src_factor: BlendFactor::One,
-                    dst_factor: BlendFactor::One,
-                    operation: BlendOperation::Add,
-                },
-                alpha: BlendComponent {
-                    src_factor: BlendFactor::One,
-                    dst_factor: BlendFactor::One,
-                    operation: BlendOperation::Add,
-                },
-            }),
-            write_mask: ColorWrites::ALL,
-        }];
+        let scene_targets = [
+            ColorTargetState::opaque(HDR_FORMAT),
+            ColorTargetState::opaque(DIST_FORMAT),
+        ];
+        let additive = BlendComponent {
+            src_factor: BlendFactor::One,
+            dst_factor: BlendFactor::One,
+            operation: BlendOperation::Add,
+        };
+        // dust glows additively into the HDR colour and leaves the distance untouched
+        let dust_targets = [
+            ColorTargetState {
+                format: HDR_FORMAT,
+                blend: Some(BlendState {
+                    color: additive,
+                    alpha: additive,
+                }),
+                write_mask: ColorWrites::ALL,
+            },
+            ColorTargetState {
+                format: DIST_FORMAT,
+                blend: None,
+                write_mask: ColorWrites::NONE,
+            },
+        ];
+        let fog_targets = [ColorTargetState::opaque(HDR_FORMAT)];
+        let final_targets = [ColorTargetState::opaque(target_format)];
         let make_pipeline = |label: &str,
                              vs: &str,
                              fs: &str,
                              buffers: &[VertexBufferLayout],
                              targets: &[ColorTargetState],
-                             depth: Option<DepthStencilState>,
-                             cull: Option<Face>| {
+                             opts: PipeOpts| {
             device
                 .create_render_pipeline(&RenderPipelineDescriptor {
                     label: Some(label),
@@ -1153,11 +2049,20 @@ impl ForestApp {
                         buffers,
                     },
                     primitive: PrimitiveState {
-                        cull_mode: cull,
+                        topology: if opts.strip {
+                            PrimitiveTopology::TriangleStrip
+                        } else {
+                            PrimitiveTopology::TriangleList
+                        },
+                        cull_mode: opts.cull,
                         ..PrimitiveState::default()
                     },
-                    depth_stencil: depth,
-                    multisample: MultisampleState::default(),
+                    depth_stencil: opts.depth,
+                    multisample: MultisampleState {
+                        count: opts.samples,
+                        mask: !0u64,
+                        alpha_to_coverage_enabled: opts.alpha_to_coverage,
+                    },
                     fragment: Some(FragmentState {
                         module: &shader,
                         entry_point: fs,
@@ -1166,77 +2071,107 @@ impl ForestApp {
                 })
                 .unwrap()
         };
+        let shadow_opts = || PipeOpts {
+            depth: Some(depth_state(true, CompareFunction::Less)),
+            cull: None,
+            samples: 1,
+            alpha_to_coverage: false,
+            strip: false,
+        };
+        let scene_opts = |cull: Option<Face>, a2c: bool, strip: bool| PipeOpts {
+            depth: Some(depth_state(true, CompareFunction::Less)),
+            cull,
+            samples: MSAA,
+            alpha_to_coverage: a2c,
+            strip,
+        };
+        let screen_opts = || PipeOpts {
+            depth: None,
+            cull: None,
+            samples: 1,
+            alpha_to_coverage: false,
+            strip: false,
+        };
         let shadow_ground = make_pipeline(
             "shadow_ground",
             "vs_shadow_ground",
             "fs_shadow",
             &ground_vbl,
             &shadow_targets,
-            Some(depth_state(true, CompareFunction::Less)),
-            None,
+            shadow_opts(),
         );
-        let shadow_trunk = make_pipeline(
-            "shadow_trunk",
-            "vs_shadow_trunk",
+        let shadow_limb = make_pipeline(
+            "shadow_limb",
+            "vs_shadow_limb",
             "fs_shadow",
-            &trunk_vbl,
+            &limb_vbl,
             &shadow_targets,
-            Some(depth_state(true, CompareFunction::Less)),
-            None,
+            shadow_opts(),
         );
-        let shadow_foliage = make_pipeline(
-            "shadow_foliage",
-            "vs_shadow_foliage",
-            "fs_shadow",
-            &card_vbl,
-            &shadow_targets,
-            Some(depth_state(true, CompareFunction::Less)),
-            None,
-        );
-        let sky = make_pipeline(
-            "sky",
-            "vs_sky",
-            "fs_sky",
+        let shadow_leaf = make_pipeline(
+            "shadow_leaf",
+            "vs_shadow_leaf",
+            "fs_shadow_leaf",
             &[],
-            &scene_targets,
-            Some(depth_state(false, CompareFunction::Always)),
-            None,
+            &shadow_targets,
+            shadow_opts(),
         );
         let ground = make_pipeline(
             "ground",
             "vs_ground",
-            "fs_scene",
+            "fs_ground",
             &ground_vbl,
             &scene_targets,
-            Some(depth_state(true, CompareFunction::Less)),
-            None,
+            scene_opts(None, false, false),
         );
-        let trunk = make_pipeline(
-            "trunk",
-            "vs_trunk",
-            "fs_scene",
-            &trunk_vbl,
+        let limb = make_pipeline(
+            "limb",
+            "vs_limb",
+            "fs_bark",
+            &limb_vbl,
             &scene_targets,
-            Some(depth_state(true, CompareFunction::Less)),
-            Some(Face::Back),
+            scene_opts(Some(Face::Back), false, false),
         );
-        let foliage = make_pipeline(
-            "foliage",
-            "vs_foliage",
-            "fs_scene",
-            &card_vbl,
+        let leaf = make_pipeline("leaf", "vs_leaf", "fs_leaf", &[], &scene_targets, scene_opts(None, true, false));
+        let grass = make_pipeline("grass", "vs_grass", "fs_grass", &[], &scene_targets, scene_opts(None, false, true));
+        let fern = make_pipeline("fern", "vs_fern", "fs_fern", &[], &scene_targets, scene_opts(None, true, true));
+        // the sky fills whatever is still at the far plane after the opaque geometry
+        let sky = make_pipeline(
+            "sky",
+            "vs_screen",
+            "fs_sky",
+            &[],
             &scene_targets,
-            Some(depth_state(true, CompareFunction::Less)),
-            None,
+            PipeOpts {
+                depth: Some(depth_state(false, CompareFunction::LessEqual)),
+                cull: None,
+                samples: MSAA,
+                alpha_to_coverage: false,
+                strip: false,
+            },
         );
         let dust_draw = make_pipeline(
             "dust",
             "vs_dust",
             "fs_dust",
             &[],
-            &additive_targets,
-            Some(depth_state(false, CompareFunction::Less)),
-            None,
+            &dust_targets,
+            PipeOpts {
+                depth: Some(depth_state(false, CompareFunction::Less)),
+                cull: None,
+                samples: MSAA,
+                alpha_to_coverage: false,
+                strip: false,
+            },
+        );
+        let fog = make_pipeline("fog", "vs_screen", "fs_fog", &[], &fog_targets, screen_opts());
+        let composite = make_pipeline(
+            "composite",
+            "vs_screen",
+            "fs_composite",
+            &[],
+            &final_targets,
+            screen_opts(),
         );
         let dust_sim = device
             .create_compute_pipeline(&ComputePipelineDescriptor {
@@ -1248,54 +2183,119 @@ impl ForestApp {
             })
             .unwrap();
 
+        let buffers = [&globals, &dust, &limb_inst, &cluster_inst, &fern_inst];
+        let bg_shadow = build_bind_group(
+            device,
+            &bgl,
+            "bg_shadow",
+            buffers,
+            [&dummy_view, &dummy_view, &dummy_view, &dummy_view],
+        );
+        let bg_scene = build_bind_group(
+            device,
+            &bgl,
+            "bg_scene",
+            buffers,
+            [&shadow_view, &dummy_view, &dummy_view, &dummy_view],
+        );
+
         ForestApp {
             globals,
             ground_vb,
             ground_ib,
             ground_indices,
-            trunk_vb,
-            trunk_ib,
-            trunk_indices,
-            trunk_count,
-            card_vb,
-            card_verts,
-            cluster_count,
-            _trunk_inst: trunk_inst,
-            _cluster_inst: cluster_inst,
-            _dust: dust,
+            limb_vb,
+            limb_ib,
+            limb_indices,
+            limb_count: forest.limb_count,
+            cluster_count: forest.cluster_count,
+            fern_count: forest.fern_count,
+            limb_inst,
+            cluster_inst,
+            fern_inst,
+            dust,
             _shadow_tex: shadow_tex,
             shadow_view,
             _shadow_depth: shadow_depth,
             shadow_depth_view,
             _dummy_tex: dummy_tex,
+            dummy_view,
+            bgl,
             bg_shadow,
-            bg_main,
+            bg_scene,
             shadow_ground,
-            shadow_trunk,
-            shadow_foliage,
+            shadow_limb,
+            shadow_leaf,
             sky,
             ground,
-            trunk,
-            foliage,
+            limb,
+            leaf,
+            grass,
+            fern,
+            fog,
+            composite,
             dust_sim,
             dust_draw,
-            depth: None,
+            targets: None,
         }
     }
 
-    fn depth_view(&mut self, device: &Device, width: u32, height: u32) -> TextureView {
-        let needs_new = match self.depth {
-            Some((w, h, _, _)) => w != width || h != height,
+    fn make_bind_group(&self, device: &Device, label: &str, textures: [&TextureView; 4]) -> gpu::BindGroup {
+        build_bind_group(
+            device,
+            &self.bgl,
+            label,
+            [&self.globals, &self.dust, &self.limb_inst, &self.cluster_inst, &self.fern_inst],
+            textures,
+        )
+    }
+
+    fn ensure_targets(&mut self, device: &Device, width: u32, height: u32) {
+        let fresh = match self.targets {
+            Some(ref t) => t.width != width || t.height != height,
             None => true,
         };
-        if needs_new {
-            let (tex, view) = create_depth(device, width, height);
-            self.depth = Some((width, height, tex, view));
+        if !fresh {
+            return;
         }
-        match self.depth {
-            Some((_, _, _, ref view)) => view.clone(),
-            None => unreachable!(),
-        }
+        let (fog_w, fog_h) = fog_size(width, height);
+        let rt = TextureUsages::RENDER_ATTACHMENT;
+        let rt_sampled = TextureUsages::RENDER_ATTACHMENT | TextureUsages::TEXTURE_BINDING;
+        let (depth_ms, depth_ms_view) =
+            create_target(device, "scene_depth_ms", width, height, TextureFormat::Depth32Float, MSAA, rt);
+        let (color_ms, color_ms_view) = create_target(device, "scene_hdr_ms", width, height, HDR_FORMAT, MSAA, rt);
+        let (dist_ms, dist_ms_view) = create_target(device, "scene_dist_ms", width, height, DIST_FORMAT, MSAA, rt);
+        let (hdr, hdr_view) = create_target(device, "scene_hdr", width, height, HDR_FORMAT, 1, rt_sampled);
+        let (dist, dist_view) = create_target(device, "scene_dist", width, height, DIST_FORMAT, 1, rt_sampled);
+        let (fog, fog_view) = create_target(device, "fog_half", fog_w, fog_h, HDR_FORMAT, 1, rt_sampled);
+        let bg_fog = self.make_bind_group(
+            device,
+            "bg_fog",
+            [&self.shadow_view, &self.dummy_view, &self.dummy_view, &dist_view],
+        );
+        let bg_composite = self.make_bind_group(
+            device,
+            "bg_composite",
+            [&self.shadow_view, &hdr_view, &fog_view, &dist_view],
+        );
+        self.targets = Some(Targets {
+            width,
+            height,
+            _depth_ms: depth_ms,
+            depth_ms_view,
+            _color_ms: color_ms,
+            color_ms_view,
+            _dist_ms: dist_ms,
+            dist_ms_view,
+            _hdr: hdr,
+            hdr_view,
+            _dist: dist,
+            dist_view,
+            _fog: fog,
+            fog_view,
+            bg_fog,
+            bg_composite,
+        });
     }
 
     fn render(
@@ -1308,7 +2308,9 @@ impl ForestApp {
         globals: &[u8],
     ) {
         queue.write_buffer(&self.globals, 0, globals).unwrap();
-        let depth_view = self.depth_view(device, width, height);
+        self.ensure_targets(device, width, height);
+        let t = self.targets.as_ref().unwrap();
+        let leaf_instances = self.cluster_count * LEAVES_PER_CLUSTER;
         let mut enc = device.create_command_encoder(&CommandEncoderDescriptor::default());
 
         // 1. dust motes drift
@@ -1319,7 +2321,7 @@ impl ForestApp {
             cpass.dispatch_workgroups(DUST_COUNT / DUST_WORKGROUP, 1, 1);
         }
 
-        // 2. sun shadow map
+        // 2. sun shadow map: ground, trunks and branches, leaves (alpha tested)
         {
             let atts = [RenderPassColorAttachment {
                 view: &self.shadow_view,
@@ -1343,16 +2345,81 @@ impl ForestApp {
             pass.set_vertex_buffer(0, &self.ground_vb, 0);
             pass.set_index_buffer(&self.ground_ib, IndexFormat::Uint32, 0);
             pass.draw_indexed(self.ground_indices, 1, 0, 0, 0);
-            pass.set_pipeline(&self.shadow_trunk);
-            pass.set_vertex_buffer(0, &self.trunk_vb, 0);
-            pass.set_index_buffer(&self.trunk_ib, IndexFormat::Uint32, 0);
-            pass.draw_indexed(self.trunk_indices, self.trunk_count, 0, 0, 0);
-            pass.set_pipeline(&self.shadow_foliage);
-            pass.set_vertex_buffer(0, &self.card_vb, 0);
-            pass.draw(self.card_verts, self.cluster_count, 0, 0);
+            pass.set_pipeline(&self.shadow_limb);
+            pass.set_vertex_buffer(0, &self.limb_vb, 0);
+            pass.set_index_buffer(&self.limb_ib, IndexFormat::Uint32, 0);
+            pass.draw_indexed(self.limb_indices, self.limb_count, 0, 0, 0);
+            pass.set_pipeline(&self.shadow_leaf);
+            pass.draw(6, leaf_instances, 0, 0);
         }
 
-        // 3. scene: sky, ground, trunks, foliage, dust
+        // 3. multisampled HDR scene (colour + inverse view distance), resolved at the end
+        {
+            let atts = [
+                RenderPassColorAttachment {
+                    view: &t.color_ms_view,
+                    resolve_target: Some(&t.hdr_view),
+                    load_op: LoadOp::Clear(Color::BLACK),
+                    store_op: StoreOp::Discard,
+                },
+                RenderPassColorAttachment {
+                    view: &t.dist_ms_view,
+                    resolve_target: Some(&t.dist_view),
+                    load_op: LoadOp::Clear(Color::TRANSPARENT),
+                    store_op: StoreOp::Discard,
+                },
+            ];
+            let mut pass = enc.begin_render_pass(&RenderPassDescriptor {
+                label: Some("scene_pass"),
+                color_attachments: &atts,
+                depth_stencil_attachment: Some(RenderPassDepthStencilAttachment {
+                    view: &t.depth_ms_view,
+                    depth_load_op: Some(LoadOp::Clear(1.0)),
+                    depth_store_op: Some(StoreOp::Discard),
+                    stencil_load_op: None,
+                    stencil_store_op: None,
+                }),
+            });
+            pass.set_bind_group(0, &self.bg_scene);
+            pass.set_pipeline(&self.limb);
+            pass.set_vertex_buffer(0, &self.limb_vb, 0);
+            pass.set_index_buffer(&self.limb_ib, IndexFormat::Uint32, 0);
+            pass.draw_indexed(self.limb_indices, self.limb_count, 0, 0, 0);
+            pass.set_pipeline(&self.leaf);
+            pass.draw(6, leaf_instances, 0, 0);
+            pass.set_pipeline(&self.fern);
+            pass.draw((FROND_SEGS + 1) * 2, self.fern_count * FRONDS, 0, 0);
+            pass.set_pipeline(&self.grass);
+            pass.draw(8, GRASS_N * GRASS_N, 0, 0);
+            pass.set_pipeline(&self.ground);
+            pass.set_vertex_buffer(0, &self.ground_vb, 0);
+            pass.set_index_buffer(&self.ground_ib, IndexFormat::Uint32, 0);
+            pass.draw_indexed(self.ground_indices, 1, 0, 0, 0);
+            pass.set_pipeline(&self.sky);
+            pass.draw(3, 1, 0, 0);
+            pass.set_pipeline(&self.dust_draw);
+            pass.draw(6, DUST_COUNT, 0, 0);
+        }
+
+        // 4. volumetric fog at half resolution
+        {
+            let atts = [RenderPassColorAttachment {
+                view: &t.fog_view,
+                resolve_target: None,
+                load_op: LoadOp::Clear(Color::BLACK),
+                store_op: StoreOp::Store,
+            }];
+            let mut pass = enc.begin_render_pass(&RenderPassDescriptor {
+                label: Some("fog_pass"),
+                color_attachments: &atts,
+                depth_stencil_attachment: None,
+            });
+            pass.set_bind_group(0, &t.bg_fog);
+            pass.set_pipeline(&self.fog);
+            pass.draw(3, 1, 0, 0);
+        }
+
+        // 5. composite: depth-aware fog upsample over the scene, then tone mapping
         {
             let atts = [RenderPassColorAttachment {
                 view: target,
@@ -1361,32 +2428,13 @@ impl ForestApp {
                 store_op: StoreOp::Store,
             }];
             let mut pass = enc.begin_render_pass(&RenderPassDescriptor {
-                label: Some("scene_pass"),
+                label: Some("composite_pass"),
                 color_attachments: &atts,
-                depth_stencil_attachment: Some(RenderPassDepthStencilAttachment {
-                    view: &depth_view,
-                    depth_load_op: Some(LoadOp::Clear(1.0)),
-                    depth_store_op: Some(StoreOp::Store),
-                    stencil_load_op: None,
-                    stencil_store_op: None,
-                }),
+                depth_stencil_attachment: None,
             });
-            pass.set_bind_group(0, &self.bg_main);
-            pass.set_pipeline(&self.sky);
+            pass.set_bind_group(0, &t.bg_composite);
+            pass.set_pipeline(&self.composite);
             pass.draw(3, 1, 0, 0);
-            pass.set_pipeline(&self.ground);
-            pass.set_vertex_buffer(0, &self.ground_vb, 0);
-            pass.set_index_buffer(&self.ground_ib, IndexFormat::Uint32, 0);
-            pass.draw_indexed(self.ground_indices, 1, 0, 0, 0);
-            pass.set_pipeline(&self.trunk);
-            pass.set_vertex_buffer(0, &self.trunk_vb, 0);
-            pass.set_index_buffer(&self.trunk_ib, IndexFormat::Uint32, 0);
-            pass.draw_indexed(self.trunk_indices, self.trunk_count, 0, 0, 0);
-            pass.set_pipeline(&self.foliage);
-            pass.set_vertex_buffer(0, &self.card_vb, 0);
-            pass.draw(self.card_verts, self.cluster_count, 0, 0);
-            pass.set_pipeline(&self.dust_draw);
-            pass.draw(6, DUST_COUNT, 0, 0);
         }
         queue.submit(vec![enc.finish()]).unwrap();
     }
@@ -1409,8 +2457,8 @@ fn initial_camera() -> Camera {
     let z = -2.0;
     Camera {
         pos: [x, ground_height(x, z) + 1.7, z],
-        yaw: 0.05,
-        pitch: 0.05,
+        yaw: -0.22,
+        pitch: 0.03,
     }
 }
 
@@ -1462,7 +2510,8 @@ fn run_headless_snapshot(out_path: &str, frames: u32) {
         let frame = Frame {
             time: 4.0 + f as f32 * dt,
             dt,
-            aspect: w as f32 / h as f32,
+            width: w,
+            height: h,
             fog_density: FOG_LEVELS[0],
             dust_strength: 1.0,
         };
@@ -1515,6 +2564,11 @@ fn main() {
         run_headless_snapshot(&args[2], frames);
         return;
     }
+    let present_mode = if args.iter().any(|a| a == "--no-vsync") {
+        PresentMode::Immediate
+    } else {
+        PresentMode::Fifo
+    };
 
     let mut win = Window::new(
         WindowAttributes::default()
@@ -1556,7 +2610,7 @@ fn main() {
                     format,
                     width: w,
                     height: h,
-                    present_mode: PresentMode::Fifo,
+                    present_mode,
                     alpha_mode: CompositeAlphaMode::Opaque,
                 },
             )
@@ -1572,8 +2626,17 @@ fn main() {
     let mut sim_time = 4.0f32;
     let mut paused = false;
     let mut fog_index = 0usize;
-    let mut dragging = false;
-    let mut last_cursor: Option<(f64, f64)> = None;
+    // FPS-style mouse look: the cursor is captured and hidden, mouse motion turns the camera.
+    // Esc releases it (a second Esc quits), clicking the window captures it again.
+    let mut mouse_look = false;
+    let mut set_mouse_look = |win: &mut Window, on: bool, state: &mut bool| {
+        if *state != on {
+            *state = on;
+            win.set_cursor_grab(on);
+            win.set_cursor_visible(!on);
+        }
+    };
+    set_mouse_look(&mut win, true, &mut mouse_look);
     let mut key_w = false;
     let mut key_s = false;
     let mut key_a = false;
@@ -1596,20 +2659,18 @@ fn main() {
                         configure(&mut surface, width, height);
                     }
                 }
-                Event::CursorMoved { x, y } => {
-                    if dragging {
-                        if let Some((lx, ly)) = last_cursor {
-                            cam.yaw -= ((x - lx) as f32) * 0.0032;
-                            cam.pitch = (cam.pitch - ((y - ly) as f32) * 0.0032).clamp(-1.2, 1.2);
-                        }
+                Event::MouseMotion { dx, dy } => {
+                    if mouse_look {
+                        cam.yaw -= (dx as f32) * MOUSE_SENSITIVITY;
+                        cam.pitch = (cam.pitch - (dy as f32) * MOUSE_SENSITIVITY).clamp(-1.4, 1.4);
                     }
-                    last_cursor = Some((x, y));
                 }
                 Event::MouseInput { button, state } => {
-                    if button == MouseButton::Left {
-                        dragging = state == ElementState::Pressed;
+                    if button == MouseButton::Left && state == ElementState::Pressed {
+                        set_mouse_look(&mut win, true, &mut mouse_look);
                     }
                 }
+                Event::Focused(false) => set_mouse_look(&mut win, false, &mut mouse_look),
                 Event::KeyboardInput { key, state, .. } => {
                     let down = state == ElementState::Pressed;
                     match key {
@@ -1619,7 +2680,13 @@ fn main() {
                         KeyCode::KeyD => key_d = down,
                         KeyCode::KeyF if down => fog_index = (fog_index + 1) % FOG_LEVELS.len(),
                         KeyCode::Space if down => paused = !paused,
-                        KeyCode::Escape if down => running = false,
+                        KeyCode::Escape if down => {
+                            if mouse_look {
+                                set_mouse_look(&mut win, false, &mut mouse_look);
+                            } else {
+                                running = false;
+                            }
+                        }
                         _ => {}
                     }
                 }
@@ -1655,7 +2722,8 @@ fn main() {
         let frame = Frame {
             time: sim_time,
             dt: if paused { 0.0 } else { dt },
-            aspect: width as f32 / height as f32,
+            width,
+            height,
             fog_density: FOG_LEVELS[fog_index],
             dust_strength: 1.0,
         };

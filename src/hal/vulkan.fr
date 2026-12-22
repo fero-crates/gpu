@@ -202,6 +202,21 @@ struct VkDeviceQueueCreateInfo {
     p_queue_priorities: *const f32,
 }
 
+const VK_STYPE_PHYSICAL_DEVICE_UNIFORM_BUFFER_STANDARD_LAYOUT_FEATURES: u32 = 1000253000;
+
+/// `VkPhysicalDeviceFeatures`: 55 `VkBool32` members.
+#[repr(C)]
+struct VkPhysicalDeviceFeatures {
+    f: [u32; 55],
+}
+
+#[repr(C)]
+struct VkPhysicalDeviceUniformBufferStandardLayoutFeatures {
+    s_type: u32,
+    p_next: *const u8,
+    uniform_buffer_standard_layout: u32,
+}
+
 #[repr(C)]
 struct VkDeviceCreateInfo {
     s_type: u32,
@@ -763,6 +778,117 @@ struct VkSubpassDescription {
     p_depth_stencil_attachment: *const VkAttachmentReference,
     preserve_attachment_count: u32,
     p_preserve_attachments: *const u32,
+}
+
+#[repr(C)]
+struct VkSubpassDependency {
+    src_subpass: u32,
+    dst_subpass: u32,
+    src_stage_mask: u32,
+    dst_stage_mask: u32,
+    src_access_mask: u32,
+    dst_access_mask: u32,
+    dependency_flags: u32,
+}
+
+#[repr(C)]
+struct VkMemoryBarrier {
+    s_type: u32,
+    p_next: *const u8,
+    src_access_mask: u32,
+    dst_access_mask: u32,
+}
+
+const VK_STYPE_MEMORY_BARRIER: u32 = 46;
+const VK_SUBPASS_EXTERNAL: u32 = !0u32;
+
+// Pipeline stages / access bits used by the execution dependencies below.
+const STAGE_DRAW_INDIRECT: u32 = 0x0002;
+const STAGE_VERTEX_INPUT: u32 = 0x0004;
+const STAGE_VERTEX_SHADER: u32 = 0x0008;
+const STAGE_FRAGMENT_SHADER: u32 = 0x0080;
+const STAGE_EARLY_FRAGMENT_TESTS: u32 = 0x0100;
+const STAGE_LATE_FRAGMENT_TESTS: u32 = 0x0200;
+const STAGE_COLOR_ATTACHMENT_OUTPUT: u32 = 0x0400;
+const STAGE_COMPUTE_SHADER: u32 = 0x0800;
+const STAGE_TRANSFER: u32 = 0x1000;
+const ACCESS_INDIRECT_COMMAND_READ: u32 = 0x0001;
+const ACCESS_INDEX_READ: u32 = 0x0002;
+const ACCESS_VERTEX_ATTRIBUTE_READ: u32 = 0x0004;
+const ACCESS_UNIFORM_READ: u32 = 0x0008;
+const ACCESS_SHADER_READ: u32 = 0x0020;
+const ACCESS_SHADER_WRITE: u32 = 0x0040;
+const ACCESS_COLOR_ATTACHMENT_WRITE: u32 = 0x0100;
+const ACCESS_DEPTH_STENCIL_ATTACHMENT_WRITE: u32 = 0x0400;
+const ACCESS_TRANSFER_READ: u32 = 0x0800;
+const ACCESS_TRANSFER_WRITE: u32 = 0x1000;
+
+/// Every stage that may read what a compute pass or a copy produced.
+const STAGES_ALL_READERS: u32 = STAGE_DRAW_INDIRECT
+    | STAGE_VERTEX_INPUT
+    | STAGE_VERTEX_SHADER
+    | STAGE_FRAGMENT_SHADER
+    | STAGE_COMPUTE_SHADER
+    | STAGE_TRANSFER;
+const ACCESS_ALL_READS: u32 = ACCESS_INDIRECT_COMMAND_READ
+    | ACCESS_INDEX_READ
+    | ACCESS_VERTEX_ATTRIBUTE_READ
+    | ACCESS_UNIFORM_READ
+    | ACCESS_SHADER_READ
+    | ACCESS_SHADER_WRITE
+    | ACCESS_TRANSFER_READ;
+
+/// External dependencies every single-subpass render pass carries: earlier shader reads,
+/// attachment writes and copies happen-before this pass, and its attachments are visible to
+/// later shader reads, copies and passes. Pipelines are created against render passes with
+/// the same table, since dependencies take part in render pass compatibility.
+fn subpass_dependencies() -> [VkSubpassDependency; 2] {
+    let attachment_stages = STAGE_COLOR_ATTACHMENT_OUTPUT
+        | STAGE_EARLY_FRAGMENT_TESTS
+        | STAGE_LATE_FRAGMENT_TESTS;
+    let attachment_writes = ACCESS_COLOR_ATTACHMENT_WRITE
+        | ACCESS_DEPTH_STENCIL_ATTACHMENT_WRITE;
+    let deps = [
+        // earlier shader reads / attachment writes / copies -> this pass
+        VkSubpassDependency {
+            src_subpass: VK_SUBPASS_EXTERNAL,
+            dst_subpass: 0,
+            src_stage_mask: STAGE_VERTEX_SHADER
+                | STAGE_FRAGMENT_SHADER
+                | STAGE_COMPUTE_SHADER
+                | STAGE_TRANSFER
+                | attachment_stages,
+            dst_stage_mask: attachment_stages
+                | STAGE_VERTEX_SHADER
+                | STAGE_FRAGMENT_SHADER,
+            src_access_mask: ACCESS_SHADER_READ
+                | ACCESS_SHADER_WRITE
+                | ACCESS_TRANSFER_WRITE
+                | ACCESS_TRANSFER_READ
+                | attachment_writes,
+            dst_access_mask: attachment_writes
+                | ACCESS_SHADER_READ
+                | ACCESS_UNIFORM_READ,
+            dependency_flags: 0,
+        },
+        // this pass's attachments -> later shader reads / copies / passes
+        VkSubpassDependency {
+            src_subpass: 0,
+            dst_subpass: VK_SUBPASS_EXTERNAL,
+            src_stage_mask: attachment_stages,
+            dst_stage_mask: STAGE_VERTEX_SHADER
+                | STAGE_FRAGMENT_SHADER
+                | STAGE_COMPUTE_SHADER
+                | STAGE_TRANSFER
+                | attachment_stages,
+            src_access_mask: attachment_writes,
+            dst_access_mask: ACCESS_SHADER_READ
+                | ACCESS_TRANSFER_READ
+                | attachment_writes,
+            dependency_flags: 0,
+        },
+    ];
+    deps
 }
 
 #[repr(C)]
@@ -1354,6 +1480,8 @@ impl Drop for VkInstanceInner {
 // FERO_GPU_DEBUG: VK_LAYER_KHRONOS_validation + VK_EXT_debug_utils
 // ---------------------------------------------------------------------------
 
+static SPIRV_DUMP_COUNTER: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
+
 const VK_STYPE_DEBUG_UTILS_MESSENGER_CREATE_INFO_EXT: u32 = 1000128004;
 const VK_LAYER_KHRONOS_VALIDATION: &[u8] = b"VK_LAYER_KHRONOS_validation\0";
 const VK_EXT_DEBUG_UTILS: &[u8] = b"VK_EXT_debug_utils\0";
@@ -1629,6 +1757,8 @@ struct VkImageInner {
     height: u32,
     sample_count: u32,
     layout: Mutex<u32>,
+    /// Created with VK_IMAGE_USAGE_SAMPLED_BIT (TEXTURE_BINDING).
+    sampled: bool,
 }
 
 impl Drop for VkImageInner {
@@ -1654,6 +1784,8 @@ struct VkImageViewInner {
     height: u32,
     sample_count: u32,
     is_swapchain: bool,
+    /// Keeps the viewed image (and its memory) alive while bind groups reference the view.
+    _image: Option<Arc<VkImageInner>>,
 }
 
 impl Drop for VkImageViewInner {
@@ -1822,7 +1954,9 @@ pub(crate) struct HalSurface {
     dev: Option<Arc<VkDeviceInner>>,
     swapchain: VkHandle,
     image_available: VkHandle,
-    render_finished: VkHandle,
+    /// One per swapchain image: a semaphore handed to vkQueuePresentKHR may only be reused
+    /// once that image has been reacquired.
+    render_finished: Vec<VkHandle>,
     images: Vec<VkHandle>,
     format: TextureFormat,
     width: u32,
@@ -1836,8 +1970,10 @@ impl Drop for HalSurface {
                 if self.image_available != 0 {
                     ds(d.device, self.image_available, ptr::null());
                 }
-                if self.render_finished != 0 {
-                    ds(d.device, self.render_finished, ptr::null());
+                for &rf in self.render_finished.iter() {
+                    if rf != 0 {
+                        ds(d.device, rf, ptr::null());
+                    }
                 }
             }
             if self.swapchain != 0 {
@@ -2371,7 +2507,7 @@ impl HalInstance {
                 dev: None,
                 swapchain: 0,
                 image_available: 0,
-                render_finished: 0,
+                render_finished: Vec::new(),
                 images: Vec::new(),
                 format: TextureFormat::Bgra8UnormSrgb,
                 width: 1,
@@ -2420,6 +2556,20 @@ impl HalAdapter {
                 self.inst.instance,
                 b"vkGetPhysicalDeviceMemoryProperties\0".as_ptr(),
             );
+            let feat_ptr = (self.inst.get_proc)(
+                self.inst.instance,
+                b"vkGetPhysicalDeviceFeatures\0".as_ptr(),
+            );
+            // Enable every core feature the device supports (WGSL needs e.g.
+            // vertexPipelineStoresAndAtomics for storage buffers in vertex shaders); only
+            // robustBufferAccess is left off because of its cost.
+            let mut features = VkPhysicalDeviceFeatures { f: [0u32; 55] };
+            if !feat_ptr.is_null() {
+                let get_features: extern "C" fn(VkPhysicalDevice, *mut VkPhysicalDeviceFeatures) =
+                    transmute(feat_ptr);
+                get_features(self.phys, &mut features as *mut VkPhysicalDeviceFeatures);
+                features.f[0] = 0; // robustBufferAccess
+            }
             if cd_ptr.is_null() || gdq_ptr.is_null() || gdpa_ptr.is_null() || mem_ptr.is_null() {
                 return Err(GpuError::DeviceError(
                     "failed to resolve core Vulkan entry points".to_string(),
@@ -2453,14 +2603,30 @@ impl HalAdapter {
                 queue_count: 1,
                 p_queue_priorities: &prio as *const f32,
             };
-            // Try enabling VK_KHR_swapchain, falling back to 0 extensions on headless drivers.
-            let swapchain_ext: [*const u8; 1] = [b"VK_KHR_swapchain\0".as_ptr()];
+            // WGSL uniform layout lets matCx2 columns sit at an 8-byte stride, which Vulkan's
+            // base uniform layout rejects; VK_KHR_uniform_buffer_standard_layout lifts that.
+            // Attempts: swapchain + standard layout, swapchain only, then no extensions
+            // (headless drivers).
+            let exts_full: [*const u8; 2] = [
+                b"VK_KHR_swapchain\0".as_ptr(),
+                b"VK_KHR_uniform_buffer_standard_layout\0".as_ptr(),
+            ];
+            let ubsl_features = VkPhysicalDeviceUniformBufferStandardLayoutFeatures {
+                s_type: VK_STYPE_PHYSICAL_DEVICE_UNIFORM_BUFFER_STANDARD_LAYOUT_FEATURES,
+                p_next: ptr::null(),
+                uniform_buffer_standard_layout: 1,
+            };
             let mut dev: VkDevice = ptr::null_mut();
             let mut res: VkResult = -1;
-            for &ext_cnt in [1u32, 0u32].iter() {
+            for &ext_cnt in [2u32, 1u32, 0u32].iter() {
                 let dci = VkDeviceCreateInfo {
                     s_type: VK_STYPE_DEVICE_CREATE_INFO,
-                    p_next: ptr::null(),
+                    p_next: if ext_cnt == 2 {
+                        &ubsl_features as *const VkPhysicalDeviceUniformBufferStandardLayoutFeatures
+                            as *const u8
+                    } else {
+                        ptr::null()
+                    },
                     flags: 0,
                     queue_create_info_count: 1,
                     p_queue_create_infos: &qci as *const VkDeviceQueueCreateInfo,
@@ -2468,11 +2634,11 @@ impl HalAdapter {
                     pp_enabled_layer_names: ptr::null(),
                     enabled_extension_count: ext_cnt,
                     pp_enabled_extension_names: if ext_cnt > 0 {
-                        swapchain_ext.as_ptr()
+                        exts_full.as_ptr()
                     } else {
                         ptr::null()
                     },
-                    p_enabled_features: ptr::null(),
+                    p_enabled_features: &features as *const VkPhysicalDeviceFeatures as *const u8,
                 };
                 res = create_dev(
                     self.phys,
@@ -2839,7 +3005,9 @@ impl HalDevice {
         let ici = VkImageCreateInfo {
             s_type: VK_STYPE_IMAGE_CREATE_INFO,
             p_next: ptr::null(),
-            flags: 0,
+            // MUTABLE_FORMAT so views may reinterpret the format (e.g. an sRGB view of a
+            // UNORM texture), as TextureViewDescriptor::format allows.
+            flags: if desc.format.is_depth_stencil() { 0 } else { 0x8 },
             image_type: img_type,
             format: to_vk_format(desc.format),
             extent: VkExtent3D {
@@ -2937,6 +3105,7 @@ impl HalDevice {
                 height: desc.size.height,
                 sample_count: desc.sample_count.max(1),
                 layout: Mutex::new(0),
+                sampled: desc.usage.contains(TextureUsages::TEXTURE_BINDING),
             }),
         })
     }
@@ -3067,6 +3236,19 @@ impl HalDevice {
             return Err(GpuError::ShaderCompilation(
                 "empty SPIR-V shader module".to_string(),
             ));
+        }
+        if std::env::var_os("FERO_GPU_DEBUG").is_some() {
+            // Write the module next to the OS temp dir so it can be inspected with spirv-val /
+            // spirv-dis when the validation layer rejects it.
+            let n = SPIRV_DUMP_COUNTER.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            let path = std::env::temp_dir().join(format!("fero_gpu_shader_{}.spv", n));
+            let mut bytes = Vec::with_capacity(words.len() * 4);
+            for w in words.iter() {
+                bytes.extend_from_slice(&w.to_le_bytes());
+            }
+            if std::fs::write(&path, &bytes).is_ok() {
+                eprintln!("[fero-gpu vulkan] SPIR-V module written to {}", path.display());
+            }
         }
         let create_sm =
             self.inner.fns.create_shader_module.ok_or_else(|| {
@@ -3331,6 +3513,7 @@ impl HalDevice {
             p_preserve_attachments: ptr::null(),
         };
         let mut compat_rp: VkHandle = 0;
+        let compat_deps = subpass_dependencies();
         if let Some(create_rp) = self.inner.fns.create_render_pass {
             let rpci = VkRenderPassCreateInfo {
                 s_type: VK_STYPE_RENDER_PASS_CREATE_INFO,
@@ -3344,8 +3527,8 @@ impl HalDevice {
                 },
                 subpass_count: 1,
                 p_subpasses: &subpass as *const VkSubpassDescription,
-                dependency_count: 0,
-                p_dependencies: ptr::null(),
+                dependency_count: 2,
+                p_dependencies: compat_deps.as_ptr() as *const u8,
             };
             let _ = create_rp(
                 self.inner.device,
@@ -3713,6 +3896,39 @@ impl HalDevice {
                 pipeline,
             })),
         })
+    }
+
+    /// Global execution + memory barrier: makes writes of `src_stage`/`src_access`
+    /// visible to `dst_stage`/`dst_access` (buffers and already-transitioned images).
+    fn memory_barrier(
+        &self,
+        cb: VkCommandBuffer,
+        src_stage: u32,
+        src_access: u32,
+        dst_stage: u32,
+        dst_access: u32,
+    ) {
+        let Some(barrier) = self.inner.fns.cmd_pipeline_barrier else {
+            return;
+        };
+        let mb = VkMemoryBarrier {
+            s_type: VK_STYPE_MEMORY_BARRIER,
+            p_next: ptr::null(),
+            src_access_mask: src_access,
+            dst_access_mask: dst_access,
+        };
+        barrier(
+            cb,
+            src_stage,
+            dst_stage,
+            0,
+            1,
+            &mb as *const VkMemoryBarrier as *const u8,
+            0,
+            ptr::null(),
+            0,
+            ptr::null(),
+        );
     }
 
     fn bind_vk_descriptor_set(
@@ -4136,6 +4352,13 @@ impl HalDevice {
                                 1,
                                 &region as *const VkBufferCopy,
                             );
+                            self.memory_barrier(
+                                cb,
+                                STAGE_TRANSFER,
+                                ACCESS_TRANSFER_WRITE,
+                                STAGES_ALL_READERS,
+                                ACCESS_ALL_READS,
+                            );
                         }
                     }
                     RecordedCommand::CopyBufferToTexture {
@@ -4260,14 +4483,22 @@ impl HalDevice {
                         let (Some(s), Some(d)) = (vk_tex(src), vk_buf(dst)) else {
                             continue;
                         };
+                        let prev_layout = *s.inner.layout.lock().unwrap();
                         if let Some(barrier) = self.inner.fns.cmd_pipeline_barrier {
+                            // Source stage/access depend on where the image comes from:
+                            // SHADER_READ_ONLY (sampled after a pass) vs a bare attachment.
+                            let (src_access, src_stage) = if prev_layout == 5 {
+                                (0x0020u32, 0x0080u32 | 0x0800u32) // SHADER_READ; FRAGMENT | COMPUTE
+                            } else {
+                                (0x0100u32, 0x0400u32) // COLOR_ATTACHMENT_WRITE; COLOR_ATTACHMENT_OUTPUT
+                            };
                             let imb = VkImageMemoryBarrier {
                                 s_type: VK_STYPE_IMAGE_MEMORY_BARRIER,
                                 p_next: ptr::null(),
-                                src_access_mask: 0x0100, // COLOR_ATTACHMENT_WRITE
+                                src_access_mask: src_access,
                                 dst_access_mask: 0x0800, // TRANSFER_READ
-                                old_layout: 2,           // COLOR_ATTACHMENT_OPTIMAL
-                                new_layout: 6,           // TRANSFER_SRC_OPTIMAL
+                                old_layout: prev_layout,
+                                new_layout: 6, // TRANSFER_SRC_OPTIMAL
                                 src_queue_family_index: !0u32,
                                 dst_queue_family_index: !0u32,
                                 image: s.inner.image,
@@ -4281,7 +4512,7 @@ impl HalDevice {
                             };
                             barrier(
                                 cb,
-                                0x0400,
+                                src_stage,
                                 0x1000,
                                 0,
                                 0,
@@ -4322,6 +4553,44 @@ impl HalDevice {
                                 1,
                                 &region as *const VkBufferImageCopy,
                             );
+                            // Sampled images go back to SHADER_READ_ONLY so later descriptors
+                            // (which assume that layout) stay valid; others remain TRANSFER_SRC.
+                            if prev_layout == 5 {
+                                if let Some(barrier) = self.inner.fns.cmd_pipeline_barrier {
+                                    let back = VkImageMemoryBarrier {
+                                        s_type: VK_STYPE_IMAGE_MEMORY_BARRIER,
+                                        p_next: ptr::null(),
+                                        src_access_mask: 0x0800, // TRANSFER_READ
+                                        dst_access_mask: 0x0020, // SHADER_READ
+                                        old_layout: 6,
+                                        new_layout: 5,
+                                        src_queue_family_index: !0u32,
+                                        dst_queue_family_index: !0u32,
+                                        image: s.inner.image,
+                                        subresource_range: VkImageSubresourceRange {
+                                            aspect_mask: 1,
+                                            base_mip_level: *src_mip,
+                                            level_count: 1,
+                                            base_array_layer: src_origin.z,
+                                            layer_count: size.depth_or_array_layers,
+                                        },
+                                    };
+                                    barrier(
+                                        cb,
+                                        0x1000,
+                                        0x0080 | 0x0800,
+                                        0,
+                                        0,
+                                        ptr::null(),
+                                        0,
+                                        ptr::null(),
+                                        1,
+                                        &back as *const VkImageMemoryBarrier,
+                                    );
+                                }
+                            } else {
+                                *s.inner.layout.lock().unwrap() = 6;
+                            }
                         }
                     }
                     RecordedCommand::ComputePass { commands } => {
@@ -4395,6 +4664,13 @@ impl HalDevice {
                                 }
                             }
                         }
+                        self.memory_barrier(
+                            cb,
+                            STAGE_COMPUTE_SHADER,
+                            ACCESS_SHADER_WRITE,
+                            STAGES_ALL_READERS,
+                            ACCESS_ALL_READS,
+                        );
                     }
                     RecordedCommand::RenderPass {
                         color_attachments,
@@ -4417,6 +4693,9 @@ impl HalDevice {
                                     let mut has_resolve = false;
                                     let mut fb_views: Vec<VkHandle> = Vec::new();
                                     let mut clears: Vec<VkClearColorValue> = Vec::new();
+                                    // Layouts the attachments end up in, recorded on the images
+                                    // after the pass so later descriptors / loads see them.
+                                    let mut post_layouts: Vec<(Arc<VkImageInner>, u32)> = Vec::new();
 
                                     for ca in color_attachments.iter() {
                                         let Some(vk_v) = vk_view(&ca.view) else {
@@ -4430,11 +4709,29 @@ impl HalDevice {
                                             LoadOp::Clear(_) => 1u32,
                                             LoadOp::Load => 0u32,
                                         };
+                                        // Non-swapchain targets finish in SHADER_READ_ONLY so
+                                        // they can be sampled next (shadow maps, post passes).
+                                        let sampled = vi
+                                            ._image
+                                            .as_ref()
+                                            .map(|im| im.sampled)
+                                            .unwrap_or(false);
                                         let final_layout = if vi.is_swapchain {
                                             1000001002u32 // VK_IMAGE_LAYOUT_PRESENT_SRC_KHR
+                                        } else if sampled {
+                                            5u32 // SHADER_READ_ONLY_OPTIMAL
                                         } else {
                                             2u32 // COLOR_ATTACHMENT_OPTIMAL
                                         };
+                                        let tracked = vi
+                                            ._image
+                                            .as_ref()
+                                            .map(|im| *im.layout.lock().unwrap())
+                                            .unwrap_or(0);
+                                        let initial_layout = if load_op == 0 { tracked } else { 0 };
+                                        if let Some(ref im) = vi._image {
+                                            post_layouts.push((im.clone(), final_layout));
+                                        }
                                         att_descs.push(VkAttachmentDescription {
                                             flags: 0,
                                             format: to_vk_format(vi.format),
@@ -4446,7 +4743,7 @@ impl HalDevice {
                                             },
                                             stencil_load_op: 2,
                                             stencil_store_op: 1,
-                                            initial_layout: 0,
+                                            initial_layout,
                                             final_layout,
                                         });
                                         fb_views.push(vi.view);
@@ -4475,11 +4772,21 @@ impl HalDevice {
                                             if let Some(vk_rv) = vk_view(rt) {
                                                 if let Some(ref rvi) = vk_rv.inner {
                                                     let r_idx = att_descs.len() as u32;
+                                                    let r_sampled = rvi
+                                                        ._image
+                                                        .as_ref()
+                                                        .map(|im| im.sampled)
+                                                        .unwrap_or(false);
                                                     let r_final = if rvi.is_swapchain {
                                                         1000001002u32
+                                                    } else if r_sampled {
+                                                        5u32
                                                     } else {
                                                         2u32
                                                     };
+                                                    if let Some(ref im) = rvi._image {
+                                                        post_layouts.push((im.clone(), r_final));
+                                                    }
                                                     att_descs.push(VkAttachmentDescription {
                                                         flags: 0,
                                                         format: to_vk_format(rvi.format),
@@ -4537,6 +4844,15 @@ impl HalDevice {
                                                 Some(StoreOp::Store) => 0u32,
                                                 _ => 1u32,
                                             };
+                                            let ds_tracked = ds_vi
+                                                ._image
+                                                .as_ref()
+                                                .map(|im| *im.layout.lock().unwrap())
+                                                .unwrap_or(0);
+                                            let ds_initial = if dload == 0 { ds_tracked } else { 0 };
+                                            if let Some(ref im) = ds_vi._image {
+                                                post_layouts.push((im.clone(), 3));
+                                            }
                                             att_descs.push(VkAttachmentDescription {
                                                 flags: 0,
                                                 format: to_vk_format(ds_vi.format),
@@ -4545,7 +4861,7 @@ impl HalDevice {
                                                 store_op: dstore,
                                                 stencil_load_op: sload,
                                                 stencil_store_op: sstore,
-                                                initial_layout: 0,
+                                                initial_layout: ds_initial,
                                                 final_layout: 3, // DEPTH_STENCIL_ATTACHMENT_OPTIMAL
                                             });
                                             fb_views.push(ds_vi.view);
@@ -4588,6 +4904,7 @@ impl HalDevice {
                                         preserve_attachment_count: 0,
                                         p_preserve_attachments: ptr::null(),
                                     };
+                                    let deps = subpass_dependencies();
                                     let rpci = VkRenderPassCreateInfo {
                                         s_type: VK_STYPE_RENDER_PASS_CREATE_INFO,
                                         p_next: ptr::null(),
@@ -4596,8 +4913,8 @@ impl HalDevice {
                                         p_attachments: att_descs.as_ptr(),
                                         subpass_count: 1,
                                         p_subpasses: &subpass as *const VkSubpassDescription,
-                                        dependency_count: 0,
-                                        p_dependencies: ptr::null(),
+                                        dependency_count: deps.len() as u32,
+                                        p_dependencies: deps.as_ptr() as *const u8,
                                     };
                                     let mut rp: VkHandle = 0;
                                     let _ = create_rp(
@@ -4928,6 +5245,9 @@ impl HalDevice {
                                             }
                                         }
                                         end_rp(cb);
+                                        for (im, layout) in post_layouts.iter() {
+                                            *im.layout.lock().unwrap() = *layout;
+                                        }
                                     }
                                 }
                             }
@@ -5213,6 +5533,7 @@ impl HalTexture {
                 height: self.inner.height,
                 sample_count: self.inner.sample_count,
                 is_swapchain: false,
+                _image: Some(self.inner.clone()),
             })),
         })
     }
@@ -5311,7 +5632,7 @@ impl HalSurface {
             }
         }
         // Create presentation semaphores if not yet allocated
-        if self.image_available == 0 || self.render_finished == 0 {
+        if self.image_available == 0 || self.render_finished.len() < images.len() {
             if let Some(create_sem) = device.inner.fns.create_semaphore {
                 let sem_ci = VkSemaphoreCreateInfo {
                     s_type: VK_STYPE_SEMAPHORE_CREATE_INFO,
@@ -5326,13 +5647,15 @@ impl HalSurface {
                         &mut self.image_available as *mut VkHandle,
                     );
                 }
-                if self.render_finished == 0 {
+                while self.render_finished.len() < images.len() {
+                    let mut sem: VkHandle = 0;
                     let _ = create_sem(
                         device.inner.device,
                         &sem_ci as *const VkSemaphoreCreateInfo,
                         ptr::null(),
-                        &mut self.render_finished as *mut VkHandle,
+                        &mut sem as *mut VkHandle,
                     );
+                    self.render_finished.push(sem);
                 }
             }
         }
@@ -5374,8 +5697,9 @@ impl HalSurface {
         if self.image_available != 0 {
             *dev.pending_acquire_sem.lock().unwrap() = Some(self.image_available);
         }
-        if self.render_finished != 0 {
-            *dev.pending_present_sem.lock().unwrap() = Some(self.render_finished);
+        let render_finished = self.render_finished.get(idx as usize).copied().unwrap_or(0);
+        if render_finished != 0 {
+            *dev.pending_present_sem.lock().unwrap() = Some(render_finished);
             *dev.present_sem_signaled.lock().unwrap() = false;
         }
         let image = self.images.get(idx as usize).copied().unwrap_or(0);
@@ -5384,7 +5708,7 @@ impl HalSurface {
             swapchain: self.swapchain,
             image,
             image_index: idx,
-            render_finished: self.render_finished,
+            render_finished,
             format: self.format,
             width: self.width,
             height: self.height,
@@ -5434,6 +5758,7 @@ impl HalSurfaceTexture {
                 height: self.height,
                 sample_count: 1,
                 is_swapchain: true,
+                _image: None,
             })),
         }
     }

@@ -108,8 +108,8 @@ const OP_IMAGE_SAMPLE_DREF_EXPLICIT_LOD: u16 = 90;
 const OP_IMAGE_FETCH: u16 = 95;
 const OP_IMAGE_READ: u16 = 98;
 const OP_IMAGE_WRITE: u16 = 99;
-const OP_IMAGE_QUERY_SIZE_LOD: u16 = 104;
-const OP_IMAGE_QUERY_SIZE: u16 = 103;
+const OP_IMAGE_QUERY_SIZE_LOD: u16 = 103;
+const OP_IMAGE_QUERY_SIZE: u16 = 104;
 const OP_IMAGE_QUERY_LEVELS: u16 = 106;
 const OP_QUANTIZE_TO_F16: u16 = 116;
 const OP_BITCAST: u16 = 124;
@@ -123,7 +123,7 @@ const OP_VECTOR_TIMES_SCALAR: u16 = 142;
 const OP_MATRIX_TIMES_SCALAR: u16 = 143;
 const OP_VECTOR_TIMES_MATRIX: u16 = 144;
 const OP_MATRIX_TIMES_MATRIX: u16 = 146;
-const OP_ARRAY_LENGTH: u16 = 149;
+const OP_ARRAY_LENGTH: u16 = 68;
 const OP_ANY: u16 = 154;
 const OP_ALL: u16 = 155;
 const OP_LOGICAL_EQUAL: u16 = 164;
@@ -219,7 +219,8 @@ const DEC_OFFSET: u32 = 35;
 
 // BuiltIns
 const BUILTIN_POSITION: u32 = 0;
-const BUILTIN_FRONT_FACING: u32 = 15;
+const BUILTIN_FRAG_COORD: u32 = 15;
+const BUILTIN_FRONT_FACING: u32 = 17;
 const BUILTIN_FRAG_DEPTH: u32 = 22;
 const BUILTIN_LOCAL_INVOCATION_ID: u32 = 27;
 const BUILTIN_GLOBAL_INVOCATION_ID: u32 = 28;
@@ -304,6 +305,9 @@ struct SpirvBuilder {
     struct_fields: HashMap<u32, Vec<(String, u32)>>,
     globals: HashMap<String, VarInfo>,
     helper_fns: HashMap<String, (u32, u32)>, // name -> (fn_id, ret_ty_id)
+    helper_fn_params: HashMap<String, Vec<u32>>, // name -> parameter type ids
+    consts: HashMap<String, (Option<TypeExpr>, Expr)>, // module-level `const` declarations
+    cur_ret_ty: Option<u32>,                 // return type of the helper fn being emitted
     array_elem_types: HashMap<u32, u32>,     // OpTypeArray id -> elem type id
     fn_vars: Vec<u32>,                       // Function-scoped OpVariable instructions
     uses_subgroups: bool,
@@ -311,6 +315,13 @@ struct SpirvBuilder {
     uses_derivative_control: bool,
     /// Pointee type of the pointer most recently produced by `emit_lvalue_ptr`.
     last_lvalue_ty: Option<u32>,
+    /// OpTypeRuntimeArray ids (never loaded as whole values).
+    runtime_array_types: Vec<u32>,
+    /// Buffer variable id -> its Block struct type (the pointee of the variable).
+    block_types: HashMap<u32, u32>,
+    /// Storage class of variables that are not Function-scoped but live in `local_vars`
+    /// (entry-point Input variables).
+    var_storage: HashMap<u32, u32>,
 }
 
 impl SpirvBuilder {
@@ -318,6 +329,10 @@ impl SpirvBuilder {
         let mut structs = HashMap::new();
         for st in module.structs.iter() {
             structs.insert(st.name.clone(), st.clone());
+        }
+        let mut consts = HashMap::new();
+        for c in module.consts.iter() {
+            consts.insert(c.name.clone(), (c.ty.clone(), c.value.clone()));
         }
         SpirvBuilder {
             next_id: 2,
@@ -334,12 +349,18 @@ impl SpirvBuilder {
             struct_fields: HashMap::new(),
             globals: HashMap::new(),
             helper_fns: HashMap::new(),
+            helper_fn_params: HashMap::new(),
+            consts,
+            cur_ret_ty: None,
             array_elem_types: HashMap::new(),
             fn_vars: Vec::new(),
             uses_subgroups: false,
             uses_image_query: false,
             uses_derivative_control: false,
             last_lvalue_ty: None,
+            runtime_array_types: Vec::new(),
+            block_types: HashMap::new(),
+            var_storage: HashMap::new(),
         }
     }
 
@@ -404,6 +425,8 @@ impl SpirvBuilder {
 
         if as_block {
             push_inst(&mut self.annotations, OP_DECORATE, &[id, DEC_BLOCK]);
+        }
+        {
             let mut off = 0u32;
             for (idx, f) in st.fields.iter().enumerate() {
                 let (a, sz) = self.align_and_size(&f.ty);
@@ -604,6 +627,23 @@ impl SpirvBuilder {
     }
 
     /// Converts a value between scalar kinds (per lane), e.g. `u32 -> f32`.
+    /// Converts `val` (of type `from_ty`) to `to_ty` when both are numeric scalars or
+    /// vectors with the same lane count; anything else is returned unchanged. This is how
+    /// abstract integer literals (i32 by default) take the type their context demands.
+    fn coerce(&mut self, body: &mut Vec<u32>, val: u32, from_ty: u32, to_ty: u32) -> u32 {
+        if from_ty == to_ty {
+            return val;
+        }
+        let (Some((fk, fl)), Some((tk, tl))) = (self.type_kind(from_ty), self.type_kind(to_ty))
+        else {
+            return val;
+        };
+        if fl != tl || fk == tk || fk == 'b' || tk == 'b' {
+            return val;
+        }
+        self.convert(body, val, fk, tk, fl)
+    }
+
     fn convert(
         &mut self,
         body: &mut Vec<u32>,
@@ -941,6 +981,10 @@ impl SpirvBuilder {
                     self.array_elem_types.insert(id, elem_id);
                     id
                 } else {
+                    let key = format!("rtarr_{}", elem_id);
+                    if let Some(&id) = self.type_cache.get(&key) {
+                        return id;
+                    }
                     let id = self.alloc_id();
                     push_inst(
                         &mut self.types_and_globals,
@@ -952,6 +996,9 @@ impl SpirvBuilder {
                         OP_DECORATE,
                         &[id, DEC_ARRAY_STRIDE, stride],
                     );
+                    self.type_cache.insert(key, id);
+                    self.array_elem_types.insert(id, elem_id);
+                    self.runtime_array_types.push(id);
                     id
                 }
             }
@@ -1064,6 +1111,7 @@ impl SpirvBuilder {
                             OP_MEMBER_DECORATE,
                             &[bt, 0, DEC_OFFSET, 0],
                         );
+                        self.struct_fields.insert(bt, vec![("0".to_string(), arr_ty)]);
                         (bt, Some(et))
                     } else {
                         let t = self.resolve_type(&g.ty);
@@ -1086,6 +1134,11 @@ impl SpirvBuilder {
                         OP_VARIABLE,
                         &[ptr_ty, var_id, SC_STORAGE_BUFFER],
                     );
+                    if g.space == AddressSpace::StorageRead {
+                        // NonWritable: lets vertex shaders read storage buffers without the
+                        // vertexPipelineStoresAndAtomics feature.
+                        push_inst(&mut self.annotations, OP_DECORATE, &[var_id, 24]);
+                    }
                     push_inst(
                         &mut self.annotations,
                         OP_DECORATE,
@@ -1108,6 +1161,7 @@ impl SpirvBuilder {
                             is_opaque: false,
                         },
                     );
+                    self.block_types.insert(var_id, block_ty);
                 }
                 AddressSpace::Uniform => {
                     let is_user_struct = self.structs.contains_key(&g.ty.name);
@@ -1124,6 +1178,7 @@ impl SpirvBuilder {
                             OP_MEMBER_DECORATE,
                             &[bt, 0, DEC_OFFSET, 0],
                         );
+                        self.struct_fields.insert(bt, vec![("0".to_string(), inner_ty)]);
                         (bt, inner_ty)
                     };
 
@@ -1156,6 +1211,7 @@ impl SpirvBuilder {
                             is_opaque: false,
                         },
                     );
+                    self.block_types.insert(var_id, block_ty);
                 }
                 _ => {}
             }
@@ -1188,6 +1244,7 @@ impl SpirvBuilder {
         let mut stmts_body = Vec::new();
         let mut local_vars: HashMap<String, (u32, u32)> = HashMap::new();
         let entry_out = EntryOut::None;
+        self.cur_ret_ty = if f.ret_ty.is_some() { Some(ret_ty) } else { None };
         let terminated = self.emit_stmts(
             &mut stmts_body,
             &f.body,
@@ -1197,6 +1254,7 @@ impl SpirvBuilder {
             None,
             f.ret_ty.is_some(),
         );
+        self.cur_ret_ty = None;
         fn_body.extend(std::mem::take(&mut self.fn_vars));
         fn_body.extend(stmts_body);
         if !terminated {
@@ -1212,7 +1270,15 @@ impl SpirvBuilder {
     }
 
     fn builtin_info(&mut self, name: &str) -> Option<(u32, u32)> {
+        self.builtin_info_for(name, ShaderStage::Vertex)
+    }
+
+    fn builtin_info_for(&mut self, name: &str, stage: ShaderStage) -> Option<(u32, u32)> {
         match name {
+            // In a fragment shader `@builtin(position)` is the fragment coordinate.
+            "position" if stage == ShaderStage::Fragment => {
+                Some((self.ty_vec("f32", 4), BUILTIN_FRAG_COORD))
+            }
             "global_invocation_id" => Some((self.ty_vec("u32", 3), BUILTIN_GLOBAL_INVOCATION_ID)),
             "local_invocation_id" => Some((self.ty_vec("u32", 3), BUILTIN_LOCAL_INVOCATION_ID)),
             "vertex_index" => Some((self.ty_u32(), BUILTIN_VERTEX_INDEX)),
@@ -1244,7 +1310,7 @@ impl SpirvBuilder {
 
         for p in f.params.iter() {
             if let Some(b) = get_builtin(&p.attrs) {
-                if let Some((ty_id, builtin_num)) = self.builtin_info(b) {
+                if let Some((ty_id, builtin_num)) = self.builtin_info_for(b, f.stage) {
                     let ptr_ty = self.ty_ptr(SC_INPUT, ty_id);
                     let var_id = self.alloc_id();
                     push_inst(
@@ -1259,6 +1325,7 @@ impl SpirvBuilder {
                     );
                     ep_interface_vars.push(var_id);
                     local_vars.insert(p.name.clone(), (var_id, ty_id));
+                    self.var_storage.insert(var_id, SC_INPUT);
                 }
             } else if let Some(loc) = get_attr_u32(&p.attrs, "location") {
                 let ty_id = self.resolve_type(&p.ty);
@@ -1276,6 +1343,7 @@ impl SpirvBuilder {
                 );
                 ep_interface_vars.push(var_id);
                 local_vars.insert(p.name.clone(), (var_id, ty_id));
+                self.var_storage.insert(var_id, SC_INPUT);
             } else if let Some(st) = self.structs.get(&p.ty.name).cloned() {
                 let struct_ty = self.ty_struct(&st.name, false).unwrap();
                 let mut field_vars = Vec::with_capacity(st.fields.len());
@@ -1289,7 +1357,7 @@ impl SpirvBuilder {
                         &[ptr_ty, var_id, SC_INPUT],
                     );
                     if let Some(b) = get_builtin(&field.attrs) {
-                        if let Some((_, bnum)) = self.builtin_info(b) {
+                        if let Some((_, bnum)) = self.builtin_info_for(b, f.stage) {
                             push_inst(
                                 &mut self.annotations,
                                 OP_DECORATE,
@@ -1445,19 +1513,31 @@ impl SpirvBuilder {
                 } => {
                     if *is_let {
                         if let Some(expr) = init {
-                            if let Some(pair) = self.emit_expr(body, expr, locals, local_vars) {
+                            if let Some((v, vt)) = self.emit_expr(body, expr, locals, local_vars) {
+                                let pair = match ty {
+                                    Some(t) => {
+                                        let dt = self.resolve_type(t);
+                                        (self.coerce(body, v, vt, dt), dt)
+                                    }
+                                    None => (v, vt),
+                                };
                                 locals.insert(name.clone(), pair);
                             }
                         }
                     } else {
-                        let init_val = match init {
+                        let mut init_val = match init {
                             Some(e) => self.emit_expr(body, e, locals, local_vars),
                             None => None,
                         };
-                        let val_ty = if let Some((_, t)) = init_val {
+                        let declared = ty.as_ref().map(|t| self.resolve_type(t));
+                        if let (Some((v, vt)), Some(dt)) = (init_val, declared) {
+                            let cv = self.coerce(body, v, vt, dt);
+                            init_val = Some((cv, dt));
+                        }
+                        let val_ty = if let Some(t) = declared {
                             t
-                        } else if let Some(t) = ty {
-                            self.resolve_type(t)
+                        } else if let Some((_, t)) = init_val {
+                            t
                         } else {
                             self.ty_f32()
                         };
@@ -1485,15 +1565,17 @@ impl SpirvBuilder {
                             rhs: Box::new(value.clone()),
                         }
                     };
-                    if let Some((val_id, _)) = self.emit_expr(body, &rhs_expr, locals, local_vars) {
+                    if let Some((val_id, val_ty)) = self.emit_expr(body, &rhs_expr, locals, local_vars) {
                         if let Expr::Ident(ref vname) = *target {
-                            if let Some(&(ptr_id, _)) = local_vars.get(vname) {
-                                push_inst(body, OP_STORE, &[ptr_id, val_id]);
+                            if let Some(&(ptr_id, var_ty)) = local_vars.get(vname) {
+                                let v = self.coerce(body, val_id, val_ty, var_ty);
+                                push_inst(body, OP_STORE, &[ptr_id, v]);
                                 continue;
                             }
                             if let Some(g) = self.globals.get(vname).cloned() {
                                 if g.storage_class == SC_WORKGROUP || g.storage_class == SC_PRIVATE {
-                                    push_inst(body, OP_STORE, &[g.var_id, val_id]);
+                                    let v = self.coerce(body, val_id, val_ty, g.val_ty_id);
+                                    push_inst(body, OP_STORE, &[g.var_id, v]);
                                     continue;
                                 }
                             }
@@ -1595,6 +1677,11 @@ impl SpirvBuilder {
                     push_inst(body, OP_BRANCH, &[header_lbl]);
                     push_inst(body, OP_LABEL, &[header_lbl]);
                     push_inst(body, OP_LOOP_MERGE, &[merge_lbl, cont_lbl, 0]);
+                    // OpLoopMerge must be followed directly by a branch: evaluate the
+                    // condition in its own block.
+                    let cond_lbl = self.alloc_id();
+                    push_inst(body, OP_BRANCH, &[cond_lbl]);
+                    push_inst(body, OP_LABEL, &[cond_lbl]);
                     let cond_id = self
                         .emit_expr(body, cond, locals, local_vars)
                         .map_or_else(|| self.const_bool_id(false), |(v, _)| v);
@@ -1648,6 +1735,9 @@ impl SpirvBuilder {
                     push_inst(body, OP_BRANCH, &[header_lbl]);
                     push_inst(body, OP_LABEL, &[header_lbl]);
                     push_inst(body, OP_LOOP_MERGE, &[merge_lbl, cont_lbl, 0]);
+                    let cond_lbl = self.alloc_id();
+                    push_inst(body, OP_BRANCH, &[cond_lbl]);
+                    push_inst(body, OP_LABEL, &[cond_lbl]);
                     let cond_id = if let Some(c) = cond {
                         self.emit_expr(body, c, locals, local_vars)
                             .map_or_else(|| self.const_bool_id(true), |(v, _)| v)
@@ -1709,7 +1799,11 @@ impl SpirvBuilder {
                 Stmt::Return(expr) => {
                     if returns_value {
                         if let Some(e) = expr {
-                            if let Some((v, _)) = self.emit_expr(body, e, locals, local_vars) {
+                            if let Some((v, vt)) = self.emit_expr(body, e, locals, local_vars) {
+                                let v = match self.cur_ret_ty {
+                                    Some(rt) => self.coerce(body, v, vt, rt),
+                                    None => v,
+                                };
                                 push_inst(body, OP_RETURN_VALUE, &[v]);
                                 return true;
                             }
@@ -1747,6 +1841,115 @@ impl SpirvBuilder {
         false
     }
 
+    /// Resolves an assignable / addressable expression to its variable, storage class, pointee
+    /// type and access-chain indices: locals, workgroup/private globals, buffer blocks (stepping
+    /// through the wrapper struct), struct members, array elements, matrix columns and vector
+    /// components, nested arbitrarily.
+    fn resolve_lvalue(
+        &mut self,
+        body: &mut Vec<u32>,
+        expr: &Expr,
+        locals: &HashMap<String, (u32, u32)>,
+        local_vars: &HashMap<String, (u32, u32)>,
+    ) -> Option<(u32, u32, u32, Vec<u32>)> {
+        match expr {
+            Expr::Unary { op, expr: inner } if op == "&" || op == "*" => {
+                self.resolve_lvalue(body, inner, locals, local_vars)
+            }
+            Expr::Ident(name) => {
+                if let Some(&(var_id, ty)) = local_vars.get(name) {
+                    let sc = self.var_storage.get(&var_id).copied().unwrap_or(SC_FUNCTION);
+                    return Some((var_id, sc, ty, Vec::new()));
+                }
+                let g = self.globals.get(name).cloned()?;
+                if g.is_opaque {
+                    return None;
+                }
+                if g.storage_class == SC_WORKGROUP || g.storage_class == SC_PRIVATE {
+                    return Some((g.var_id, g.storage_class, g.val_ty_id, Vec::new()));
+                }
+                let block_ty = self.block_types.get(&g.var_id).copied().unwrap_or(g.val_ty_id);
+                if g.is_direct_struct {
+                    return Some((g.var_id, g.storage_class, block_ty, Vec::new()));
+                }
+                // wrapper block `{ inner }`: step into member 0
+                let inner_ty = self
+                    .struct_fields
+                    .get(&block_ty)
+                    .and_then(|f| f.first().map(|x| x.1))?;
+                let zero = self.const_u32_id(0);
+                Some((g.var_id, g.storage_class, inner_ty, vec![zero]))
+            }
+            Expr::Field { base, field } => {
+                let (var, sc, ty, mut idx) = self.resolve_lvalue(body, base, locals, local_vars)?;
+                if let Some(fields) = self.struct_fields.get(&ty).cloned() {
+                    let (k, (_, fty)) = fields
+                        .iter()
+                        .enumerate()
+                        .find(|(_, (n, _))| n == field)?;
+                    let kid = self.const_u32_id(k as u32);
+                    idx.push(kid);
+                    return Some((var, sc, *fty, idx));
+                }
+                let lane = match field.as_str() {
+                    "x" | "r" => 0u32,
+                    "y" | "g" => 1u32,
+                    "z" | "b" => 2u32,
+                    "w" | "a" => 3u32,
+                    _ => return None,
+                };
+                let (kind, lanes) = self.type_kind(ty)?;
+                if lanes <= lane {
+                    return None;
+                }
+                let lid = self.const_u32_id(lane);
+                idx.push(lid);
+                let ety = self.ty_of_kind(kind, 1);
+                Some((var, sc, ety, idx))
+            }
+            Expr::Index { base, index } => {
+                let (var, sc, ty, mut idx) = self.resolve_lvalue(body, base, locals, local_vars)?;
+                let (iid, _) = self.emit_expr(body, index, locals, local_vars)?;
+                if let Some(&elem) = self.array_elem_types.get(&ty) {
+                    idx.push(iid);
+                    return Some((var, sc, elem, idx));
+                }
+                if let Some(n) = self.mat_dim(ty) {
+                    idx.push(iid);
+                    let col = self.ty_vec("f32", n);
+                    return Some((var, sc, col, idx));
+                }
+                if let Some((kind, lanes)) = self.type_kind(ty) {
+                    if lanes > 1 {
+                        idx.push(iid);
+                        let ety = self.ty_of_kind(kind, 1);
+                        return Some((var, sc, ety, idx));
+                    }
+                }
+                None
+            }
+            _ => None,
+        }
+    }
+
+    /// Whether `expr` is rooted in a pointer-backed variable (a `var`, a workgroup/private
+    /// global or a buffer), i.e. it can be read through an access chain.
+    fn rooted_in_pointer(&self, expr: &Expr, local_vars: &HashMap<String, (u32, u32)>) -> bool {
+        match expr {
+            Expr::Ident(name) => {
+                local_vars.contains_key(name)
+                    || self.globals.get(name).map(|g| !g.is_opaque).unwrap_or(false)
+            }
+            Expr::Field { base, .. } | Expr::Index { base, .. } => {
+                self.rooted_in_pointer(base, local_vars)
+            }
+            Expr::Unary { op, expr: inner } if op == "&" || op == "*" => {
+                self.rooted_in_pointer(inner, local_vars)
+            }
+            _ => false,
+        }
+    }
+
     fn emit_lvalue_ptr(
         &mut self,
         body: &mut Vec<u32>,
@@ -1754,123 +1957,35 @@ impl SpirvBuilder {
         locals: &HashMap<String, (u32, u32)>,
         local_vars: &HashMap<String, (u32, u32)>,
     ) -> Option<u32> {
-        if let Expr::Field { base, field } = expr {
-            if let Expr::Ident(ref vname) = **base {
-                // Single vector component of a `var` (local, workgroup or private).
-                let lane = match field.as_str() {
-                    "x" | "r" => Some(0u32),
-                    "y" | "g" => Some(1u32),
-                    "z" | "b" => Some(2u32),
-                    "w" | "a" => Some(3u32),
-                    _ => None,
-                };
-                if let Some(lane) = lane {
-                    let target = if let Some(&(var_id, vty)) = local_vars.get(vname) {
-                        Some((var_id, vty, SC_FUNCTION))
-                    } else if let Some(g) = self.globals.get(vname).cloned() {
-                        if g.storage_class == SC_WORKGROUP || g.storage_class == SC_PRIVATE {
-                            Some((g.var_id, g.val_ty_id, g.storage_class))
-                        } else {
-                            None
-                        }
-                    } else {
-                        None
-                    };
-                    if let Some((var_id, vty, sc)) = target {
-                        if let Some((kind, lanes)) = self.type_kind(vty) {
-                            if lanes > 1 && lane < lanes {
-                                let elem_ty = self.ty_of_kind(kind, 1);
-                                let idx_id = self.const_u32_id(lane);
-                                let ptr_ty = self.ty_ptr(sc, elem_ty);
-                                let chain = self.alloc_id();
-                                push_inst(body, OP_ACCESS_CHAIN, &[ptr_ty, chain, var_id, idx_id]);
-                                self.last_lvalue_ty = Some(elem_ty);
-                                return Some(chain);
-                            }
-                        }
-                    }
-                }
-                if let Some(&(var_id, struct_ty)) = local_vars.get(vname) {
-                    if let Some(fields) = self.struct_fields.get(&struct_ty).cloned() {
-                        if let Some((idx, (_, fty))) =
-                            fields.iter().enumerate().find(|(_, (fnm, _))| fnm == field)
-                        {
-                            let idx_id = self.const_u32_id(idx as u32);
-                            let ptr_ty = self.ty_ptr(SC_FUNCTION, *fty);
-                            let chain = self.alloc_id();
-                            push_inst(body, OP_ACCESS_CHAIN, &[ptr_ty, chain, var_id, idx_id]);
-                            self.last_lvalue_ty = Some(*fty);
-                            return Some(chain);
-                        }
-                    }
-                }
-                if let Some(ginfo) = self.globals.get(vname).cloned() {
-                    if ginfo.is_direct_struct {
-                        if let Some(fields) = self.struct_fields.get(&ginfo.val_ty_id).cloned() {
-                            if let Some((idx, (_, fty))) =
-                                fields.iter().enumerate().find(|(_, (fnm, _))| fnm == field)
-                            {
-                                let idx_id = self.const_u32_id(idx as u32);
-                                let ptr_ty = self.ty_ptr(ginfo.storage_class, *fty);
-                                let chain = self.alloc_id();
-                                push_inst(
-                                    body,
-                                    OP_ACCESS_CHAIN,
-                                    &[ptr_ty, chain, ginfo.var_id, idx_id],
-                                );
-                                self.last_lvalue_ty = Some(*fty);
-                                return Some(chain);
-                            }
-                        }
-                    }
-                }
-            }
+        let (var, sc, ty, idx) = self.resolve_lvalue(body, expr, locals, local_vars)?;
+        self.last_lvalue_ty = Some(ty);
+        if idx.is_empty() {
+            return Some(var);
         }
-        if let Expr::Index { base, index } = expr {
-            if let Expr::Ident(ref gname) = **base {
-                if let Some(ginfo) = self.globals.get(gname).cloned() {
-                    if ginfo.is_block_array {
-                        let elem_ty = ginfo.elem_ty_id?;
-                        let (idx_id, _) = self.emit_expr(body, index, locals, local_vars)?;
-                        let zero_id = self.const_u32_id(0);
-                        let ptr_ty = self.ty_ptr(ginfo.storage_class, elem_ty);
-                        let chain = self.alloc_id();
-                        push_inst(
-                            body,
-                            OP_ACCESS_CHAIN,
-                            &[ptr_ty, chain, ginfo.var_id, zero_id, idx_id],
-                        );
-                        self.last_lvalue_ty = Some(elem_ty);
-                        return Some(chain);
-                    }
-                    if let Some(elem_ty) = ginfo.elem_ty_id {
-                        // workgroup / private fixed array
-                        let (idx_id, _) = self.emit_expr(body, index, locals, local_vars)?;
-                        let ptr_ty = self.ty_ptr(ginfo.storage_class, elem_ty);
-                        let chain = self.alloc_id();
-                        push_inst(body, OP_ACCESS_CHAIN, &[ptr_ty, chain, ginfo.var_id, idx_id]);
-                        self.last_lvalue_ty = Some(elem_ty);
-                        return Some(chain);
-                    }
-                }
-                if let Some(&(var_id, arr_ty)) = local_vars.get(gname) {
-                    if let Some(&elem_ty) = self.array_elem_types.get(&arr_ty) {
-                        let (idx_id, _) = self.emit_expr(body, index, locals, local_vars)?;
-                        let ptr_ty = self.ty_ptr(SC_FUNCTION, elem_ty);
-                        let chain = self.alloc_id();
-                        push_inst(body, OP_ACCESS_CHAIN, &[ptr_ty, chain, var_id, idx_id]);
-                        self.last_lvalue_ty = Some(elem_ty);
-                        return Some(chain);
-                    }
-                }
-            }
+        let ptr_ty = self.ty_ptr(sc, ty);
+        let chain = self.alloc_id();
+        let mut ops = vec![ptr_ty, chain, var];
+        ops.extend_from_slice(&idx);
+        push_inst(body, OP_ACCESS_CHAIN, &ops);
+        Some(chain)
+    }
+
+    /// Loads a pointer-backed expression through an access chain.
+    fn load_through_chain(
+        &mut self,
+        body: &mut Vec<u32>,
+        expr: &Expr,
+        locals: &HashMap<String, (u32, u32)>,
+        local_vars: &HashMap<String, (u32, u32)>,
+    ) -> Option<(u32, u32)> {
+        let ptr = self.emit_lvalue_ptr(body, expr, locals, local_vars)?;
+        let ty = self.last_lvalue_ty?;
+        if self.runtime_array_types.contains(&ty) {
+            return None;
         }
-        if let Expr::Unary { op, expr: inner } = expr {
-            if op == "&" || op == "*" {
-                return self.emit_lvalue_ptr(body, inner, locals, local_vars);
-            }
-        }
-        None
+        let res = self.alloc_id();
+        push_inst(body, OP_LOAD, &[ty, res, ptr]);
+        Some((res, ty))
     }
 
     /// Pointer to the value named by an atomic / arrayLength argument (`&x`, `&buf[i]`, `&s.f`,
@@ -1969,6 +2084,15 @@ impl SpirvBuilder {
                         let v = self.splat(body, aid, ak, lanes);
                         args[i] = (v, self.ty_of_kind(ak, lanes));
                     }
+                }
+            }
+            if name != "ldexp" {
+                // abstract literals such as `max(x, 0)` follow the first argument's kind
+                let lead_ty = args[0].1;
+                for i in 1..args.len() {
+                    let (aid, aty) = args[i];
+                    let v = self.coerce(body, aid, aty, lead_ty);
+                    args[i] = (v, if v == aid { aty } else { lead_ty });
                 }
             }
         }
@@ -2471,9 +2595,28 @@ impl SpirvBuilder {
                 return Some((l0, lty0));
             }
         }
-        let (lk, ll) = self.type_kind(lty0)?;
-        let (rk, rl) = self.type_kind(rty0)?;
-        let kind = if lk == 'b' && rk == 'b' { 'b' } else if lk == 'f' || rk == 'f' { 'f' } else if lk == 'i' || rk == 'i' { 'i' } else { lk };
+        let (lk0, ll) = self.type_kind(lty0)?;
+        let (rk0, rl) = self.type_kind(rty0)?;
+        let kind = if lk0 == 'b' && rk0 == 'b' {
+            'b'
+        } else if lk0 == 'f' || rk0 == 'f' {
+            'f'
+        } else if lk0 == 'u' || rk0 == 'u' {
+            // i32 here can only be an abstract literal: it follows the u32 operand
+            'u'
+        } else {
+            lk0
+        };
+        let (l0, lk) = if lk0 != kind && lk0 != 'b' && kind != 'b' {
+            (self.convert(body, l0, lk0, kind, ll), kind)
+        } else {
+            (l0, lk0)
+        };
+        let (r0, rk) = if rk0 != kind && rk0 != 'b' && kind != 'b' {
+            (self.convert(body, r0, rk0, kind, rl), kind)
+        } else {
+            (r0, rk0)
+        };
         let lanes = ll.max(rl);
         // vector * scalar fast path
         if op == "*" && kind == 'f' && ll != rl && (ll == 1 || rl == 1) {
@@ -2559,13 +2702,13 @@ impl SpirvBuilder {
                     return Some(pair);
                 }
                 if let Some(g) = self.globals.get(name).cloned() {
-                    if g.is_opaque
-                        || g.storage_class == SC_WORKGROUP
-                        || g.storage_class == SC_PRIVATE
-                    {
+                    if g.is_opaque {
                         let loaded = self.alloc_id();
                         push_inst(body, OP_LOAD, &[g.val_ty_id, loaded, g.var_id]);
                         return Some((loaded, g.val_ty_id));
+                    }
+                    if let Some(v) = self.load_through_chain(body, expr, locals, local_vars) {
+                        return Some(v);
                     }
                     if !g.is_block_array {
                         let zero_id = self.const_u32_id(0);
@@ -2577,17 +2720,33 @@ impl SpirvBuilder {
                         return Some((res, g.val_ty_id));
                     }
                 }
+                // Module-level `const`: emit its initialiser in place (constant-folded by
+                // the driver), coerced to the declared type if there is one.
+                if let Some((cty, cexpr)) = self.consts.get(name).cloned() {
+                    if let Some((v, vt)) = self.emit_expr(body, &cexpr, locals, local_vars) {
+                        return Some(match cty {
+                            Some(ref ty) => {
+                                let dt = self.resolve_type(ty);
+                                (self.coerce(body, v, vt, dt), dt)
+                            }
+                            None => (v, vt),
+                        });
+                    }
+                }
                 None
             }
             Expr::IntLit(s) => {
-                if let Some(stripped) = s.strip_suffix('i') {
-                    let v = stripped.parse::<i64>().unwrap_or(0) as i32;
-                    let id = self.const_i32_id(v);
-                    return Some((id, self.ty_i32()));
+                if let Some(stripped) = s.strip_suffix('u') {
+                    let v = parse_u32_lit(stripped).unwrap_or(0);
+                    let id = self.const_u32_id(v);
+                    return Some((id, self.ty_u32()));
                 }
-                let v = parse_u32_lit(s).unwrap_or(0);
-                let id = self.const_u32_id(v);
-                Some((id, self.ty_u32()))
+                // Unsuffixed (abstract) and `i`-suffixed literals are i32; contexts that
+                // need u32 or f32 coerce them (see `coerce`).
+                let stripped = s.strip_suffix('i').unwrap_or(s);
+                let v = parse_u32_lit(stripped).unwrap_or(0) as i32;
+                let id = self.const_i32_id(v);
+                Some((id, self.ty_i32()))
             }
             Expr::FloatLit(s) => {
                 let cleaned = s.trim_end_matches('f').trim_end_matches('h');
@@ -2600,6 +2759,11 @@ impl SpirvBuilder {
                 Some((id, self.ty_bool()))
             }
             Expr::Field { base, field } => {
+                if self.rooted_in_pointer(expr, local_vars) {
+                    if let Some(v) = self.load_through_chain(body, expr, locals, local_vars) {
+                        return Some(v);
+                    }
+                }
                 // Direct member access on uniform / storage struct global: u.mvp
                 if let Expr::Ident(ref gname) = **base {
                     if let Some(ginfo) = self.globals.get(gname).cloned() {
@@ -2687,13 +2851,9 @@ impl SpirvBuilder {
                 }
             }
             Expr::Index { base, index } => {
-                if let Some(ptr) = self.emit_lvalue_ptr(body, expr, locals, local_vars) {
-                    if let Expr::Ident(ref gname) = **base {
-                        if let Some(elem_ty) = self.globals.get(gname).and_then(|g| g.elem_ty_id) {
-                            let res = self.alloc_id();
-                            push_inst(body, OP_LOAD, &[elem_ty, res, ptr]);
-                            return Some((res, elem_ty));
-                        }
+                if self.rooted_in_pointer(expr, local_vars) {
+                    if let Some(v) = self.load_through_chain(body, expr, locals, local_vars) {
+                        return Some(v);
                     }
                 }
                 let (base_id, base_ty) = self.emit_expr(body, base, locals, local_vars)?;
@@ -2825,10 +2985,15 @@ impl SpirvBuilder {
                     return Some((res, fty));
                 }
                 if let Some(&(fid, ret_ty)) = self.helper_fns.get(&callee.name) {
+                    let param_tys = self.helper_fn_params.get(&callee.name).cloned().unwrap_or_default();
                     let res = self.alloc_id();
                     let mut ops = vec![ret_ty, res, fid];
-                    for &(aid, _) in eval_args.iter() {
-                        ops.push(aid);
+                    for (i, &(aid, aty)) in eval_args.iter().enumerate() {
+                        let v = match param_tys.get(i) {
+                            Some(&pt) => self.coerce(body, aid, aty, pt),
+                            None => aid,
+                        };
+                        ops.push(v);
                     }
                     push_inst(body, OP_FUNCTION_CALL, &ops);
                     return Some((res, ret_ty));
@@ -3039,6 +3204,8 @@ pub(crate) fn emit_spirv(module: &Module) -> GpuResult<Vec<u32>> {
                 None => b.ty_void(),
             };
             b.helper_fns.insert(f.name.clone(), (fid, ret_ty));
+            let param_tys: Vec<u32> = f.params.iter().map(|p| b.resolve_type(&p.ty)).collect();
+            b.helper_fn_params.insert(f.name.clone(), param_tys);
             helper_ids.push((f, fid));
         }
     }

@@ -4642,3 +4642,230 @@ fn main(@builtin(local_invocation_id) lid: vec3<u32>) {
     }
     assert_eq!(count, 64, "storage atomicAdd across the workgroup");
 }
+
+/// 4x MSAA with two colour targets (Rgba8Unorm + R32Float) resolved into single-sample
+/// textures, plus alpha-to-coverage: the triangle edge must come out partially covered and a
+/// fullscreen alpha of 0.5 must cover roughly half the samples.
+#[test]
+fn msaa_mrt_resolve_and_alpha_to_coverage() {
+    let Some((device, queue)) = try_request_gpu() else {
+        return;
+    };
+    let wgsl = r#"
+struct Out {
+    @location(0) color: vec4<f32>,
+    @location(1) value: vec4<f32>,
+};
+
+@vertex
+fn vs_tri(@builtin(vertex_index) vid: u32) -> @builtin(position) vec4<f32> {
+    // lower-left half of the target, split by the diagonal
+    let pts = array<vec2<f32>, 3>(vec2<f32>(-1.0, -1.0), vec2<f32>(1.0, -1.0), vec2<f32>(-1.0, 1.0));
+    return vec4<f32>(pts[vid], 0.0, 1.0);
+}
+
+@vertex
+fn vs_full(@builtin(vertex_index) vid: u32) -> @builtin(position) vec4<f32> {
+    let pts = array<vec2<f32>, 3>(vec2<f32>(-1.0, -1.0), vec2<f32>(3.0, -1.0), vec2<f32>(-1.0, 3.0));
+    return vec4<f32>(pts[vid], 0.0, 1.0);
+}
+
+@fragment
+fn fs_mrt() -> Out {
+    var o: Out;
+    o.color = vec4<f32>(1.0, 0.0, 0.0, 1.0);
+    o.value = vec4<f32>(0.5, 0.0, 0.0, 0.0);
+    return o;
+}
+
+@fragment
+fn fs_half_alpha() -> @location(0) vec4<f32> {
+    return vec4<f32>(1.0, 0.0, 0.0, 0.5);
+}
+"#;
+    let shader = device
+        .create_shader_module(&ShaderModuleDescriptor {
+            label: Some("msaa_mrt"),
+            source: ShaderSource::Wgsl(wgsl),
+        })
+        .unwrap();
+    let ms = |a2c: bool| MultisampleState {
+        count: 4,
+        mask: !0u64,
+        alpha_to_coverage_enabled: a2c,
+    };
+    let mrt_targets = [
+        ColorTargetState::opaque(TextureFormat::Rgba8Unorm),
+        ColorTargetState::opaque(TextureFormat::R32Float),
+    ];
+    let mrt_pipe = device
+        .create_render_pipeline(&RenderPipelineDescriptor {
+            label: Some("mrt"),
+            layout: None,
+            vertex: VertexState {
+                module: &shader,
+                entry_point: "vs_tri",
+                buffers: &[],
+            },
+            primitive: PrimitiveState::default(),
+            depth_stencil: None,
+            multisample: ms(false),
+            fragment: Some(FragmentState {
+                module: &shader,
+                entry_point: "fs_mrt",
+                targets: &mrt_targets,
+            }),
+        })
+        .unwrap();
+    let a2c_targets = [ColorTargetState::opaque(TextureFormat::Rgba8Unorm)];
+    let a2c_pipe = device
+        .create_render_pipeline(&RenderPipelineDescriptor {
+            label: Some("a2c"),
+            layout: None,
+            vertex: VertexState {
+                module: &shader,
+                entry_point: "vs_full",
+                buffers: &[],
+            },
+            primitive: PrimitiveState::default(),
+            depth_stencil: None,
+            multisample: ms(true),
+            fragment: Some(FragmentState {
+                module: &shader,
+                entry_point: "fs_half_alpha",
+                targets: &a2c_targets,
+            }),
+        })
+        .unwrap();
+
+    // 64 texels x 4 bytes = 256-byte rows, valid for every backend's copy alignment.
+    let w = 64u32;
+    let h = 64u32;
+    let tex = |label: &str, format: TextureFormat, samples: u32, usage: TextureUsages| {
+        device
+            .create_texture(&TextureDescriptor {
+                label: Some(label),
+                size: Extent3d::d2(w, h),
+                mip_level_count: 1,
+                sample_count: samples,
+                dimension: TextureDimension::D2,
+                format,
+                usage,
+            })
+            .unwrap()
+    };
+    let resolved_usage = TextureUsages::RENDER_ATTACHMENT | TextureUsages::COPY_SRC;
+    let color_ms = tex("color_ms", TextureFormat::Rgba8Unorm, 4, TextureUsages::RENDER_ATTACHMENT);
+    let value_ms = tex("value_ms", TextureFormat::R32Float, 4, TextureUsages::RENDER_ATTACHMENT);
+    let color_1x = tex("color_1x", TextureFormat::Rgba8Unorm, 1, resolved_usage);
+    let value_1x = tex("value_1x", TextureFormat::R32Float, 1, resolved_usage);
+    let a2c_1x = tex("a2c_1x", TextureFormat::Rgba8Unorm, 1, resolved_usage);
+    let view = |t: &gpu::Texture| t.create_view(&TextureViewDescriptor::default()).unwrap();
+    let (color_ms_v, value_ms_v) = (view(&color_ms), view(&value_ms));
+    let (color_1x_v, value_1x_v, a2c_1x_v) = (view(&color_1x), view(&value_1x), view(&a2c_1x));
+
+    let mut enc = device.create_command_encoder(&CommandEncoderDescriptor::default());
+    {
+        let atts = [
+            RenderPassColorAttachment {
+                view: &color_ms_v,
+                resolve_target: Some(&color_1x_v),
+                load_op: LoadOp::Clear(Color::BLACK),
+                store_op: StoreOp::Store,
+            },
+            RenderPassColorAttachment {
+                view: &value_ms_v,
+                resolve_target: Some(&value_1x_v),
+                load_op: LoadOp::Clear(Color::TRANSPARENT),
+                store_op: StoreOp::Store,
+            },
+        ];
+        let mut pass = enc.begin_render_pass(&RenderPassDescriptor {
+            label: Some("mrt_pass"),
+            color_attachments: &atts,
+            depth_stencil_attachment: None,
+        });
+        pass.set_pipeline(&mrt_pipe);
+        pass.draw(3, 1, 0, 0);
+    }
+    {
+        let atts = [RenderPassColorAttachment {
+            view: &color_ms_v,
+            resolve_target: Some(&a2c_1x_v),
+            load_op: LoadOp::Clear(Color::BLACK),
+            store_op: StoreOp::Store,
+        }];
+        let mut pass = enc.begin_render_pass(&RenderPassDescriptor {
+            label: Some("a2c_pass"),
+            color_attachments: &atts,
+            depth_stencil_attachment: None,
+        });
+        pass.set_pipeline(&a2c_pipe);
+        pass.draw(3, 1, 0, 0);
+    }
+    let size = (w * h * 4) as u64;
+    let readback = |enc: &mut gpu::CommandEncoder, t: &gpu::Texture| {
+        let buf = device
+            .create_buffer(&BufferDescriptor {
+                label: None,
+                size,
+                usage: BufferUsages::COPY_DST | BufferUsages::MAP_READ,
+                mapped_at_creation: false,
+            })
+            .unwrap();
+        enc.copy_texture_to_buffer(
+            TexelCopyTextureInfo {
+                texture: t,
+                mip_level: 0,
+                origin: Origin3d::ZERO,
+                aspect: TextureAspect::All,
+            },
+            TexelCopyBufferInfo {
+                buffer: &buf,
+                layout: TexelCopyBufferLayout {
+                    offset: 0,
+                    bytes_per_row: Some(w * 4),
+                    rows_per_image: Some(h),
+                },
+            },
+            Extent3d::d2(w, h),
+        );
+        buf
+    };
+    let color_rb = readback(&mut enc, &color_1x);
+    let value_rb = readback(&mut enc, &value_1x);
+    let a2c_rb = readback(&mut enc, &a2c_1x);
+    queue.submit(vec![enc.finish()]).unwrap();
+
+    let color = color_rb.read_blocking(&device, 0, size).unwrap();
+    let value = value_rb.read_blocking(&device, 0, size).unwrap();
+    let a2c = a2c_rb.read_blocking(&device, 0, size).unwrap();
+    let red = |x: u32, y: u32| color[((y * w + x) * 4) as usize];
+    let val = |x: u32, y: u32| {
+        let i = ((y * w + x) * 4) as usize;
+        f32::from_le_bytes([value[i], value[i + 1], value[i + 2], value[i + 3]])
+    };
+    // Row 0 is the top: the triangle covers the bottom-left half.
+    assert_eq!(red(2, h - 3), 255, "inside the triangle");
+    assert_eq!(red(w - 3, 2), 0, "outside the triangle");
+    assert!((val(2, h - 3) - 0.5).abs() < 1e-6, "second target inside: {}", val(2, h - 3));
+    assert_eq!(val(w - 3, 2), 0.0, "second target outside");
+    let mut partial_color = 0;
+    let mut partial_value = 0;
+    for x in 0..w {
+        let y = x; // the diagonal edge
+        let r = red(x, y);
+        if r > 0 && r < 255 {
+            partial_color += 1;
+        }
+        let v = val(x, y);
+        if v > 0.0 && v < 0.5 {
+            partial_value += 1;
+        }
+    }
+    assert!(partial_color > w / 4, "edge pixels should be partially covered, got {}", partial_color);
+    assert!(partial_value > w / 4, "edge pixels of the R32Float target, got {}", partial_value);
+    let mid = (((h / 2) * w + w / 2) * 4) as usize;
+    let a = a2c[mid];
+    assert!(a > 80 && a < 176, "alpha 0.5 with alpha-to-coverage should cover ~half the samples, got {}", a);
+}
