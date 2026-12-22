@@ -1519,8 +1519,11 @@ struct VkDebugUtilsMessengerCreateInfoEXT {
     p_user_data: *mut u8,
 }
 
+// Used only as `let` type annotations, which the dead-code lint does not count.
+#[allow(dead_code)]
 type FnEnumerateInstanceLayerProperties =
     extern "C" fn(*mut u32, *mut VkLayerProperties) -> VkResult;
+#[allow(dead_code)]
 type FnCreateDebugUtilsMessengerEXT = extern "C" fn(
     VkInstance,
     *const VkDebugUtilsMessengerCreateInfoEXT,
@@ -4714,8 +4717,7 @@ impl HalDevice {
                                         let sampled = vi
                                             ._image
                                             .as_ref()
-                                            .map(|im| im.sampled)
-                                            .unwrap_or(false);
+                                            .map_or(false, |im| im.sampled);
                                         let final_layout = if vi.is_swapchain {
                                             1000001002u32 // VK_IMAGE_LAYOUT_PRESENT_SRC_KHR
                                         } else if sampled {
@@ -4726,8 +4728,7 @@ impl HalDevice {
                                         let tracked = vi
                                             ._image
                                             .as_ref()
-                                            .map(|im| *im.layout.lock().unwrap())
-                                            .unwrap_or(0);
+                                            .map_or(0, |im| *im.layout.lock().unwrap());
                                         let initial_layout = if load_op == 0 { tracked } else { 0 };
                                         if let Some(ref im) = vi._image {
                                             post_layouts.push((im.clone(), final_layout));
@@ -4775,8 +4776,7 @@ impl HalDevice {
                                                     let r_sampled = rvi
                                                         ._image
                                                         .as_ref()
-                                                        .map(|im| im.sampled)
-                                                        .unwrap_or(false);
+                                                        .map_or(false, |im| im.sampled);
                                                     let r_final = if rvi.is_swapchain {
                                                         1000001002u32
                                                     } else if r_sampled {
@@ -4847,8 +4847,7 @@ impl HalDevice {
                                             let ds_tracked = ds_vi
                                                 ._image
                                                 .as_ref()
-                                                .map(|im| *im.layout.lock().unwrap())
-                                                .unwrap_or(0);
+                                                .map_or(0, |im| *im.layout.lock().unwrap());
                                             let ds_initial = if dload == 0 { ds_tracked } else { 0 };
                                             if let Some(ref im) = ds_vi._image {
                                                 post_layouts.push((im.clone(), 3));

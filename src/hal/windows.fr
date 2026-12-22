@@ -135,10 +135,8 @@ impl HalInstance {
     /// `FERO_GPU_BACKEND=vulkan` prefers Vulkan over Direct3D 12 when both are enabled
     /// (`dx12` is the default); anything else keeps the default order.
     fn prefer_vulkan() -> bool {
-        match std::env::var("FERO_GPU_BACKEND") {
-            Ok(v) => v.eq_ignore_ascii_case("vulkan") || v.eq_ignore_ascii_case("vk"),
-            Err(_) => false,
-        }
+        std::env::var("FERO_GPU_BACKEND")
+            .is_ok_and(|v| v.eq_ignore_ascii_case("vulkan") || v.eq_ignore_ascii_case("vk"))
     }
 
     pub(crate) fn request_adapter(&self, options: &RequestAdapterOptions) -> GpuResult<HalAdapter> {

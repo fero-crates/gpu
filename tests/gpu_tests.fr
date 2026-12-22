@@ -963,9 +963,8 @@ fn fs_main(in: VertexOut) -> @location(0) vec4<f32> {
 #[test]
 fn command_usage_validation_errors() {
     let instance = Instance::new(Backends::PRIMARY);
-    let adapter = match instance.request_adapter(&RequestAdapterOptions::default()) {
-        Ok(a) => a,
-        Err(_) => return,
+    let Ok(adapter) = instance.request_adapter(&RequestAdapterOptions::default()) else {
+        return;
     };
     let (device, queue) = adapter
         .request_device(&DeviceDescriptor::default())

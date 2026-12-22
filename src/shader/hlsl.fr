@@ -842,13 +842,6 @@ fn is_hlsl_matrix(ty: &str) -> bool {
     matches!(ty, "float2x2" | "float3x3" | "float4x4")
 }
 
-fn is_matrix_type(ty: &TypeExpr) -> bool {
-    matches!(
-        ty.name.as_str(),
-        "mat2x2" | "mat2x2f" | "mat3x3" | "mat3x3f" | "mat4x4" | "mat4x4f"
-    )
-}
-
 fn hlsl_ident(name: &str) -> String {
     match name {
         "in" | "out" | "inout" | "point" | "line" | "sample" | "linear" | "centroid"
@@ -978,8 +971,7 @@ fn emit_expr(expr: &Expr, module: &Module, env: &HashMap<String, String>) -> Str
             if callee.name.starts_with("atomic") && !rendered_args.is_empty() {
                 let signed = args
                     .first()
-                    .map(|a| storage_atomic_is_signed(a, module))
-                    .unwrap_or(false);
+                    .map_or(false, |a| storage_atomic_is_signed(a, module));
                 let tmp = if signed { "__fero_atomic_tmp_i" } else { "__fero_atomic_tmp_u" };
                 let target = &rendered_args[0];
                 match callee.name.as_str() {
@@ -2104,17 +2096,23 @@ fn resolve_uniform_access(
     }
 }
 
+/// What stays fixed while `gen_uniform_load_into` recurses: the uniform's name and the module.
+struct UniformLoadCtx<'a> {
+    g: &'a str,
+    module: &'a Module,
+}
+
 /// Writes statements assigning the value of `ty` at `reg` + `byte` to HLSL l-value `target`.
 fn gen_uniform_load_into(
     out: &mut String,
-    g: &str,
+    ctx: &UniformLoadCtx,
     ty: &TypeExpr,
     reg: &str,
     byte: u32,
     target: &str,
-    module: &Module,
     depth: usize,
 ) {
+    let (g, module) = (ctx.g, ctx.module);
     match classify_storage_ty(ty, module) {
         StorageTy::FixedArray(elem, n) => {
             let stride = array_stride(&elem, module, true);
@@ -2128,12 +2126,11 @@ fn gen_uniform_load_into(
             );
             gen_uniform_load_into(
                 out,
-                g,
+                ctx,
                 &elem,
                 &format!("({} + ({}u * {}))", r, stride / 16, i),
                 b,
                 &format!("{}[{}]", target, i),
-                module,
                 depth + 1,
             );
             out.push_str("    }\n");
@@ -2212,12 +2209,11 @@ fn emit_uniform_type_helpers(
                 if let Some((foff, fty)) = struct_field_offset(&st, &f.name, module, true) {
                     gen_uniform_load_into(
                         out,
-                        g,
+                        &UniformLoadCtx { g, module },
                         &fty,
                         "reg",
                         byte + foff,
                         &format!("v.{}", f.name),
-                        module,
                         0,
                     );
                 }
