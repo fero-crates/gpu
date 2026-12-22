@@ -5,7 +5,7 @@ Cross-platform, safe, WebGPU-inspired GPU compute and rendering library for Fero
 ## Features
 
 - **Safe, modern WebGPU-style API**: `Instance`, `Adapter`, `Device`, `Queue`, `Buffer`, `Texture`, `TextureView`, `Sampler`, `BindGroupLayout`, `BindGroup`, `PipelineLayout`, `ShaderModule`, `RenderPipeline`, `ComputePipeline`, `CommandEncoder`, `RenderPass`, `ComputePass`, `RenderBundle`, `QuerySet`, and `Surface`.
-- **Pure-Fero WGSL shader compiler**: Automatically compiles `ShaderSource::Wgsl` to Apple MSL, Khronos SPIR-V 1.3, and Microsoft HLSL SM 5.1, plus native `ShaderSource::Msl`, `ShaderSource::SpirV`, and `ShaderSource::Hlsl` passthrough. Storage and uniform buffers use the WGSL memory layout on every backend (the generated HLSL decodes storage buffers as `ByteAddressBuffer` and uniforms as raw `uint4` registers, so HLSL cbuffer packing never leaks into the data layout); on Direct3D 12 storage buffers are bound as raw views, so hand-written HLSL must declare them as `ByteAddressBuffer` / `RWByteAddressBuffer`.
+- **Pure-Fero WGSL shader compiler**: Automatically compiles `ShaderSource::Wgsl` to Apple MSL, Khronos SPIR-V 1.3, and Microsoft HLSL SM 5.1, covering the WGSL builtin-function surface on every backend (numeric, integer and bit manipulation, logical, matrix, data packing, derivative, texture sampling/load/store/query, atomic and synchronization builtins), plus native `ShaderSource::Msl`, `ShaderSource::SpirV`, and `ShaderSource::Hlsl` passthrough. Storage and uniform buffers use the WGSL memory layout on every backend (the generated HLSL decodes storage buffers as `ByteAddressBuffer` and uniforms as raw `uint4` registers, so HLSL cbuffer packing never leaks into the data layout); on Direct3D 12 storage buffers are bound as raw views, so hand-written HLSL must declare them as `ByteAddressBuffer` / `RWByteAddressBuffer`.
 - **Native OS backends**:
   - **macOS**: Native `Metal.framework` + `QuartzCore.framework` (`CAMetalLayer`) via Objective-C runtime.
   - **Windows**: Native Direct3D 12 (`d3d12.dll` / `dxgi.dll` / `d3dcompiler_47.dll`) and dynamic Vulkan 1.1 (`vulkan-1.dll`) with runtime backend selection (`Backends::DX12`, `Backends::VULKAN`).
@@ -59,16 +59,44 @@ Headless offscreen snapshot mode (renders to a 1280×800 PPM image without openi
 fero run --example singularity -- --snapshot frame.ppm 180 0
 ```
 
+### Misty Dawn Forest (`forest`)
+
+A 3D scene: a pine forest at daybreak with thick ground fog, a low sun and crepuscular light
+shafts (the Tyndall effect) breaking through the canopy, plus sunlit dust motes drifting in the
+beams. It exercises the 3D side of the API: instanced trunks and alpha-tested foliage cards
+from vertex/index buffers with instance data in storage buffers, a heightfield ground, a sun
+shadow map rendered to an `R32Float` target and read with `textureLoad`, a depth buffer, a
+compute pass for the dust, additive blending, and a per-pixel volumetric fog march that tests
+the shadow map at every step.
+
+```sh
+fero run --example forest
+```
+
+Drag the mouse to look around, `W`/`S`/`A`/`D` to walk, `F` cycles the fog density, `Space`
+pauses time. `fero run --example forest -- --snapshot forest.ppm 60` renders offscreen.
+
 ## Feature Flags
 
 All backends and the WGSL compiler are enabled by default (`default = ["wgsl", "vulkan", "dx12", "metal", "webgpu"]`). Disable `wgsl` when shipping precompiled native shaders, or select a single backend on Windows (`dx12` vs `vulkan`).
 
 ## Debugging
 
-Set `FERO_GPU_DEBUG=1` to enable the Direct3D 12 debug layer on Windows (requires the
-"Graphics Tools" optional feature). Validation messages are printed to stderr after every
-queue submission, which is the quickest way to find out why a device was removed
-(`DXGI_ERROR_DEVICE_REMOVED`, HRESULT `0x887a0005`).
+Set `FERO_GPU_DEBUG=1` to turn on the native API validation of whichever backend is in use;
+messages are printed to stderr prefixed with `[fero-gpu <backend>]`:
+
+- **Direct3D 12**: the D3D12 debug layer (requires the "Graphics Tools" optional Windows
+  feature). Messages are dumped after every queue submission, which is the quickest way to
+  find out why a device was removed (`DXGI_ERROR_DEVICE_REMOVED`, HRESULT `0x887a0005`).
+- **Vulkan**: `VK_LAYER_KHRONOS_validation` plus a `VK_EXT_debug_utils` messenger (requires
+  the Vulkan SDK or your distribution's validation-layers package; without them the backend
+  says so and runs unvalidated).
+- **Metal**: `MTL_DEBUG_LAYER=1` is set before the first Metal call, with errors and warnings
+  logged instead of aborting. Metal reads these variables when the framework initialises, so
+  if nothing shows up, export `MTL_DEBUG_LAYER=1` in the shell before launching.
+- **WebGPU**: nothing to enable; the browser reports validation errors in its console.
+
+Validation adds CPU overhead to every call: use it while developing, not in release builds.
 
 ## License
 
