@@ -2,6 +2,7 @@
 //! (`d3d12.dll`, `dxgi.dll`, `d3dcompiler_47.dll`, `kernel32.dll`) with zero third-party C deps.
 
 use std::{
+    collections::HashMap,
     ffi::CString,
     mem::transmute,
     ptr,
@@ -20,7 +21,8 @@ use crate::{
         RenderPipelineDescriptor, RequestAdapterOptions, SamplerDescriptor, ShaderSource,
         StencilFaceState, StencilOperation, SurfaceCapabilities, SurfaceConfiguration,
         SurfaceTarget, TexelCopyBufferLayout, TextureDescriptor, TextureDimension, TextureFormat,
-        TextureUsages, TextureViewDescriptor, TlasDescriptor, VertexFormat, VertexStepMode,
+        TextureUsages, TextureViewDescriptor, TextureViewDimension, TlasDescriptor, VertexFormat,
+        VertexStepMode,
     },
 };
 
@@ -96,6 +98,18 @@ const IID_IDXGISWAPCHAIN3: Guid = Guid {
     d2: 0xf1f8,
     d3: 0x4ab0,
     d4: [0xb2, 0x36, 0x7d, 0xa0, 0x17, 0x0e, 0xda, 0xb1],
+};
+const IID_ID3D12DEBUG: Guid = Guid {
+    d1: 0x344488b7,
+    d2: 0x6846,
+    d3: 0x474b,
+    d4: [0xb9, 0x89, 0xf0, 0x27, 0x44, 0x82, 0x45, 0xe0],
+};
+const IID_ID3D12INFOQUEUE: Guid = Guid {
+    d1: 0x0742a90b,
+    d2: 0xc387,
+    d3: 0x483f,
+    d4: [0xb9, 0x46, 0x30, 0xa7, 0xe4, 0xe6, 0x14, 0x58],
 };
 const IID_ID3D12DEVICE: Guid = Guid {
     d1: 0x189819f1,
@@ -510,6 +524,16 @@ struct D3d12ConstantBufferViewDesc {
     size_in_bytes: u32,
 }
 
+/// `D3D12_RENDER_TARGET_VIEW_DESC` with the `Texture2D` union member active.
+#[repr(C)]
+struct D3d12RenderTargetViewDesc {
+    format: u32,
+    view_dimension: u32,
+    mip_slice: u32,
+    plane_slice: u32,
+    _pad: [u32; 2],
+}
+
 #[repr(C)]
 struct D3d12BufferSrv {
     first_element: u64,
@@ -816,6 +840,9 @@ type FnD3dCompile = extern "C" fn(
 ) -> HResult;
 
 struct Dx12Runtime {
+    /// `FERO_GPU_DEBUG` was set: the D3D12 debug layer is enabled and validation messages are
+    /// printed to stderr after every submission.
+    debug: bool,
     factory: ComPtr,
     create_device: FnCreateDevice,
     serialize_root_sig: FnSerializeRootSig,
@@ -1183,8 +1210,22 @@ struct Dx12TextureInner {
     format: TextureFormat,
     width: u32,
     height: u32,
+    mip_level_count: u32,
+    array_layers: u32,
     usage: TextureUsages,
     dev: Arc<Dx12DeviceInner>,
+}
+
+/// `D3D12_SHADER_RESOURCE_VIEW_DESC` for texture views. The union starts at offset 16 (it is
+/// 8-byte aligned); `u` holds the active member's words.
+#[repr(C)]
+#[derive(Clone, Copy)]
+struct D3d12TexSrvDesc {
+    format: u32,
+    view_dimension: u32,
+    shader_4_component_mapping: u32,
+    _pad0: u32,
+    u: [u32; 6],
 }
 
 #[derive(Clone)]
@@ -1197,6 +1238,9 @@ struct Dx12TextureViewInner {
     format: TextureFormat,
     rtv_cpu: u64,
     dsv_cpu: u64,
+    /// Explicit SRV description when the view reinterprets the resource (format or dimension
+    /// override); `None` lets D3D12 derive the view from the resource.
+    srv_desc: Option<D3d12TexSrvDesc>,
     _dev: Arc<Dx12DeviceInner>,
 }
 
@@ -1292,6 +1336,29 @@ impl HalInstance {
             .ok_or_else(|| GpuError::NoAdapter("failed to load dxgi.dll".to_string()))?;
         let d3dcompiler = WinDll::load(b"d3dcompiler_47.dll\0");
 
+        // Opt-in D3D12 debug layer (must be enabled before the device is created).
+        let debug = std::env::var_os("FERO_GPU_DEBUG").is_some();
+        if debug {
+            let gdi = d3d12.sym(b"D3D12GetDebugInterface\0");
+            if !gdi.is_null() {
+                let get_debug: extern "C" fn(*const Guid, *mut ComRaw) -> HResult = transmute(gdi);
+                let mut dbg: ComRaw = ptr::null_mut();
+                let hr = get_debug(&IID_ID3D12DEBUG as *const Guid, &mut dbg as *mut ComRaw);
+                if hr == S_OK && !dbg.is_null() {
+                    // ID3D12Debug::EnableDebugLayer = 3
+                    let enable: extern "C" fn(ComRaw) = transmute(vtbl(dbg, 3));
+                    enable(dbg);
+                    drop(ComPtr::from_owned(dbg));
+                    eprintln!("[fero-gpu dx12] D3D12 debug layer enabled");
+                } else {
+                    eprintln!(
+                        "[fero-gpu dx12] D3D12GetDebugInterface failed with HRESULT 0x{:08x} (is the Graphics Tools optional feature installed?)",
+                        hr as u32
+                    );
+                }
+            }
+        }
+
         let cd_ptr = d3d12.sym(b"D3D12CreateDevice\0");
         let srs_ptr = d3d12.sym(b"D3D12SerializeRootSignature\0");
         let cfac_ptr = dxgi.sym(b"CreateDXGIFactory1\0");
@@ -1330,6 +1397,7 @@ impl HalInstance {
         };
 
         Ok(Arc::new(Dx12Runtime {
+            debug,
             _d3d12: d3d12,
             _dxgi: dxgi,
             _d3dcompiler: d3dcompiler,
@@ -1743,11 +1811,15 @@ impl HalDevice {
 
     pub(crate) fn create_buffer(&self, desc: &BufferDescriptor) -> GpuResult<HalBuffer> {
         let is_readback = desc.usage.contains(BufferUsages::MAP_READ);
-        let is_upload = desc.mapped_at_creation
-            || desc.usage.contains(BufferUsages::MAP_WRITE)
-            || (!is_readback
-                && !desc.usage.contains(BufferUsages::STORAGE)
-                && desc.usage.contains(BufferUsages::UNIFORM));
+        // STORAGE buffers need D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS, which only DEFAULT
+        // heap resources may carry: creating a UAV on an UPLOAD-heap resource removes the device.
+        // `mapped_at_creation` / MAP_WRITE writes to such buffers go through a staging upload
+        // in `HalBuffer::write_mapped`.
+        let is_storage = desc.usage.contains(BufferUsages::STORAGE);
+        let is_upload = !is_storage
+            && (desc.mapped_at_creation
+                || desc.usage.contains(BufferUsages::MAP_WRITE)
+                || (!is_readback && desc.usage.contains(BufferUsages::UNIFORM)));
         let (heap_ty, init_state, flags, cpu) = if is_readback {
             (3u32, 0x400u32, 0u32, true) // READBACK, COPY_DEST
         } else if is_upload {
@@ -1857,6 +1929,8 @@ impl HalDevice {
                 format: desc.format,
                 width: desc.size.width,
                 height: desc.size.height,
+                mip_level_count: desc.mip_level_count.max(1),
+                array_layers: desc.size.depth_or_array_layers.max(1),
                 usage: desc.usage,
             }),
         })
@@ -2420,6 +2494,7 @@ impl HalDevice {
         entries: &[BoundEntry],
         dynamic_offsets: &[u32],
         cursors: &mut (u32, u32),
+        states: &mut BufferStates,
     ) {
         let cmd_list = target.cmd_list;
         let is_compute = target.is_compute;
@@ -2466,6 +2541,22 @@ impl HalDevice {
                     let crate::hal::HalBuffer::Dx12(b) = buffer else {
                         continue;
                     };
+                    let wanted = match e.ty {
+                        BindingType::Buffer {
+                            ty: BufferBindingType::Uniform,
+                        } => RS_VERTEX_AND_CONSTANT_BUFFER,
+                        BindingType::Buffer {
+                            ty: BufferBindingType::Storage { read_only: true },
+                        } => {
+                            if is_compute {
+                                RS_NON_PIXEL_SHADER_RESOURCE
+                            } else {
+                                RS_NON_PIXEL_SHADER_RESOURCE | RS_PIXEL_SHADER_RESOURCE
+                            }
+                        }
+                        _ => RS_UNORDERED_ACCESS,
+                    };
+                    ensure_buffer_state(cmd_list, states, b, wanted);
                     let extra = if dyn_idx < dynamic_offsets.len() {
                         let v = dynamic_offsets[dyn_idx] as u64;
                         dyn_idx += 1;
@@ -2512,15 +2603,17 @@ impl HalDevice {
                         BindingType::Buffer {
                             ty: BufferBindingType::Storage { read_only: true },
                         } => {
+                            // Raw (ByteAddressBuffer) view: the WGSL->HLSL compiler addresses
+                            // storage buffers by byte offset, so no structure stride is needed.
                             let desc = D3d12ShaderResourceViewDesc {
-                                format: 0,
+                                format: DXGI_FORMAT_R32_TYPELESS,
                                 view_dimension: 1, // BUFFER
                                 shader_4_component_mapping: 5768,
                                 buffer: D3d12BufferSrv {
                                     first_element: (*offset + extra) / 4,
                                     num_elements: (byte_size / 4).max(1) as u32,
-                                    structure_byte_stride: 4,
-                                    flags: 0,
+                                    structure_byte_stride: 0,
+                                    flags: D3D12_BUFFER_FLAG_RAW,
                                 },
                                 _pad: 0,
                             };
@@ -2533,14 +2626,14 @@ impl HalDevice {
                         }
                         _ => {
                             let desc = D3d12UnorderedAccessViewDesc {
-                                format: 0,
+                                format: DXGI_FORMAT_R32_TYPELESS,
                                 view_dimension: 1, // BUFFER
                                 buffer: D3d12BufferUav {
                                     first_element: (*offset + extra) / 4,
                                     num_elements: (byte_size / 4).max(1) as u32,
-                                    structure_byte_stride: 4,
+                                    structure_byte_stride: 0,
                                     counter_offset_in_bytes: 0,
-                                    flags: 0,
+                                    flags: D3D12_BUFFER_FLAG_RAW,
                                 },
                             };
                             create_uav(
@@ -2584,7 +2677,7 @@ impl HalDevice {
                             create_srv(
                                 self.inner.device.raw(),
                                 v.inner.resource.resource.raw(),
-                                ptr::null(),
+                                tex_srv_desc_ptr(&v.inner),
                                 cpu_h,
                             );
                         }
@@ -2619,7 +2712,9 @@ impl HalDevice {
                         address_w: to_d3d12_address(smp.desc.address_mode_w),
                         mip_lod_bias: 0.0,
                         max_anisotropy: smp.desc.anisotropy_clamp.max(1) as u32,
-                        comparison_func: smp.desc.compare.map_or(8, to_d3d12_compare),
+                        // Non-comparison samplers must use D3D12_COMPARISON_FUNC_NEVER (1); any other
+                        // value is ignored by the hardware but flagged by the debug layer.
+                        comparison_func: smp.desc.compare.map_or(1, to_d3d12_compare),
                         border_color: [0.0, 0.0, 0.0, 0.0],
                         min_lod: smp.desc.lod_min_clamp,
                         max_lod: smp.desc.lod_max_clamp,
@@ -2642,7 +2737,7 @@ impl HalDevice {
                         create_srv(
                             self.inner.device.raw(),
                             v.inner.resource.resource.raw(),
-                            ptr::null(),
+                            tex_srv_desc_ptr(&v.inner),
                             cpu_h,
                         );
                     }
@@ -2652,20 +2747,26 @@ impl HalDevice {
                         let crate::hal::HalBuffer::Dx12(buf) = b else {
                             continue;
                         };
+                        let wanted = if is_compute {
+                            RS_NON_PIXEL_SHADER_RESOURCE
+                        } else {
+                            RS_NON_PIXEL_SHADER_RESOURCE | RS_PIXEL_SHADER_RESOURCE
+                        };
+                        ensure_buffer_state(cmd_list, states, buf, wanted);
                         let cpu_h =
                             cbv_cpu_base + (*cbv_cursor as u64) * (self.inner.cbv_inc as u64);
                         *cbv_cursor += 1;
                         wrote_cbv = true;
                         let sz = buf.inner.size;
                         let desc = D3d12ShaderResourceViewDesc {
-                            format: 0,
+                            format: DXGI_FORMAT_R32_TYPELESS,
                             view_dimension: 1, // BUFFER
                             shader_4_component_mapping: 5768,
                             buffer: D3d12BufferSrv {
                                 first_element: 0,
                                 num_elements: (sz / 4).max(1) as u32,
-                                structure_byte_stride: 4,
-                                flags: 0,
+                                structure_byte_stride: 0,
+                                flags: D3D12_BUFFER_FLAG_RAW,
                             },
                             _pad: 0,
                         };
@@ -2740,6 +2841,7 @@ impl HalDevice {
 
             let mut cursors: (u32, u32) = (0, 0);
             let mut temp_buffers: Vec<HalBuffer> = Vec::new();
+            let mut buf_states: BufferStates = BufferStates::new();
             let barrier_fn: extern "C" fn(ComRaw, u32, *const D3d12ResourceBarrier) =
                 transmute(vtbl(cl, 26));
             let copy_buf_fn: extern "C" fn(ComRaw, ComRaw, u64, ComRaw, u64, u64) =
@@ -2758,6 +2860,8 @@ impl HalDevice {
                             if let (crate::hal::HalBuffer::Dx12(s), crate::hal::HalBuffer::Dx12(d)) =
                                 (src, dst)
                             {
+                                ensure_buffer_state(cl, &mut buf_states, s, RS_COPY_SOURCE);
+                                ensure_buffer_state(cl, &mut buf_states, d, RS_COPY_DEST);
                                 copy_buf_fn(
                                     cl,
                                     d.inner.resource.raw(),
@@ -2788,12 +2892,15 @@ impl HalDevice {
                                 let rows = blocks_y * size.depth_or_array_layers.max(1);
 
                                 let (copy_src_raw, copy_src_off) = if (src_bpr % 256) == 0 {
+                                    ensure_buffer_state(cl, &mut buf_states, s, RS_COPY_SOURCE);
                                     (s.inner.resource.raw(), src_layout.offset)
                                 } else {
                                     let tmp_sz = (padded_bpr as u64) * (rows.max(1) as u64);
                                     let tmp =
                                         self.create_buffer_with_heap(tmp_sz, 1, 0, 0, false)?;
                                     let raw = tmp.inner.resource.raw();
+                                    ensure_buffer_state(cl, &mut buf_states, s, RS_COPY_SOURCE);
+                                    ensure_buffer_state(cl, &mut buf_states, &tmp, RS_COPY_DEST);
                                     for r in 0..rows {
                                         copy_buf_fn(
                                             cl,
@@ -2804,6 +2911,7 @@ impl HalDevice {
                                             row_bytes as u64,
                                         );
                                     }
+                                    ensure_buffer_state(cl, &mut buf_states, &tmp, RS_COPY_SOURCE);
                                     temp_buffers.push(tmp);
                                     (raw, 0u64)
                                 };
@@ -2905,12 +3013,14 @@ impl HalDevice {
 
                                 let needs_unpack = (dst_bpr % 256) != 0;
                                 let (copy_dst_raw, copy_dst_off) = if !needs_unpack {
+                                    ensure_buffer_state(cl, &mut buf_states, d, RS_COPY_DEST);
                                     (d.inner.resource.raw(), dst_layout.offset)
                                 } else {
                                     let tmp_sz = (padded_bpr as u64) * (rows.max(1) as u64);
                                     let tmp =
                                         self.create_buffer_with_heap(tmp_sz, 1, 0, 0, false)?;
                                     let raw = tmp.inner.resource.raw();
+                                    ensure_buffer_state(cl, &mut buf_states, &tmp, RS_COPY_DEST);
                                     temp_buffers.push(tmp);
                                     (raw, 0u64)
                                 };
@@ -2955,17 +3065,10 @@ impl HalDevice {
                                 );
 
                                 if needs_unpack {
-                                    let b_tmp = D3d12ResourceBarrier {
-                                        ty: 0,
-                                        flags: 0,
-                                        transition: D3d12ResourceTransitionBarrier {
-                                            p_resource: copy_dst_raw,
-                                            subresource: 0xffff_ffff,
-                                            state_before: 0x400, // COPY_DEST
-                                            state_after: 0x800,  // COPY_SOURCE
-                                        },
-                                    };
-                                    barrier_fn(cl, 1, &b_tmp as *const D3d12ResourceBarrier);
+                                    if let Some(tmp) = temp_buffers.last() {
+                                        ensure_buffer_state(cl, &mut buf_states, tmp, RS_COPY_SOURCE);
+                                    }
+                                    ensure_buffer_state(cl, &mut buf_states, d, RS_COPY_DEST);
                                     for r in 0..rows {
                                         copy_buf_fn(
                                             cl,
@@ -3085,6 +3188,7 @@ impl HalDevice {
                                             entries,
                                             dynamic_offsets,
                                             &mut cursors,
+                                            &mut buf_states,
                                         );
                                         uav_written = true;
                                     }
@@ -3100,6 +3204,7 @@ impl HalDevice {
                                         if let (Some(ref sig), crate::hal::HalBuffer::Dx12(ib)) =
                                             (&self.inner.dispatch_sig, indirect_buffer)
                                         {
+                                            ensure_buffer_state(cl, &mut buf_states, ib, RS_INDIRECT_ARGUMENT);
                                             let exec_ind: extern "C" fn(
                                                 ComRaw,
                                                 ComRaw,
@@ -3348,6 +3453,7 @@ impl HalDevice {
                                             entries,
                                             dynamic_offsets,
                                             &mut cursors,
+                                            &mut buf_states,
                                         );
                                     }
                                     RenderCmd::SetVertexBuffer {
@@ -3356,6 +3462,7 @@ impl HalDevice {
                                         offset,
                                     } => {
                                         if let crate::hal::HalBuffer::Dx12(b) = buffer {
+                                            ensure_buffer_state(cl, &mut buf_states, b, RS_VERTEX_AND_CONSTANT_BUFFER);
                                             let s_idx = *slot as usize;
                                             if bound_vbs.len() <= s_idx {
                                                 bound_vbs.resize(s_idx + 1, None);
@@ -3392,6 +3499,7 @@ impl HalDevice {
                                         offset,
                                     } => {
                                         if let crate::hal::HalBuffer::Dx12(b) = buffer {
+                                            ensure_buffer_state(cl, &mut buf_states, b, RS_INDEX_BUFFER);
                                             let ibv = D3d12IndexBufferView {
                                                 buffer_location: resource_gpu_va(
                                                     b.inner.resource.raw(),
@@ -3515,6 +3623,7 @@ impl HalDevice {
                                         if let (Some(ref sig), crate::hal::HalBuffer::Dx12(ib)) =
                                             (&self.inner.draw_sig, indirect_buffer)
                                         {
+                                            ensure_buffer_state(cl, &mut buf_states, ib, RS_INDIRECT_ARGUMENT);
                                             // ID3D12GraphicsCommandList::ExecuteIndirect = 59
                                             let exec_ind: extern "C" fn(
                                                 ComRaw,
@@ -3543,6 +3652,7 @@ impl HalDevice {
                                         if let (Some(ref sig), crate::hal::HalBuffer::Dx12(ib)) =
                                             (&self.inner.draw_indexed_sig, indirect_buffer)
                                         {
+                                            ensure_buffer_state(cl, &mut buf_states, ib, RS_INDIRECT_ARGUMENT);
                                             let exec_ind: extern "C" fn(
                                                 ComRaw,
                                                 ComRaw,
@@ -3622,6 +3732,7 @@ impl HalDevice {
                                 crate::hal::HalBuffer::Dx12(dst),
                             ) = (query_set, destination)
                             {
+                                ensure_buffer_state(cl, &mut buf_states, dst, RS_COPY_DEST);
                                 let qtype = match q.inner.ty {
                                     QueryType::Occlusion => 0u32,
                                     QueryType::Timestamp => 2u32,
@@ -3653,17 +3764,157 @@ impl HalDevice {
             }
 
             let close: extern "C" fn(ComRaw) -> HResult = transmute(vtbl(cl, 9));
-            let _ = close(cl);
+            let close_hr = close(cl);
+            if close_hr != S_OK {
+                if self.inner.rt.debug {
+                    dump_info_queue(self.inner.device.raw(), "submit");
+                }
+                return Err(GpuError::DeviceError(
+                    format!(
+                    "ID3D12GraphicsCommandList::Close failed with HRESULT 0x{:08x}",
+                    close_hr as u32
+                ),
+                ));
+            }
 
             let exec: extern "C" fn(ComRaw, u32, *const ComRaw) =
                 transmute(vtbl(self.inner.queue.raw(), 10));
             let lists: [ComRaw; 1] = [cl];
             exec(self.inner.queue.raw(), 1, lists.as_ptr());
             self.poll_wait();
+            if self.inner.rt.debug {
+                dump_info_queue(self.inner.device.raw(), "submit");
+            }
             drop(temp_buffers);
         }
         Ok(())
     }
+}
+
+/// `DXGI_FORMAT_R32_TYPELESS`, required for raw buffer views.
+const DXGI_FORMAT_R32_TYPELESS: u32 = 39;
+/// `D3D12_BUFFER_SRV_FLAG_RAW` / `D3D12_BUFFER_UAV_FLAG_RAW`.
+const D3D12_BUFFER_FLAG_RAW: u32 = 0x1;
+
+// D3D12_RESOURCE_STATES used for buffer transitions.
+const RS_COMMON: u32 = 0x0;
+const RS_VERTEX_AND_CONSTANT_BUFFER: u32 = 0x1;
+const RS_INDEX_BUFFER: u32 = 0x2;
+const RS_UNORDERED_ACCESS: u32 = 0x8;
+const RS_NON_PIXEL_SHADER_RESOURCE: u32 = 0x40;
+const RS_PIXEL_SHADER_RESOURCE: u32 = 0x80;
+const RS_INDIRECT_ARGUMENT: u32 = 0x200;
+const RS_COPY_DEST: u32 = 0x400;
+const RS_COPY_SOURCE: u32 = 0x800;
+
+/// Pointer to a view's explicit SRV description, or null to derive the view from the resource.
+fn tex_srv_desc_ptr(view: &Dx12TextureViewInner) -> *const D3d12ShaderResourceViewDesc {
+    match view.srv_desc {
+        Some(ref d) => d as *const D3d12TexSrvDesc as *const D3d12ShaderResourceViewDesc,
+        None => ptr::null(),
+    }
+}
+
+/// Per-submission resource state tracker for DEFAULT-heap buffers.
+///
+/// Every `submit` executes exactly one command list and waits for it, and D3D12 decays all
+/// buffers back to `COMMON` once `ExecuteCommandLists` completes, so tracking starts empty for
+/// each submission. A buffer in `COMMON` is implicitly promoted on first use (no barrier
+/// needed); any later change of usage records an explicit transition barrier. UPLOAD/READBACK
+/// heap buffers have a fixed state and are skipped.
+type BufferStates = HashMap<usize, u32>;
+
+unsafe fn ensure_buffer_state(
+    cl: ComRaw,
+    states: &mut BufferStates,
+    buf: &HalBuffer,
+    wanted: u32,
+) {
+    if buf.inner.cpu_accessible {
+        return;
+    }
+    let res = buf.inner.resource.raw();
+    let key = res as usize;
+    let cur = states.get(&key).copied().unwrap_or(RS_COMMON);
+    if cur == wanted {
+        return;
+    }
+    if cur != RS_COMMON {
+        let barrier_fn: extern "C" fn(ComRaw, u32, *const D3d12ResourceBarrier) =
+            transmute(vtbl(cl, 26));
+        let b = D3d12ResourceBarrier {
+            ty: 0, // TRANSITION
+            flags: 0,
+            transition: D3d12ResourceTransitionBarrier {
+                p_resource: res,
+                subresource: 0xffff_ffff,
+                state_before: cur,
+                state_after: wanted,
+            },
+        };
+        barrier_fn(cl, 1, &b as *const D3d12ResourceBarrier);
+    }
+    states.insert(key, wanted);
+}
+
+#[repr(C)]
+struct D3d12Message {
+    category: i32,
+    severity: i32,
+    id: i32,
+    p_description: *const u8,
+    description_byte_length: usize,
+}
+
+/// Prints and clears the D3D12 debug layer's stored messages (only when `FERO_GPU_DEBUG` is set).
+unsafe fn dump_info_queue(device: ComRaw, tag: &str) {
+    let qi: extern "C" fn(ComRaw, *const Guid, *mut ComRaw) -> HResult = transmute(vtbl(device, 0));
+    let mut iq_raw: ComRaw = ptr::null_mut();
+    if qi(device, &IID_ID3D12INFOQUEUE as *const Guid, &mut iq_raw as *mut ComRaw) != S_OK
+        || iq_raw.is_null()
+    {
+        return;
+    }
+    let iq = ComPtr::from_owned(iq_raw);
+    // ID3D12InfoQueue: ClearStoredMessages = 4, GetMessage = 5, GetNumStoredMessages = 8
+    let clear: extern "C" fn(ComRaw) = transmute(vtbl(iq.raw(), 4));
+    let get_msg: extern "C" fn(ComRaw, u64, *mut D3d12Message, *mut usize) -> HResult =
+        transmute(vtbl(iq.raw(), 5));
+    let get_num: extern "C" fn(ComRaw) -> u64 = transmute(vtbl(iq.raw(), 8));
+    let n = get_num(iq.raw());
+    for i in 0..n {
+        let mut len: usize = 0;
+        get_msg(iq.raw(), i, ptr::null_mut(), &mut len as *mut usize);
+        if len == 0 {
+            continue;
+        }
+        let mut buf = vec![0u8; len];
+        if get_msg(iq.raw(), i, buf.as_mut_ptr() as *mut D3d12Message, &mut len as *mut usize)
+            != S_OK
+        {
+            continue;
+        }
+        let m = &*(buf.as_ptr() as *const D3d12Message);
+        let sev = match m.severity {
+            0 => "CORRUPTION",
+            1 => "ERROR",
+            2 => "WARNING",
+            3 => "INFO",
+            _ => "MESSAGE",
+        };
+        let text = if m.p_description.is_null() {
+            String::new()
+        } else {
+            String::from_utf8_lossy(std::slice::from_raw_parts(
+                m.p_description,
+                m.description_byte_length,
+            ))
+            .trim_end_matches(char::from(0))
+            .to_string()
+        };
+        eprintln!("[fero-gpu dx12] {} {} (id {}): {}", tag, sev, m.id, text);
+    }
+    clear(iq.raw());
 }
 
 impl HalBuffer {
@@ -3674,9 +3925,12 @@ impl HalBuffer {
             ));
         }
         if !self.inner.cpu_accessible {
-            return Err(GpuError::Validation(
-                "cannot map default-heap DX12 buffer directly".to_string(),
-            ));
+            // DEFAULT-heap buffer (e.g. a STORAGE buffer created with `mapped_at_creation`):
+            // upload through a staging buffer instead of mapping.
+            let dev = HalDevice {
+                inner: self.inner._dev.clone(),
+            };
+            return dev.write_buffer(self, offset, data);
         }
         if data.is_empty() {
             return Ok(());
@@ -3742,15 +3996,38 @@ impl HalTexture {
                         + (slot as u64) * (self.inner.dev.rtv_inc as u64);
                     let create_rtv: extern "C" fn(ComRaw, ComRaw, *const u8, u64) =
                         transmute(vtbl(self.inner.dev.device.raw(), 20));
-                    create_rtv(
-                        self.inner.dev.device.raw(),
-                        self.inner.resource.raw(),
-                        ptr::null(),
-                        rtv_cpu,
-                    );
+                    if fmt != self.inner.format {
+                        // Reinterpreting view (e.g. an sRGB RTV over a UNORM swapchain
+                        // backbuffer): a null description would inherit the resource format.
+                        let desc = D3d12RenderTargetViewDesc {
+                            format: to_dxgi_format(fmt),
+                            view_dimension: 4, // D3D12_RTV_DIMENSION_TEXTURE2D
+                            mip_slice: 0,
+                            plane_slice: 0,
+                            _pad: [0; 2],
+                        };
+                        create_rtv(
+                            self.inner.dev.device.raw(),
+                            self.inner.resource.raw(),
+                            &desc as *const D3d12RenderTargetViewDesc as *const u8,
+                            rtv_cpu,
+                        );
+                    } else {
+                        create_rtv(
+                            self.inner.dev.device.raw(),
+                            self.inner.resource.raw(),
+                            ptr::null(),
+                            rtv_cpu,
+                        );
+                    }
                 }
             }
         }
+        let srv_desc = if fmt != self.inner.format || desc.dimension.is_some() {
+            Some(self.srv_desc_for(desc, fmt))
+        } else {
+            None
+        };
         Ok(HalTextureView {
             inner: Arc::new(Dx12TextureViewInner {
                 _dev: self.inner.dev.clone(),
@@ -3758,8 +4035,50 @@ impl HalTexture {
                 format: fmt,
                 rtv_cpu,
                 dsv_cpu,
+                srv_desc,
             }),
         })
+    }
+
+    /// Builds an explicit SRV description honouring the view's format, dimension and
+    /// mip / array ranges.
+    fn srv_desc_for(&self, desc: &TextureViewDescriptor, fmt: TextureFormat) -> D3d12TexSrvDesc {
+        let mip0 = desc
+            .base_mip_level
+            .min(self.inner.mip_level_count.saturating_sub(1));
+        let mips = desc
+            .mip_level_count
+            .unwrap_or(self.inner.mip_level_count - mip0)
+            .max(1);
+        let layer0 = desc
+            .base_array_layer
+            .min(self.inner.array_layers.saturating_sub(1));
+        let layers = desc
+            .array_layer_count
+            .unwrap_or(self.inner.array_layers - layer0)
+            .max(1);
+        let dim = desc.dimension.unwrap_or(if self.inner.array_layers > 1 {
+            TextureViewDimension::D2Array
+        } else {
+            TextureViewDimension::D2
+        });
+        let (view_dimension, u): (u32, [u32; 6]) = match dim {
+            TextureViewDimension::D1 => (2, [mip0, mips, 0, 0, 0, 0]),
+            TextureViewDimension::D2 => (4, [mip0, mips, 0, 0, 0, 0]),
+            TextureViewDimension::D2Array => (5, [mip0, mips, layer0, layers, 0, 0]),
+            TextureViewDimension::Cube => (9, [mip0, mips, 0, 0, 0, 0]),
+            TextureViewDimension::CubeArray => {
+                (10, [mip0, mips, layer0, (layers / 6).max(1), 0, 0])
+            }
+            TextureViewDimension::D3 => (8, [mip0, mips, 0, 0, 0, 0]),
+        };
+        D3d12TexSrvDesc {
+            format: to_dxgi_format(fmt),
+            view_dimension,
+            shader_4_component_mapping: 5768, // D3D12_DEFAULT_SHADER_4_COMPONENT_MAPPING
+            _pad0: 0,
+            u,
+        }
     }
 }
 
@@ -3885,12 +4204,20 @@ impl HalSurface {
                 ) == S_OK
                     && !res_raw.is_null()
                 {
+                    // The texture records the backbuffer's real (non-sRGB) format; the sRGB
+                    // surface format is applied by the RTV created in `create_view`.
                     buffers.push(Arc::new(Dx12TextureInner {
                         dev: device.inner.clone(),
                         resource: ComPtr::from_owned(res_raw),
-                        format: config.format,
+                        format: match config.format {
+                            TextureFormat::Bgra8UnormSrgb => TextureFormat::Bgra8Unorm,
+                            TextureFormat::Rgba8UnormSrgb => TextureFormat::Rgba8Unorm,
+                            other => other,
+                        },
                         width: config.width,
                         height: config.height,
+                        mip_level_count: 1,
+                        array_layers: 1,
                         usage: TextureUsages::RENDER_ATTACHMENT,
                     }));
                 }
@@ -3948,6 +4275,7 @@ impl HalSurfaceTexture {
                 format,
                 rtv_cpu: 0,
                 dsv_cpu: 0,
+                srv_desc: None,
             }),
         })
     }

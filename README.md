@@ -5,7 +5,7 @@ Cross-platform, safe, WebGPU-inspired GPU compute and rendering library for Fero
 ## Features
 
 - **Safe, modern WebGPU-style API**: `Instance`, `Adapter`, `Device`, `Queue`, `Buffer`, `Texture`, `TextureView`, `Sampler`, `BindGroupLayout`, `BindGroup`, `PipelineLayout`, `ShaderModule`, `RenderPipeline`, `ComputePipeline`, `CommandEncoder`, `RenderPass`, `ComputePass`, `RenderBundle`, `QuerySet`, and `Surface`.
-- **Pure-Fero WGSL shader compiler**: Automatically compiles `ShaderSource::Wgsl` to Apple MSL, Khronos SPIR-V 1.3, and Microsoft HLSL SM 5.1, plus native `ShaderSource::Msl`, `ShaderSource::SpirV`, and `ShaderSource::Hlsl` passthrough.
+- **Pure-Fero WGSL shader compiler**: Automatically compiles `ShaderSource::Wgsl` to Apple MSL, Khronos SPIR-V 1.3, and Microsoft HLSL SM 5.1, plus native `ShaderSource::Msl`, `ShaderSource::SpirV`, and `ShaderSource::Hlsl` passthrough. Storage and uniform buffers use the WGSL memory layout on every backend (the generated HLSL decodes storage buffers as `ByteAddressBuffer` and uniforms as raw `uint4` registers, so HLSL cbuffer packing never leaks into the data layout); on Direct3D 12 storage buffers are bound as raw views, so hand-written HLSL must declare them as `ByteAddressBuffer` / `RWByteAddressBuffer`.
 - **Native OS backends**:
   - **macOS**: Native `Metal.framework` + `QuartzCore.framework` (`CAMetalLayer`) via Objective-C runtime.
   - **Windows**: Native Direct3D 12 (`d3d12.dll` / `dxgi.dll` / `d3dcompiler_47.dll`) and dynamic Vulkan 1.1 (`vulkan-1.dll`) with runtime backend selection (`Backends::DX12`, `Backends::VULKAN`).
@@ -62,6 +62,13 @@ fero run --example singularity -- --snapshot frame.ppm 180 0
 ## Feature Flags
 
 All backends and the WGSL compiler are enabled by default (`default = ["wgsl", "vulkan", "dx12", "metal", "webgpu"]`). Disable `wgsl` when shipping precompiled native shaders, or select a single backend on Windows (`dx12` vs `vulkan`).
+
+## Debugging
+
+Set `FERO_GPU_DEBUG=1` to enable the Direct3D 12 debug layer on Windows (requires the
+"Graphics Tools" optional feature). Validation messages are printed to stderr after every
+queue submission, which is the quickest way to find out why a device was removed
+(`DXGI_ERROR_DEVICE_REMOVED`, HRESULT `0x887a0005`).
 
 ## License
 

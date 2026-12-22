@@ -222,8 +222,11 @@ fn main(@builtin(global_invocation_id) gid: vec3<u32>, @builtin(local_invocation
 }
 "#;
     let c_hlsl = wgsl_to_hlsl(compute_wgsl).unwrap();
-    assert!(c_hlsl.contains("StructuredBuffer<float> src : register(t0, space0);"));
-    assert!(c_hlsl.contains("RWStructuredBuffer<float> dst : register(u1, space0);"));
+    assert!(c_hlsl.contains("ByteAddressBuffer src : register(t0, space0);"));
+    assert!(c_hlsl.contains("RWByteAddressBuffer dst : register(u1, space0);"));
+    // Storage accesses are explicit byte-offset loads/stores (std430 stride 4 for f32).
+    assert!(c_hlsl.contains("asfloat(src.Load((0u + (4u * (uint)(gid.x)))))"));
+    assert!(c_hlsl.contains("dst.Store((0u + (4u * (uint)(gid.x))), asuint("));
     assert!(c_hlsl.contains("groupshared float shared_buf[64];"));
     assert!(c_hlsl.contains("[numthreads(64, 1, 1)]"));
     assert!(c_hlsl.contains("SV_DispatchThreadID"));
@@ -273,9 +276,13 @@ fn fs_main(in: VertexOut) -> @location(0) vec4<f32> {
     assert!(r_hlsl.contains("float4 pos : SV_Position;"));
     assert!(r_hlsl.contains("nointerpolation uint id : TEXCOORD1;"));
     assert!(r_hlsl.contains("uint vid : SV_VertexID"));
-    assert!(r_hlsl.contains("mul(u.mvp, float4(v.pos, 1.0))"));
+    // Uniforms are raw 16-byte registers decoded at WGSL offsets: mvp@0 (4 regs), tint@64.
+    assert!(r_hlsl.contains("uint4 u[5];"));
+    assert!(r_hlsl.contains("mul(__fero_uld_u_float4x4_b0(0u), float4(v.pos, 1.0))"));
+    assert!(r_hlsl.contains("float4x4 __fero_uld_u_float4x4_b0(uint reg) {"));
+    assert!(r_hlsl.contains("asfloat(u[(reg + 3u)].xyzw)"));
     assert!(r_hlsl.contains("tex.Sample(smp, _wgsl_in.uv)"));
-    assert!(r_hlsl.contains("lerp(s, u.tint, frac(_wgsl_in.uv.x))"));
+    assert!(r_hlsl.contains("lerp(s, asfloat(u[(0u + 4u)].xyzw), frac(_wgsl_in.uv.x))"));
     assert!(r_hlsl.contains(": SV_Target0"));
 
     assert!(matches!(
@@ -401,4 +408,95 @@ fn sub_reduce(
         pc += wc;
     }
     assert!(has_cap_gn && has_fadd && has_bcast && has_elect);
+}
+
+#[test]
+fn wgsl_to_hlsl_storage_std430_layout() {
+    let wgsl = r#"
+struct Q {
+    a: f32,
+    b: vec2<f32>,
+    c: vec3<f32>,
+    d: u32,
+    m: mat3x3<f32>,
+};
+
+struct Header {
+    count: atomic<u32>,
+    items: array<Q>,
+};
+
+@group(0) @binding(0) var<storage, read> src: array<Q>;
+@group(0) @binding(1) var<storage, read_write> dst: Header;
+
+@compute @workgroup_size(1, 1, 1)
+fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
+    let i = gid.x;
+    let q = src[i];
+    var r = q;
+    r.c = src[i].m * q.c;
+    dst.items[i] = r;
+    dst.items[i].d = q.d + 1u;
+    dst.items[i].b.y = 5.0;
+    let n = arrayLength(&src);
+    let prev = atomicAdd(&dst.count, 1u);
+    dst.items[i].a = f32(n) + f32(prev);
+}
+"#;
+    let hlsl = wgsl_to_hlsl(wgsl).unwrap();
+    // Q: a@0, b@8, c@16, d@28, m@32 (3 columns, 16-byte stride) -> size 80.
+    assert!(hlsl.contains("Q __fero_ld_src_Q(uint off) {"));
+    assert!(hlsl.contains("v.a = asfloat(src.Load((off + 0u)));"));
+    assert!(hlsl.contains("v.b = asfloat(src.Load2((off + 8u)));"));
+    assert!(hlsl.contains("v.c = asfloat(src.Load3((off + 16u)));"));
+    assert!(hlsl.contains("v.d = src.Load((off + 28u));"));
+    assert!(hlsl.contains("v.m = __fero_ld_src_float3x3((off + 32u));"));
+    assert!(hlsl.contains("transpose(float3x3(asfloat(src.Load3((off + 0u))), asfloat(src.Load3((off + 16u))), asfloat(src.Load3((off + 32u)))))"));
+    assert!(hlsl.contains("const Q q = __fero_ld_src_Q((0u + (80u * (uint)(i))));"));
+    // Matrix * vector loaded from storage uses mul().
+    assert!(hlsl.contains("r.c = mul(__fero_ld_src_float3x3("));
+    // Header: count@0, items@16 (array of Q aligned to 16).
+    assert!(hlsl.contains("__fero_st_dst_Q(((0u + 16u) + (80u * (uint)(i))), r);"));
+    assert!(hlsl.contains("dst.Store((((0u + 16u) + (80u * (uint)(i))) + 28u), (q.d + 1u));"));
+    // Component write is a read-modify-write of the containing vector.
+    assert!(hlsl.contains("{ float2 __fero_tmp = asfloat(dst.Load2((((0u + 16u) + (80u * (uint)(i))) + 8u))); __fero_tmp.y = 5.0; dst.Store2((((0u + 16u) + (80u * (uint)(i))) + 8u), asuint(__fero_tmp)); }"));
+    // arrayLength / atomics map onto GetDimensions and Interlocked* helpers.
+    assert!(hlsl.contains("((__fero_dims_src() - (0u)) / 80u)"));
+    assert!(hlsl.contains("__fero_atomic_add_dst((0u + 0u), 1u)"));
+    assert!(hlsl.contains("uint __fero_atomic_add_dst(uint off, uint v) { uint o; dst.InterlockedAdd(off, v, o); return o; }"));
+    // Runtime-sized array fields do not appear in the HLSL struct definition.
+    assert!(hlsl.contains("struct Header {\n    uint count;\n};"));
+}
+
+#[test]
+fn wgsl_to_hlsl_uniform_layout() {
+    let wgsl = r#"
+struct U {
+    a: f32,
+    b: vec2<f32>,
+    m2: mat2x2<f32>,
+    arr: array<vec2<f32>, 2>,
+    c: vec3<f32>,
+};
+
+@group(0) @binding(0) var<uniform> u: U;
+
+@vertex
+fn vs(@builtin(vertex_index) vid: u32) -> @builtin(position) vec4<f32> {
+    let w = u.arr[vid].x + u.b.y + u.a;
+    let p = u.m2 * u.b;
+    let col = u.m2[1];
+    return vec4<f32>(p.x + u.c.x, p.y + col.y, w, 1.0);
+}
+"#;
+    let hlsl = wgsl_to_hlsl(wgsl).unwrap();
+    // a@0, b@8, m2@16 (two 8-byte columns, one register), arr@32 (stride 16), c@64 -> 80 bytes.
+    assert!(hlsl.contains("uint4 u[5];"));
+    assert!(hlsl.contains("asfloat(u[((0u + 2u) + (1u * (uint)(vid)))].xy).x"));
+    assert!(hlsl.contains("asfloat(u[0u].zw).y"));
+    assert!(hlsl.contains("asfloat(u[0u].x)"));
+    assert!(hlsl.contains("mul(__fero_uld_u_float2x2_b0((0u + 1u)), asfloat(u[0u].zw))"));
+    assert!(hlsl.contains("return transpose(float2x2(asfloat(u[reg].xy), asfloat(u[reg].zw)));"));
+    assert!(hlsl.contains("const float2 col = asfloat(u[(0u + 1u)].zw);"));
+    assert!(hlsl.contains("asfloat(u[(0u + 4u)].xyz).x"));
 }

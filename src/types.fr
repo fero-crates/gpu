@@ -1116,6 +1116,10 @@ pub enum ShaderSource<'a> {
     /// Khronos SPIR-V binary words.
     SpirV(&'a [u32]),
     /// Microsoft HLSL (Shader Model 5.1+) source string for Direct3D 12.
+    ///
+    /// Storage buffer bindings (`BufferBindingType::Storage`) are bound as raw views, so the
+    /// shader must declare them as `ByteAddressBuffer` / `RWByteAddressBuffer` (not
+    /// `StructuredBuffer`), exactly like the HLSL generated from WGSL.
     Hlsl(&'a str),
 }
 

@@ -63,11 +63,14 @@ pub(crate) fn emit_hlsl(module: &Module) -> GpuResult<String> {
 
     // Module-level resources & workgroup shared memory
     for g in module.globals.iter() {
-        emit_global(&mut out, g);
+        emit_global(&mut out, g, module);
     }
     if !module.globals.is_empty() {
         out.push('\n');
     }
+
+    // Load/store helpers for storage buffers (std430 layout over ByteAddressBuffer)
+    emit_storage_helpers(&mut out, module);
 
     // Helper functions & shader entry points
     for f in module.functions.iter() {
@@ -81,6 +84,16 @@ pub(crate) fn emit_hlsl(module: &Module) -> GpuResult<String> {
 fn emit_struct(out: &mut String, st: &StructDecl, is_frag_output: bool) {
     let _ = writeln!(out, "struct {} {{", st.name);
     for field in st.fields.iter() {
+        if field.ty.name == "array" {
+            // Fixed-size arrays become C arrays; runtime-sized arrays only exist in storage
+            // buffers and are addressed by byte offset, so they have no HLSL member.
+            if let (Some(TypeArg::Type(elem)), Some(TypeArg::Int(n))) =
+                (field.ty.generics.first(), field.ty.generics.get(1))
+            {
+                let _ = writeln!(out, "    {} {}[{}];", hlsl_type(elem), field.name, n);
+            }
+            continue;
+        }
         out.push_str("    ");
         if has_flat_interpolate(&field.attrs) {
             out.push_str("nointerpolation ");
@@ -102,17 +115,19 @@ fn emit_struct(out: &mut String, st: &StructDecl, is_frag_output: bool) {
     out.push_str("};\n");
 }
 
-fn emit_global(out: &mut String, g: &GlobalVar) {
+fn emit_global(out: &mut String, g: &GlobalVar, module: &Module) {
+    // Resource names must not collide with HLSL keywords (`out`, `in`, `sample`, ...).
+    let name = hlsl_ident(&g.name);
     if g.space == AddressSpace::Workgroup {
         if g.ty.name == "array" && g.ty.generics.len() == 2 {
             if let (TypeArg::Type(ref elem), TypeArg::Int(n)) =
                 (&g.ty.generics[0], &g.ty.generics[1])
             {
-                let _ = writeln!(out, "groupshared {} {}[{}];", hlsl_type(elem), g.name, n);
+                let _ = writeln!(out, "groupshared {} {}[{}];", hlsl_type(elem), name, n);
                 return;
             }
         }
-        let _ = writeln!(out, "groupshared {} {};", hlsl_type(&g.ty), g.name);
+        let _ = writeln!(out, "groupshared {} {};", hlsl_type(&g.ty), name);
         return;
     }
 
@@ -135,7 +150,7 @@ fn emit_global(out: &mut String, g: &GlobalVar) {
         let _ = writeln!(
             out,
             "Texture2D<float4> {}{} : register(t{}, space{});",
-            g.name, count_str, binding, group
+            name, count_str, binding, group
         );
         return;
     }
@@ -143,7 +158,7 @@ fn emit_global(out: &mut String, g: &GlobalVar) {
         let _ = writeln!(
             out,
             "RaytracingAccelerationStructure {} : register(t{}, space{});",
-            g.name, binding, group
+            name, binding, group
         );
         return;
     }
@@ -155,7 +170,7 @@ fn emit_global(out: &mut String, g: &GlobalVar) {
         let _ = writeln!(
             out,
             "Texture2D<{}4> {} : register(t{}, space{});",
-            elem, g.name, binding, group
+            elem, name, binding, group
         );
         return;
     }
@@ -167,7 +182,7 @@ fn emit_global(out: &mut String, g: &GlobalVar) {
         let _ = writeln!(
             out,
             "TextureCube<{}4> {} : register(t{}, space{});",
-            elem, g.name, binding, group
+            elem, name, binding, group
         );
         return;
     }
@@ -179,7 +194,7 @@ fn emit_global(out: &mut String, g: &GlobalVar) {
         let _ = writeln!(
             out,
             "Texture2DArray<{}4> {} : register(t{}, space{});",
-            elem, g.name, binding, group
+            elem, name, binding, group
         );
         return;
     }
@@ -187,7 +202,7 @@ fn emit_global(out: &mut String, g: &GlobalVar) {
         let _ = writeln!(
             out,
             "RWTexture2D<float4> {} : register(u{}, space{});",
-            g.name, binding, group
+            name, binding, group
         );
         return;
     }
@@ -195,7 +210,7 @@ fn emit_global(out: &mut String, g: &GlobalVar) {
         let _ = writeln!(
             out,
             "Texture2D<float> {} : register(t{}, space{});",
-            g.name, binding, group
+            name, binding, group
         );
         return;
     }
@@ -203,7 +218,7 @@ fn emit_global(out: &mut String, g: &GlobalVar) {
         let _ = writeln!(
             out,
             "SamplerComparisonState {} : register(s{}, space{});",
-            g.name, binding, group
+            name, binding, group
         );
         return;
     }
@@ -211,51 +226,40 @@ fn emit_global(out: &mut String, g: &GlobalVar) {
         let _ = writeln!(
             out,
             "SamplerState {} : register(s{}, space{});",
-            g.name, binding, group
+            name, binding, group
         );
         return;
     }
 
     match g.space {
+        // Uniform buffers are exposed as raw 16-byte registers and decoded per access with
+        // WGSL uniform-layout offsets. HLSL's own cbuffer packing differs from WGSL (e.g. a
+        // vec2 after a f32, or mat2x2 taking two registers), so the struct is never declared
+        // as a cbuffer member.
         AddressSpace::Uniform => {
+            let (_, size) = std_layout(&g.ty, module, true);
+            let regs = ((size + 15) / 16).max(1);
             let _ = writeln!(
                 out,
-                "cbuffer __cb_{} : register(b{}, space{}) {{\n    {} {};\n}};",
-                g.name,
-                binding,
-                group,
-                hlsl_type(&g.ty),
-                g.name
+                "cbuffer __cb_{} : register(b{}, space{}) {{\n    uint4 {}[{}];\n}};",
+                name, binding, group, name, regs
             );
         }
+        // Storage buffers are raw byte-address buffers: every access is emitted as an
+        // explicit Load/Store at a WGSL std430 offset, so the memory layout matches the
+        // Metal and Vulkan backends exactly and the DX12 HAL can bind plain RAW views.
         AddressSpace::StorageRead => {
-            let elem = if g.ty.name == "array" {
-                match g.ty.generics.first() {
-                    Some(TypeArg::Type(t)) => hlsl_type(t),
-                    _ => "float".to_string(),
-                }
-            } else {
-                hlsl_type(&g.ty)
-            };
             let _ = writeln!(
                 out,
-                "StructuredBuffer<{}> {} : register(t{}, space{});",
-                elem, g.name, binding, group
+                "ByteAddressBuffer {} : register(t{}, space{});",
+                name, binding, group
             );
         }
         AddressSpace::StorageReadWrite => {
-            let elem = if g.ty.name == "array" {
-                match g.ty.generics.first() {
-                    Some(TypeArg::Type(t)) => hlsl_type(t),
-                    _ => "float".to_string(),
-                }
-            } else {
-                hlsl_type(&g.ty)
-            };
             let _ = writeln!(
                 out,
-                "RWStructuredBuffer<{}> {} : register(u{}, space{});",
-                elem, g.name, binding, group
+                "RWByteAddressBuffer {} : register(u{}, space{});",
+                name, binding, group
             );
         }
         _ => {}
@@ -407,6 +411,11 @@ fn emit_stmt(
         }
         Stmt::Assign { target, op, value } => {
             out.push_str(&pad);
+            if let Some(store) = emit_storage_assign(target, op, value, module) {
+                out.push_str(&store);
+                out.push_str(";\n");
+                return;
+            }
             out.push_str(&emit_expr(target, module));
             out.push(' ');
             out.push_str(op);
@@ -565,6 +574,9 @@ fn emit_inline_stmt(stmt: &Stmt, module: &Module, env: &mut HashMap<String, Stri
             }
         }
         Stmt::Assign { target, op, value } => {
+            if let Some(store) = emit_storage_assign(target, op, value, module) {
+                return store;
+            }
             format!(
                 "{} {} {}",
                 emit_expr(target, module),
@@ -625,13 +637,25 @@ fn infer_hlsl_type(expr: Option<&Expr>, module: &Module, env: &HashMap<String, S
             if let Some(elem) = bty.strip_prefix("array:") {
                 elem.to_string()
             } else {
-                hlsl_vec_scalar(&bty).to_string()
+                match bty.as_str() {
+                    "float2x2" => "float2".to_string(),
+                    "float3x3" => "float3".to_string(),
+                    "float4x4" => "float4".to_string(),
+                    _ => hlsl_vec_scalar(&bty).to_string(),
+                }
             }
         }
         Expr::Field { base, field } => {
             let bty = infer_hlsl_type(Some(base.as_ref()), module, env);
             if let Some(st) = module.structs.iter().find(|s| s.name == bty) {
                 if let Some(f) = st.fields.iter().find(|f| &f.name == field) {
+                    if f.ty.name == "array" {
+                        let elem = match f.ty.generics.first() {
+                            Some(TypeArg::Type(t)) => hlsl_type(t),
+                            _ => "float".to_string(),
+                        };
+                        return format!("array:{}", elem);
+                    }
                     return hlsl_type(&f.ty);
                 }
             }
@@ -690,6 +714,12 @@ fn infer_hlsl_type(expr: Option<&Expr>, module: &Module, env: &HashMap<String, S
 }
 
 fn expr_is_matrix(expr: &Expr, module: &Module) -> bool {
+    if let Some(a) = resolve_storage_access(expr, module) {
+        return a.tail.is_empty() && is_matrix_type(&a.ty);
+    }
+    if let Some(a) = resolve_uniform_access(expr, module) {
+        return a.tail.is_empty() && is_matrix_type(&a.ty);
+    }
     match expr {
         Expr::Ident(name) => module
             .globals
@@ -706,7 +736,20 @@ fn expr_is_matrix(expr: &Expr, module: &Module) -> bool {
                     }
                 }
             }
-            false
+            // Local struct values: treat `x.m` as a matrix when every struct that declares a
+            // field named `m` declares it with a matrix type.
+            let mut seen = false;
+            for st in module.structs.iter() {
+                for f in st.fields.iter() {
+                    if &f.name == field {
+                        if !is_matrix_type(&f.ty) {
+                            return false;
+                        }
+                        seen = true;
+                    }
+                }
+            }
+            seen
         }
         _ => false,
     }
@@ -729,6 +772,14 @@ fn hlsl_ident(name: &str) -> String {
 }
 
 fn emit_expr(expr: &Expr, module: &Module) -> String {
+    if matches!(expr, Expr::Ident(_) | Expr::Field { .. } | Expr::Index { .. }) {
+        if let Some(a) = resolve_storage_access(expr, module) {
+            return storage_access_load(&a, module);
+        }
+        if let Some(a) = resolve_uniform_access(expr, module) {
+            return uniform_access_load(&a, module);
+        }
+    }
     match expr {
         Expr::Ident(s) => hlsl_ident(s),
         Expr::IntLit(s) => s
@@ -753,7 +804,35 @@ fn emit_expr(expr: &Expr, module: &Module) -> String {
             format!("{}[{}]", emit_expr(base, module), emit_expr(index, module))
         }
         Expr::Call { callee, args } => {
-            let rendered_args: Vec<String> = args.iter().map(|a| emit_expr(a, module)).collect();
+            if callee.name == "arrayLength" && args.len() == 1 {
+                if let Some(a) = resolve_storage_access(&args[0], module) {
+                    if let Some(TypeArg::Type(elem)) = a.ty.generics.first() {
+                        if a.ty.name == "array" && a.ty.generics.len() == 1 {
+                            let stride = array_stride(elem, module, false).max(1);
+                            return format!(
+                                "((__fero_dims_{}() - ({})) / {}u)",
+                                a.global, a.off, stride
+                            );
+                        }
+                    }
+                }
+            }
+            if callee.name.starts_with("atomic") && !args.is_empty() {
+                if let Some(a) = resolve_storage_access(&args[0], module) {
+                    if let Some(code) = emit_storage_atomic(&callee.name, &a, &args[1..], module) {
+                        return code;
+                    }
+                }
+            }
+            let rendered_args: Vec<String> = args
+                .iter()
+                .map(|a| match a {
+                    // `&x` pointer arguments (atomics on workgroup memory) have no HLSL
+                    // counterpart; HLSL intrinsics take the l-value directly.
+                    Expr::Unary { op, expr } if op == "&" => emit_expr(expr, module),
+                    other => emit_expr(other, module),
+                })
+                .collect();
             if callee.name == "workgroupBarrier" && rendered_args.is_empty() {
                 return "GroupMemoryBarrierWithGroupSync()".to_string();
             }
@@ -888,7 +967,946 @@ fn hlsl_type(ty: &TypeExpr) -> String {
         "mat2x2" => "float2x2".to_string(),
         "mat3x3" => "float3x3".to_string(),
         "mat4x4" => "float4x4".to_string(),
+        "atomic" => match ty.generics.first() {
+            Some(TypeArg::Type(t)) => hlsl_type(t),
+            _ => "uint".to_string(),
+        },
         other => other.to_string(),
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Storage buffers: WGSL std430 layout over (RW)ByteAddressBuffer
+// ---------------------------------------------------------------------------
+
+/// Follows `alias` declarations until a concrete type is reached.
+fn resolve_alias<'a>(ty: &'a TypeExpr, module: &'a Module) -> &'a TypeExpr {
+    let mut cur = ty;
+    let mut guard = 0;
+    while guard < 16 && cur.generics.is_empty() {
+        match module.aliases.iter().find(|a| a.name == cur.name) {
+            Some(a) => cur = &a.ty,
+            None => break,
+        }
+        guard += 1;
+    }
+    cur
+}
+
+enum StorageTy {
+    /// HLSL scalar name: float / int / uint / bool
+    Scalar(String),
+    /// HLSL scalar name + component count
+    Vector(String, u32),
+    /// Square float matrix dimension
+    Matrix(u32),
+    Struct(String),
+    FixedArray(TypeExpr, u32),
+    RuntimeArray(TypeExpr),
+    Other,
+}
+
+fn scalar_hlsl_name(ty: &TypeExpr) -> String {
+    match ty.name.as_str() {
+        "i32" => "int".to_string(),
+        "u32" => "uint".to_string(),
+        "bool" => "bool".to_string(),
+        _ => "float".to_string(),
+    }
+}
+
+fn classify_storage_ty(ty: &TypeExpr, module: &Module) -> StorageTy {
+    let ty = resolve_alias(ty, module);
+    match ty.name.as_str() {
+        "f32" | "f16" | "i32" | "u32" | "bool" => StorageTy::Scalar(scalar_hlsl_name(ty)),
+        "atomic" => match ty.generics.first() {
+            Some(TypeArg::Type(t)) => StorageTy::Scalar(scalar_hlsl_name(t)),
+            _ => StorageTy::Scalar("uint".to_string()),
+        },
+        "vec2f" | "vec3f" | "vec4f" => {
+            StorageTy::Vector("float".to_string(), (ty.name.as_bytes()[3] - b'0') as u32)
+        }
+        "vec2u" | "vec3u" | "vec4u" => {
+            StorageTy::Vector("uint".to_string(), (ty.name.as_bytes()[3] - b'0') as u32)
+        }
+        "vec2i" | "vec3i" | "vec4i" => {
+            StorageTy::Vector("int".to_string(), (ty.name.as_bytes()[3] - b'0') as u32)
+        }
+        "vec2" | "vec3" | "vec4" => {
+            let scalar = match ty.generics.first() {
+                Some(TypeArg::Type(t)) => scalar_hlsl_name(t),
+                _ => "float".to_string(),
+            };
+            StorageTy::Vector(scalar, (ty.name.as_bytes()[3] - b'0') as u32)
+        }
+        "mat2x2" | "mat2x2f" => StorageTy::Matrix(2),
+        "mat3x3" | "mat3x3f" => StorageTy::Matrix(3),
+        "mat4x4" | "mat4x4f" => StorageTy::Matrix(4),
+        "array" => match (ty.generics.first(), ty.generics.get(1)) {
+            (Some(TypeArg::Type(e)), Some(TypeArg::Int(n))) => {
+                StorageTy::FixedArray(e.clone(), *n)
+            }
+            (Some(TypeArg::Type(e)), None) => StorageTy::RuntimeArray(e.clone()),
+            _ => StorageTy::Other,
+        },
+        other => {
+            if is_struct_name(other, &module.structs) {
+                StorageTy::Struct(other.to_string())
+            } else {
+                StorageTy::Other
+            }
+        }
+    }
+}
+
+fn round_up(v: u32, a: u32) -> u32 {
+    let a = a.max(1);
+    (v + a - 1) / a * a
+}
+
+/// WGSL alignment and size of a type in bytes.
+///
+/// `uniform` selects the uniform address-space rules (structs and array elements are
+/// 16-byte aligned); otherwise the storage (std430-like) rules apply.
+fn std_layout(ty: &TypeExpr, module: &Module, uniform: bool) -> (u32, u32) {
+    match classify_storage_ty(ty, module) {
+        StorageTy::Scalar(_) => (4, 4),
+        StorageTy::Vector(_, n) => match n {
+            2 => (8, 8),
+            3 => (16, 12),
+            _ => (16, 16),
+        },
+        StorageTy::Matrix(n) => {
+            // A matCxC is an array of C column vectors.
+            let (a, s) = match n {
+                2 => (8, 8),
+                3 => (16, 12),
+                _ => (16, 16),
+            };
+            (a, round_up(s, a) * n)
+        }
+        StorageTy::Struct(name) => {
+            let mut off = 0u32;
+            let mut max_align = 4u32;
+            if let Some(st) = module.structs.iter().find(|s| s.name == name) {
+                for f in st.fields.iter() {
+                    let (a, sz) = std_layout(&f.ty, module, uniform);
+                    if a > max_align {
+                        max_align = a;
+                    }
+                    off = round_up(off, a) + sz;
+                }
+            }
+            let align = if uniform {
+                round_up(max_align, 16)
+            } else {
+                max_align
+            };
+            (align, round_up(off, align).max(4))
+        }
+        StorageTy::FixedArray(elem, n) => {
+            let (a, _) = std_layout(&elem, module, uniform);
+            let align = if uniform { round_up(a, 16) } else { a };
+            (align, array_stride(&elem, module, uniform) * n)
+        }
+        StorageTy::RuntimeArray(elem) => {
+            let (a, _) = std_layout(&elem, module, uniform);
+            let align = if uniform { round_up(a, 16) } else { a };
+            (align, 0)
+        }
+        StorageTy::Other => (4, 4),
+    }
+}
+
+fn array_stride(elem: &TypeExpr, module: &Module, uniform: bool) -> u32 {
+    let (a, s) = std_layout(elem, module, uniform);
+    let stride = round_up(s, a);
+    if uniform {
+        round_up(stride, 16)
+    } else {
+        stride
+    }
+}
+
+fn matrix_column_stride(n: u32) -> u32 {
+    match n {
+        2 => 8,
+        _ => 16,
+    }
+}
+
+/// Byte offset and type of a struct field.
+fn struct_field_offset(
+    st: &StructDecl,
+    field: &str,
+    module: &Module,
+    uniform: bool,
+) -> Option<(u32, TypeExpr)> {
+    let mut off = 0u32;
+    for f in st.fields.iter() {
+        let (a, sz) = std_layout(&f.ty, module, uniform);
+        off = round_up(off, a);
+        if f.name == field {
+            return Some((off, f.ty.clone()));
+        }
+        off += sz;
+    }
+    None
+}
+
+/// Mangled type name used in helper function identifiers.
+fn storage_ty_mangle(ty: &TypeExpr, module: &Module) -> String {
+    let ty = resolve_alias(ty, module);
+    let raw = hlsl_type(ty);
+    let mut out = String::with_capacity(raw.len());
+    for ch in raw.chars() {
+        if ch.is_ascii_alphanumeric() || ch == '_' {
+            out.push(ch);
+        } else {
+            out.push('_');
+        }
+    }
+    out
+}
+
+fn is_storage_global(g: &GlobalVar) -> bool {
+    g.space == AddressSpace::StorageRead || g.space == AddressSpace::StorageReadWrite
+}
+
+/// A resolved access path into a storage buffer.
+struct StorageAccess {
+    global: String,
+    rw: bool,
+    /// Type of the addressed value (after alias resolution).
+    ty: TypeExpr,
+    /// HLSL `uint` expression for the byte offset.
+    off: String,
+    /// Swizzle / component indexing applied to the loaded value (e.g. `.xy`, `[2]`).
+    tail: String,
+}
+
+fn resolve_storage_access(expr: &Expr, module: &Module) -> Option<StorageAccess> {
+    match expr {
+        Expr::Ident(name) => {
+            let g = module
+                .globals
+                .iter()
+                .find(|g| &g.name == name && is_storage_global(g))?;
+            Some(StorageAccess {
+                global: hlsl_ident(&g.name),
+                rw: g.space == AddressSpace::StorageReadWrite,
+                ty: resolve_alias(&g.ty, module).clone(),
+                off: "0u".to_string(),
+                tail: String::new(),
+            })
+        }
+        Expr::Unary { op, expr } if op == "&" || op == "*" => {
+            resolve_storage_access(expr, module)
+        }
+        Expr::Field { base, field } => {
+            let mut a = resolve_storage_access(base, module)?;
+            if !a.tail.is_empty() {
+                a.tail.push('.');
+                a.tail.push_str(field);
+                return Some(a);
+            }
+            if let Some(st) = module.structs.iter().find(|s| s.name == a.ty.name) {
+                let (foff, fty) = struct_field_offset(st, field, module, false)?;
+                a.off = format!("({} + {}u)", a.off, foff);
+                a.ty = resolve_alias(&fty, module).clone();
+            } else {
+                a.tail = format!(".{}", field);
+            }
+            Some(a)
+        }
+        Expr::Index { base, index } => {
+            let mut a = resolve_storage_access(base, module)?;
+            let idx = emit_expr(index, module);
+            if !a.tail.is_empty() {
+                let _ = write!(a.tail, "[{}]", idx);
+                return Some(a);
+            }
+            match classify_storage_ty(&a.ty, module) {
+                StorageTy::FixedArray(elem, _) | StorageTy::RuntimeArray(elem) => {
+                    let stride = array_stride(&elem, module, false);
+                    a.off = format!("({} + ({}u * (uint)({})))", a.off, stride, idx);
+                    a.ty = resolve_alias(&elem, module).clone();
+                }
+                StorageTy::Matrix(n) => {
+                    a.off = format!(
+                        "({} + ({}u * (uint)({})))",
+                        a.off,
+                        matrix_column_stride(n),
+                        idx
+                    );
+                    a.ty = TypeExpr {
+                        name: format!("vec{}f", n),
+                        generics: Vec::new(),
+                    };
+                }
+                _ => {
+                    a.tail = format!("[{}]", idx);
+                }
+            }
+            Some(a)
+        }
+        _ => None,
+    }
+}
+
+fn load_cast(scalar: &str, raw: String) -> String {
+    match scalar {
+        "float" => format!("asfloat({})", raw),
+        "int" => format!("asint({})", raw),
+        "bool" => format!("({} != 0u)", raw),
+        _ => raw,
+    }
+}
+
+fn store_cast(scalar: &str, value: &str) -> String {
+    match scalar {
+        "float" | "int" => format!("asuint({})", value),
+        "bool" => format!("(({}) ? 1u : 0u)", value),
+        _ => value.to_string(),
+    }
+}
+
+/// HLSL expression loading a value of `ty` from storage buffer `g` at byte offset `off`.
+fn storage_load_expr(g: &str, ty: &TypeExpr, off: &str, module: &Module) -> String {
+    match classify_storage_ty(ty, module) {
+        StorageTy::Scalar(s) => load_cast(&s, format!("{}.Load({})", g, off)),
+        StorageTy::Vector(s, n) => load_cast(&s, format!("{}.Load{}({})", g, n, off)),
+        StorageTy::Matrix(_) | StorageTy::Struct(_) => {
+            format!("__fero_ld_{}_{}({})", g, storage_ty_mangle(ty, module), off)
+        }
+        // Whole-array values cannot be materialised in HLSL; callers index into them.
+        _ => g.to_string(),
+    }
+}
+
+/// HLSL statement (without trailing `;`) storing `value` of `ty` into storage buffer `g`.
+fn storage_store_stmt(g: &str, ty: &TypeExpr, off: &str, value: &str, module: &Module) -> String {
+    match classify_storage_ty(ty, module) {
+        StorageTy::Scalar(s) => format!("{}.Store({}, {})", g, off, store_cast(&s, value)),
+        StorageTy::Vector(s, n) => {
+            format!("{}.Store{}({}, {})", g, n, off, store_cast(&s, value))
+        }
+        StorageTy::Matrix(_) | StorageTy::Struct(_) => format!(
+            "__fero_st_{}_{}({}, {})",
+            g,
+            storage_ty_mangle(ty, module),
+            off,
+            value
+        ),
+        _ => String::new(),
+    }
+}
+
+fn storage_access_load(a: &StorageAccess, module: &Module) -> String {
+    format!(
+        "{}{}",
+        storage_load_expr(&a.global, &a.ty, &a.off, module),
+        a.tail
+    )
+}
+
+/// Emits an assignment whose target lives in a storage buffer, or `None` if `target` is not a
+/// storage access.
+fn emit_storage_assign(target: &Expr, op: &str, value: &Expr, module: &Module) -> Option<String> {
+    let a = resolve_storage_access(target, module)?;
+    if !a.rw {
+        return None;
+    }
+    let rhs = emit_expr(value, module);
+    if a.tail.is_empty() {
+        let v = if op == "=" {
+            rhs
+        } else {
+            let bin = op.trim_end_matches('=');
+            format!(
+                "({} {} ({}))",
+                storage_load_expr(&a.global, &a.ty, &a.off, module),
+                bin,
+                rhs
+            )
+        };
+        return Some(storage_store_stmt(&a.global, &a.ty, &a.off, &v, module));
+    }
+    // Component / swizzle write: read-modify-write the containing vector or matrix.
+    let t = hlsl_type(&a.ty);
+    Some(format!(
+        "{{ {} __fero_tmp = {}; __fero_tmp{} {} {}; {}; }}",
+        t,
+        storage_load_expr(&a.global, &a.ty, &a.off, module),
+        a.tail,
+        op,
+        rhs,
+        storage_store_stmt(&a.global, &a.ty, &a.off, "__fero_tmp", module)
+    ))
+}
+
+/// Atomic built-ins on `atomic<T>` values in storage buffers.
+fn emit_storage_atomic(
+    name: &str,
+    a: &StorageAccess,
+    rest: &[Expr],
+    module: &Module,
+) -> Option<String> {
+    let signed = match a.ty.generics.first() {
+        Some(TypeArg::Type(t)) => t.name == "i32",
+        _ => false,
+    };
+    let wrap_out = |raw: String| {
+        if signed {
+            format!("asint({})", raw)
+        } else {
+            raw
+        }
+    };
+    let value = |e: &Expr| {
+        let v = emit_expr(e, module);
+        if signed {
+            format!("asuint({})", v)
+        } else {
+            v
+        }
+    };
+    match name {
+        "atomicLoad" => Some(wrap_out(format!("{}.Load({})", a.global, a.off))),
+        "atomicStore" if rest.len() == 1 && a.rw => Some(format!(
+            "{}.Store({}, {})",
+            a.global,
+            a.off,
+            value(&rest[0])
+        )),
+        "atomicAdd" | "atomicSub" | "atomicMin" | "atomicMax" | "atomicAnd" | "atomicOr"
+        | "atomicXor" | "atomicExchange"
+            if rest.len() == 1 && a.rw =>
+        {
+            let op = name.trim_start_matches("atomic").to_ascii_lowercase();
+            Some(wrap_out(format!(
+                "__fero_atomic_{}_{}({}, {})",
+                op,
+                a.global,
+                a.off,
+                value(&rest[0])
+            )))
+        }
+        _ => None,
+    }
+}
+
+/// Writes statements assigning the value of `ty` at `off` to the HLSL l-value `target`.
+fn gen_load_into(
+    out: &mut String,
+    g: &str,
+    ty: &TypeExpr,
+    off: &str,
+    target: &str,
+    module: &Module,
+    depth: usize,
+) {
+    match classify_storage_ty(ty, module) {
+        StorageTy::FixedArray(elem, n) => {
+            let stride = array_stride(&elem, module, false);
+            let i = format!("__i{}", depth);
+            let _ = writeln!(
+                out,
+                "    for (uint {i} = 0u; {i} < {n}u; {i}++) {{",
+                i = i,
+                n = n
+            );
+            gen_load_into(
+                out,
+                g,
+                &elem,
+                &format!("({} + ({}u * {}))", off, stride, i),
+                &format!("{}[{}]", target, i),
+                module,
+                depth + 1,
+            );
+            out.push_str("    }\n");
+        }
+        StorageTy::RuntimeArray(_) | StorageTy::Other => {}
+        _ => {
+            let _ = writeln!(
+                out,
+                "    {} = {};",
+                target,
+                storage_load_expr(g, ty, off, module)
+            );
+        }
+    }
+}
+
+/// Writes statements storing the HLSL value `source` of `ty` at `off`.
+fn gen_store_from(
+    out: &mut String,
+    g: &str,
+    ty: &TypeExpr,
+    off: &str,
+    source: &str,
+    module: &Module,
+    depth: usize,
+) {
+    match classify_storage_ty(ty, module) {
+        StorageTy::FixedArray(elem, n) => {
+            let stride = array_stride(&elem, module, false);
+            let i = format!("__i{}", depth);
+            let _ = writeln!(
+                out,
+                "    for (uint {i} = 0u; {i} < {n}u; {i}++) {{",
+                i = i,
+                n = n
+            );
+            gen_store_from(
+                out,
+                g,
+                &elem,
+                &format!("({} + ({}u * {}))", off, stride, i),
+                &format!("{}[{}]", source, i),
+                module,
+                depth + 1,
+            );
+            out.push_str("    }\n");
+        }
+        StorageTy::RuntimeArray(_) | StorageTy::Other => {}
+        _ => {
+            let _ = writeln!(out, "    {};", storage_store_stmt(g, ty, off, source, module));
+        }
+    }
+}
+
+/// Emits load (and store for read-write buffers) helpers for every composite type reachable
+/// from storage global `g`, innermost types first.
+fn emit_type_helpers(
+    out: &mut String,
+    g: &str,
+    rw: bool,
+    ty: &TypeExpr,
+    module: &Module,
+    done: &mut Vec<String>,
+) {
+    match classify_storage_ty(ty, module) {
+        StorageTy::FixedArray(elem, _) | StorageTy::RuntimeArray(elem) => {
+            emit_type_helpers(out, g, rw, &elem, module, done);
+        }
+        StorageTy::Matrix(n) => {
+            let mangled = storage_ty_mangle(ty, module);
+            if done.iter().any(|d| d == &mangled) {
+                return;
+            }
+            done.push(mangled.clone());
+            let hty = hlsl_type(ty);
+            let cs = matrix_column_stride(n);
+            let mut cols = Vec::new();
+            for c in 0..n {
+                cols.push(format!("asfloat({}.Load{}((off + {}u)))", g, n, c * cs));
+            }
+            // HLSL constructors fill rows; WGSL stores columns, so transpose on the way in.
+            let _ = writeln!(
+                out,
+                "{} __fero_ld_{}_{}(uint off) {{\n    return transpose({}({}));\n}}",
+                hty,
+                g,
+                mangled,
+                hty,
+                cols.join(", ")
+            );
+            if rw {
+                let _ = writeln!(
+                    out,
+                    "void __fero_st_{}_{}(uint off, {} v) {{\n    {} t = transpose(v);",
+                    g, mangled, hty, hty
+                );
+                for c in 0..n {
+                    let _ = writeln!(
+                        out,
+                        "    {}.Store{}((off + {}u), asuint(t[{}]));",
+                        g,
+                        n,
+                        c * cs,
+                        c
+                    );
+                }
+                out.push_str("}\n");
+            }
+        }
+        StorageTy::Struct(name) => {
+            let mangled = storage_ty_mangle(ty, module);
+            if done.iter().any(|d| d == &mangled) {
+                return;
+            }
+            done.push(mangled.clone());
+            let Some(st) = module.structs.iter().find(|s| s.name == name).cloned() else {
+                return;
+            };
+            for f in st.fields.iter() {
+                emit_type_helpers(out, g, rw, &f.ty, module, done);
+            }
+            let _ = writeln!(
+                out,
+                "{} __fero_ld_{}_{}(uint off) {{\n    {} v;",
+                name, g, mangled, name
+            );
+            for f in st.fields.iter() {
+                if let Some((foff, fty)) = struct_field_offset(&st, &f.name, module, false) {
+                    gen_load_into(
+                        out,
+                        g,
+                        &fty,
+                        &format!("(off + {}u)", foff),
+                        &format!("v.{}", f.name),
+                        module,
+                        0,
+                    );
+                }
+            }
+            out.push_str("    return v;\n}\n");
+            if rw {
+                let _ = writeln!(
+                    out,
+                    "void __fero_st_{}_{}(uint off, {} v) {{",
+                    g, mangled, name
+                );
+                for f in st.fields.iter() {
+                    if let Some((foff, fty)) = struct_field_offset(&st, &f.name, module, false) {
+                        gen_store_from(
+                            out,
+                            g,
+                            &fty,
+                            &format!("(off + {}u)", foff),
+                            &format!("v.{}", f.name),
+                            module,
+                            0,
+                        );
+                    }
+                }
+                out.push_str("}\n");
+            }
+        }
+        _ => {}
+    }
+}
+
+fn emit_storage_helpers(out: &mut String, module: &Module) {
+    let mut any = false;
+    for g in module.globals.iter() {
+        let gname = hlsl_ident(&g.name);
+        if g.space == AddressSpace::Uniform {
+            any = true;
+            let mut done: Vec<String> = Vec::new();
+            emit_uniform_type_helpers(out, &gname, &g.ty, 0, module, &mut done);
+            continue;
+        }
+        if !is_storage_global(g) {
+            continue;
+        }
+        any = true;
+        let rw = g.space == AddressSpace::StorageReadWrite;
+        let mut done: Vec<String> = Vec::new();
+        emit_type_helpers(out, &gname, rw, &g.ty, module, &mut done);
+        let _ = writeln!(
+            out,
+            "uint __fero_dims_{}() {{ uint n; {}.GetDimensions(n); return n; }}",
+            gname, gname
+        );
+        if rw {
+            let ops = [
+                ("add", "InterlockedAdd", "v"),
+                ("sub", "InterlockedAdd", "(0u - v)"),
+                ("min", "InterlockedMin", "v"),
+                ("max", "InterlockedMax", "v"),
+                ("and", "InterlockedAnd", "v"),
+                ("or", "InterlockedOr", "v"),
+                ("xor", "InterlockedXor", "v"),
+                ("exchange", "InterlockedExchange", "v"),
+            ];
+            for (name, intrinsic, arg) in ops.iter() {
+                let _ = writeln!(
+                    out,
+                    "uint __fero_atomic_{}_{}(uint off, uint v) {{ uint o; {}.{}(off, {}, o); return o; }}",
+                    name, gname, gname, intrinsic, arg
+                );
+            }
+        }
+    }
+    if any {
+        out.push('\n');
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Uniform buffers: WGSL uniform layout over `uint4 g[N]` cbuffer registers
+// ---------------------------------------------------------------------------
+
+/// A resolved access path into a uniform buffer: `reg` is an HLSL `uint` expression for a
+/// 16-byte register index and `byte` a constant byte offset from that register.
+struct UniformAccess {
+    global: String,
+    ty: TypeExpr,
+    reg: String,
+    byte: u32,
+    /// Swizzle / component indexing applied to the loaded value.
+    tail: String,
+    /// `tail` indexes a WGSL matrix column on a loaded matrix (HLSL rows), so transpose first.
+    transpose_first: bool,
+}
+
+/// Folds whole registers out of `byte`, returning the register expression and the byte
+/// offset inside that register (0..16).
+fn uniform_reg(reg: &str, byte: u32) -> (String, u32) {
+    let regs = byte / 16;
+    let r = if regs == 0 {
+        reg.to_string()
+    } else {
+        format!("({} + {}u)", reg, regs)
+    };
+    (r, byte % 16)
+}
+
+fn uniform_swizzle(byte_in_reg: u32, n: u32) -> String {
+    let start = (byte_in_reg / 4) as usize;
+    let end = (start + n as usize).min(4);
+    "xyzw"[start..end].to_string()
+}
+
+/// HLSL expression loading a value of `ty` at register `reg` + `byte` from uniform `g`.
+fn uniform_load_expr(g: &str, ty: &TypeExpr, reg: &str, byte: u32, module: &Module) -> String {
+    let (r, b) = uniform_reg(reg, byte);
+    match classify_storage_ty(ty, module) {
+        StorageTy::Scalar(s) => load_cast(&s, format!("{}[{}].{}", g, r, uniform_swizzle(b, 1))),
+        StorageTy::Vector(s, n) => {
+            load_cast(&s, format!("{}[{}].{}", g, r, uniform_swizzle(b, n)))
+        }
+        StorageTy::Matrix(_) | StorageTy::Struct(_) => format!(
+            "__fero_uld_{}_{}_b{}({})",
+            g,
+            storage_ty_mangle(ty, module),
+            b,
+            r
+        ),
+        _ => g.to_string(),
+    }
+}
+
+fn uniform_access_load(a: &UniformAccess, module: &Module) -> String {
+    let base = uniform_load_expr(&a.global, &a.ty, &a.reg, a.byte, module);
+    if a.transpose_first {
+        format!("transpose({}){}", base, a.tail)
+    } else {
+        format!("{}{}", base, a.tail)
+    }
+}
+
+fn resolve_uniform_access(expr: &Expr, module: &Module) -> Option<UniformAccess> {
+    match expr {
+        Expr::Ident(name) => {
+            let g = module
+                .globals
+                .iter()
+                .find(|g| &g.name == name && g.space == AddressSpace::Uniform)?;
+            Some(UniformAccess {
+                global: hlsl_ident(&g.name),
+                ty: resolve_alias(&g.ty, module).clone(),
+                reg: "0u".to_string(),
+                byte: 0,
+                tail: String::new(),
+                transpose_first: false,
+            })
+        }
+        Expr::Unary { op, expr } if op == "&" || op == "*" => {
+            resolve_uniform_access(expr, module)
+        }
+        Expr::Field { base, field } => {
+            let mut a = resolve_uniform_access(base, module)?;
+            if !a.tail.is_empty() {
+                a.tail.push('.');
+                a.tail.push_str(field);
+                return Some(a);
+            }
+            if let Some(st) = module.structs.iter().find(|s| s.name == a.ty.name) {
+                let (foff, fty) = struct_field_offset(st, field, module, true)?;
+                a.byte += foff;
+                a.ty = resolve_alias(&fty, module).clone();
+            } else {
+                a.tail = format!(".{}", field);
+            }
+            Some(a)
+        }
+        Expr::Index { base, index } => {
+            let mut a = resolve_uniform_access(base, module)?;
+            let idx = emit_expr(index, module);
+            if !a.tail.is_empty() {
+                let _ = write!(a.tail, "[{}]", idx);
+                return Some(a);
+            }
+            match classify_storage_ty(&a.ty, module) {
+                StorageTy::FixedArray(elem, _) | StorageTy::RuntimeArray(elem) => {
+                    // Uniform array strides are multiples of 16, so the byte offset inside the
+                    // register stays constant.
+                    let stride = array_stride(&elem, module, true);
+                    let (r, b) = uniform_reg(&a.reg, a.byte);
+                    a.reg = format!("({} + ({}u * (uint)({})))", r, stride / 16, idx);
+                    a.byte = b;
+                    a.ty = resolve_alias(&elem, module).clone();
+                }
+                StorageTy::Matrix(n) => {
+                    let cs = matrix_column_stride(n);
+                    let col_ty = TypeExpr {
+                        name: format!("vec{}f", n),
+                        generics: Vec::new(),
+                    };
+                    if let Expr::IntLit(lit) = &**index {
+                        if let Some(c) = parse_u32_lit(lit) {
+                            a.byte += c * cs;
+                            a.ty = col_ty;
+                            return Some(a);
+                        }
+                    }
+                    if cs % 16 == 0 {
+                        let (r, b) = uniform_reg(&a.reg, a.byte);
+                        a.reg = format!("({} + ({}u * (uint)({})))", r, cs / 16, idx);
+                        a.byte = b;
+                        a.ty = col_ty;
+                    } else {
+                        // mat2x2 with a dynamic column index: load the matrix and index the
+                        // column of its transpose.
+                        a.tail = format!("[{}]", idx);
+                        a.transpose_first = true;
+                    }
+                }
+                _ => {
+                    a.tail = format!("[{}]", idx);
+                }
+            }
+            Some(a)
+        }
+        _ => None,
+    }
+}
+
+/// Writes statements assigning the value of `ty` at `reg` + `byte` to HLSL l-value `target`.
+fn gen_uniform_load_into(
+    out: &mut String,
+    g: &str,
+    ty: &TypeExpr,
+    reg: &str,
+    byte: u32,
+    target: &str,
+    module: &Module,
+    depth: usize,
+) {
+    match classify_storage_ty(ty, module) {
+        StorageTy::FixedArray(elem, n) => {
+            let stride = array_stride(&elem, module, true);
+            let (r, b) = uniform_reg(reg, byte);
+            let i = format!("__i{}", depth);
+            let _ = writeln!(
+                out,
+                "    for (uint {i} = 0u; {i} < {n}u; {i}++) {{",
+                i = i,
+                n = n
+            );
+            gen_uniform_load_into(
+                out,
+                g,
+                &elem,
+                &format!("({} + ({}u * {}))", r, stride / 16, i),
+                b,
+                &format!("{}[{}]", target, i),
+                module,
+                depth + 1,
+            );
+            out.push_str("    }\n");
+        }
+        StorageTy::RuntimeArray(_) | StorageTy::Other => {}
+        _ => {
+            let _ = writeln!(
+                out,
+                "    {} = {};",
+                target,
+                uniform_load_expr(g, ty, reg, byte, module)
+            );
+        }
+    }
+}
+
+/// Emits load helpers for every composite type reachable from uniform global `g`. `byte` is
+/// the constant byte offset of the value inside its 16-byte register, which is part of the
+/// helper's identity because it fixes the swizzles.
+fn emit_uniform_type_helpers(
+    out: &mut String,
+    g: &str,
+    ty: &TypeExpr,
+    byte: u32,
+    module: &Module,
+    done: &mut Vec<String>,
+) {
+    let byte = byte % 16;
+    match classify_storage_ty(ty, module) {
+        StorageTy::FixedArray(elem, _) | StorageTy::RuntimeArray(elem) => {
+            emit_uniform_type_helpers(out, g, &elem, 0, module, done);
+        }
+        StorageTy::Matrix(n) => {
+            let key = format!("{}_b{}", storage_ty_mangle(ty, module), byte);
+            if done.iter().any(|d| d == &key) {
+                return;
+            }
+            done.push(key.clone());
+            let hty = hlsl_type(ty);
+            let cs = matrix_column_stride(n);
+            let mut cols = Vec::new();
+            for c in 0..n {
+                let (r, b) = uniform_reg("reg", byte + c * cs);
+                cols.push(format!("asfloat({}[{}].{})", g, r, uniform_swizzle(b, n)));
+            }
+            let _ = writeln!(
+                out,
+                "{} __fero_uld_{}_{}(uint reg) {{\n    return transpose({}({}));\n}}",
+                hty,
+                g,
+                key,
+                hty,
+                cols.join(", ")
+            );
+        }
+        StorageTy::Struct(name) => {
+            let key = format!("{}_b{}", storage_ty_mangle(ty, module), byte);
+            if done.iter().any(|d| d == &key) {
+                return;
+            }
+            done.push(key.clone());
+            let Some(st) = module.structs.iter().find(|s| s.name == name).cloned() else {
+                return;
+            };
+            for f in st.fields.iter() {
+                if let Some((foff, fty)) = struct_field_offset(&st, &f.name, module, true) {
+                    emit_uniform_type_helpers(out, g, &fty, byte + foff, module, done);
+                }
+            }
+            let _ = writeln!(
+                out,
+                "{} __fero_uld_{}_{}(uint reg) {{\n    {} v;",
+                name, g, key, name
+            );
+            for f in st.fields.iter() {
+                if let Some((foff, fty)) = struct_field_offset(&st, &f.name, module, true) {
+                    gen_uniform_load_into(
+                        out,
+                        g,
+                        &fty,
+                        "reg",
+                        byte + foff,
+                        &format!("v.{}", f.name),
+                        module,
+                        0,
+                    );
+                }
+            }
+            out.push_str("    return v;\n}\n");
+        }
+        _ => {}
     }
 }
 
