@@ -616,8 +616,19 @@ struct D3d12TextureCopyLocationFootprint {
 struct D3d12TextureCopyLocationSubresource {
     p_resource: ComRaw,
     ty: u32,
+    _pad0: u32,
     subresource_index: u32,
     _pad: [u32; 7],
+}
+
+#[repr(C)]
+struct D3d12Box {
+    left: u32,
+    top: u32,
+    front: u32,
+    right: u32,
+    bottom: u32,
+    back: u32,
 }
 
 #[repr(C)]
@@ -2757,8 +2768,9 @@ impl HalDevice {
                         address_w: to_d3d12_address(smp.desc.address_mode_w),
                         mip_lod_bias: 0.0,
                         max_anisotropy: smp.desc.anisotropy_clamp.max(1) as u32,
-                        // Non-comparison samplers must use D3D12_COMPARISON_FUNC_NEVER (1); any other
-                        // value is ignored by the hardware but flagged by the debug layer.
+                        // Non-comparison samplers must use D3D12_COMPARISON_FUNC_NEVER (1); any
+                        // other value is ignored by the hardware but
+                        // flagged by the debug layer.
                         comparison_func: smp.desc.compare.map_or(1, to_d3d12_compare),
                         border_color: [0.0, 0.0, 0.0, 0.0],
                         min_lod: smp.desc.lod_min_clamp,
@@ -2976,6 +2988,7 @@ impl HalDevice {
                                 let dst_loc = D3d12TextureCopyLocationSubresource {
                                     p_resource: d.inner.resource.raw(),
                                     ty: 0, // SUBRESOURCE_INDEX
+                                    _pad0: 0,
                                     subresource_index: *dst_mip,
                                     _pad: [0; 7],
                                 };
@@ -3028,10 +3041,10 @@ impl HalDevice {
                         RecordedCommand::CopyTextureToBuffer {
                             src,
                             src_mip,
+                            src_origin,
                             dst,
                             dst_layout,
                             size,
-                            ..
                         } => {
                             if let (crate::hal::HalTexture::Dx12(s), crate::hal::HalBuffer::Dx12(d)) =
                                 (src, dst)
@@ -3087,8 +3100,17 @@ impl HalDevice {
                                 let src_loc = D3d12TextureCopyLocationSubresource {
                                     p_resource: s.inner.resource.raw(),
                                     ty: 0,
+                                    _pad0: 0,
                                     subresource_index: *src_mip,
                                     _pad: [0; 7],
+                                };
+                                let src_box = D3d12Box {
+                                    left: src_origin.x,
+                                    top: src_origin.y,
+                                    front: 0,
+                                    right: src_origin.x + size.width,
+                                    bottom: src_origin.y + size.height,
+                                    back: size.depth_or_array_layers.max(1),
                                 };
                                 let copy_tex: extern "C" fn(
                                     ComRaw,
@@ -3097,7 +3119,7 @@ impl HalDevice {
                                     u32,
                                     u32,
                                     *const D3d12TextureCopyLocationSubresource,
-                                    *const u8,
+                                    *const D3d12Box,
                                 ) = transmute(vtbl(cl, 16));
                                 copy_tex(
                                     cl,
@@ -3106,12 +3128,17 @@ impl HalDevice {
                                     0,
                                     0,
                                     &src_loc as *const D3d12TextureCopyLocationSubresource,
-                                    ptr::null(),
+                                    &src_box as *const D3d12Box,
                                 );
 
                                 if needs_unpack {
                                     if let Some(tmp) = temp_buffers.last() {
-                                        ensure_buffer_state(cl, &mut buf_states, tmp, RS_COPY_SOURCE);
+                                        ensure_buffer_state(
+                                            cl,
+                                            &mut buf_states,
+                                            tmp,
+                                            RS_COPY_SOURCE,
+                                        );
                                     }
                                     ensure_buffer_state(cl, &mut buf_states, d, RS_COPY_DEST);
                                     for r in 0..rows {
@@ -3139,61 +3166,168 @@ impl HalDevice {
                                 barrier_fn(cl, 1, &b_out as *const D3d12ResourceBarrier);
                             }
                         }
-                        RecordedCommand::CopyTextureToTexture { src, dst, .. } => {
+                        RecordedCommand::CopyTextureToTexture {
+                            src,
+                            src_mip,
+                            src_origin,
+                            dst,
+                            dst_mip,
+                            dst_origin,
+                            size,
+                        } => {
                             if let (
                                 crate::hal::HalTexture::Dx12(s),
                                 crate::hal::HalTexture::Dx12(d),
                             ) = (src, dst)
                             {
-                                let bs = [
-                                    D3d12ResourceBarrier {
-                                        ty: 0,
-                                        flags: 0,
-                                        transition: D3d12ResourceTransitionBarrier {
-                                            p_resource: s.inner.resource.raw(),
-                                            subresource: 0xffff_ffff,
-                                            state_before: 0,
-                                            state_after: 0x800, // COPY_SOURCE
+                                let copy_tex: extern "C" fn(
+                                    ComRaw,
+                                    *const D3d12TextureCopyLocationSubresource,
+                                    u32,
+                                    u32,
+                                    u32,
+                                    *const D3d12TextureCopyLocationSubresource,
+                                    *const D3d12Box,
+                                ) = transmute(vtbl(cl, 16));
+                                let layers = size.depth_or_array_layers.max(1);
+                                let s_mips = s.inner.mip_level_count.max(1);
+                                let d_mips = d.inner.mip_level_count.max(1);
+                                let same_res = s.inner.resource.raw() == d.inner.resource.raw();
+                                if !same_res {
+                                    let bs = [
+                                        D3d12ResourceBarrier {
+                                            ty: 0,
+                                            flags: 0,
+                                            transition: D3d12ResourceTransitionBarrier {
+                                                p_resource: s.inner.resource.raw(),
+                                                subresource: 0xffff_ffff,
+                                                state_before: 0,
+                                                state_after: 0x800, // COPY_SOURCE
+                                            },
                                         },
-                                    },
-                                    D3d12ResourceBarrier {
-                                        ty: 0,
-                                        flags: 0,
-                                        transition: D3d12ResourceTransitionBarrier {
-                                            p_resource: d.inner.resource.raw(),
-                                            subresource: 0xffff_ffff,
-                                            state_before: 0,
-                                            state_after: 0x400, // COPY_DEST
+                                        D3d12ResourceBarrier {
+                                            ty: 0,
+                                            flags: 0,
+                                            transition: D3d12ResourceTransitionBarrier {
+                                                p_resource: d.inner.resource.raw(),
+                                                subresource: 0xffff_ffff,
+                                                state_before: 0,
+                                                state_after: 0x400, // COPY_DEST
+                                            },
                                         },
-                                    },
-                                ];
-                                barrier_fn(cl, 2, bs.as_ptr());
-                                let copy_res: extern "C" fn(ComRaw, ComRaw, ComRaw) =
-                                    transmute(vtbl(cl, 17));
-                                copy_res(cl, d.inner.resource.raw(), s.inner.resource.raw());
-                                let bs_back = [
-                                    D3d12ResourceBarrier {
-                                        ty: 0,
-                                        flags: 0,
-                                        transition: D3d12ResourceTransitionBarrier {
-                                            p_resource: s.inner.resource.raw(),
-                                            subresource: 0xffff_ffff,
-                                            state_before: 0x800,
-                                            state_after: 0,
+                                    ];
+                                    barrier_fn(cl, 2, bs.as_ptr());
+                                }
+                                let src_box = D3d12Box {
+                                    left: src_origin.x,
+                                    top: src_origin.y,
+                                    front: 0,
+                                    right: src_origin.x + size.width,
+                                    bottom: src_origin.y + size.height,
+                                    back: 1,
+                                };
+                                for layer in 0..layers {
+                                    let src_sub = *src_mip + (src_origin.z + layer) * s_mips;
+                                    let dst_sub = *dst_mip + (dst_origin.z + layer) * d_mips;
+                                    if same_res && src_sub != dst_sub {
+                                        let bs = [
+                                            D3d12ResourceBarrier {
+                                                ty: 0,
+                                                flags: 0,
+                                                transition: D3d12ResourceTransitionBarrier {
+                                                    p_resource: s.inner.resource.raw(),
+                                                    subresource: src_sub,
+                                                    state_before: 0,
+                                                    state_after: 0x800,
+                                                },
+                                            },
+                                            D3d12ResourceBarrier {
+                                                ty: 0,
+                                                flags: 0,
+                                                transition: D3d12ResourceTransitionBarrier {
+                                                    p_resource: d.inner.resource.raw(),
+                                                    subresource: dst_sub,
+                                                    state_before: 0,
+                                                    state_after: 0x400,
+                                                },
+                                            },
+                                        ];
+                                        barrier_fn(cl, 2, bs.as_ptr());
+                                    }
+                                    let dst_loc = D3d12TextureCopyLocationSubresource {
+                                        p_resource: d.inner.resource.raw(),
+                                        ty: 0, // SUBRESOURCE_INDEX
+                                        _pad0: 0,
+                                        subresource_index: dst_sub,
+                                        _pad: [0; 7],
+                                    };
+                                    let src_loc = D3d12TextureCopyLocationSubresource {
+                                        p_resource: s.inner.resource.raw(),
+                                        ty: 0, // SUBRESOURCE_INDEX
+                                        _pad0: 0,
+                                        subresource_index: src_sub,
+                                        _pad: [0; 7],
+                                    };
+                                    copy_tex(
+                                        cl,
+                                        &dst_loc as *const D3d12TextureCopyLocationSubresource,
+                                        dst_origin.x,
+                                        dst_origin.y,
+                                        0,
+                                        &src_loc as *const D3d12TextureCopyLocationSubresource,
+                                        &src_box as *const D3d12Box,
+                                    );
+                                    if same_res && src_sub != dst_sub {
+                                        let bs_back = [
+                                            D3d12ResourceBarrier {
+                                                ty: 0,
+                                                flags: 0,
+                                                transition: D3d12ResourceTransitionBarrier {
+                                                    p_resource: s.inner.resource.raw(),
+                                                    subresource: src_sub,
+                                                    state_before: 0x800,
+                                                    state_after: 0,
+                                                },
+                                            },
+                                            D3d12ResourceBarrier {
+                                                ty: 0,
+                                                flags: 0,
+                                                transition: D3d12ResourceTransitionBarrier {
+                                                    p_resource: d.inner.resource.raw(),
+                                                    subresource: dst_sub,
+                                                    state_before: 0x400,
+                                                    state_after: 0,
+                                                },
+                                            },
+                                        ];
+                                        barrier_fn(cl, 2, bs_back.as_ptr());
+                                    }
+                                }
+                                if !same_res {
+                                    let bs_back = [
+                                        D3d12ResourceBarrier {
+                                            ty: 0,
+                                            flags: 0,
+                                            transition: D3d12ResourceTransitionBarrier {
+                                                p_resource: s.inner.resource.raw(),
+                                                subresource: 0xffff_ffff,
+                                                state_before: 0x800,
+                                                state_after: 0,
+                                            },
                                         },
-                                    },
-                                    D3d12ResourceBarrier {
-                                        ty: 0,
-                                        flags: 0,
-                                        transition: D3d12ResourceTransitionBarrier {
-                                            p_resource: d.inner.resource.raw(),
-                                            subresource: 0xffff_ffff,
-                                            state_before: 0x400,
-                                            state_after: 0,
+                                        D3d12ResourceBarrier {
+                                            ty: 0,
+                                            flags: 0,
+                                            transition: D3d12ResourceTransitionBarrier {
+                                                p_resource: d.inner.resource.raw(),
+                                                subresource: 0xffff_ffff,
+                                                state_before: 0x400,
+                                                state_after: 0,
+                                            },
                                         },
-                                    },
-                                ];
-                                barrier_fn(cl, 2, bs_back.as_ptr());
+                                    ];
+                                    barrier_fn(cl, 2, bs_back.as_ptr());
+                                }
                             }
                         }
                         RecordedCommand::ComputePass { commands } => {
@@ -3246,8 +3380,12 @@ impl HalDevice {
                                         dynamic_offsets,
                                     } => {
                                         match bound_bgs.iter().position(|b| b.0 == *group) {
-                                            Some(i) => bound_bgs[i] = (*group, entries, dynamic_offsets),
-                                            None => bound_bgs.push((*group, entries, dynamic_offsets)),
+                                            Some(i) => {
+                                                bound_bgs[i] = (*group, entries, dynamic_offsets)
+                                            }
+                                            None => {
+                                                bound_bgs.push((*group, entries, dynamic_offsets))
+                                            }
                                         }
                                         if !have_pipeline {
                                             continue;
@@ -3282,7 +3420,12 @@ impl HalDevice {
                                         if let (Some(ref sig), crate::hal::HalBuffer::Dx12(ib)) =
                                             (&self.inner.dispatch_sig, indirect_buffer)
                                         {
-                                            ensure_buffer_state(cl, &mut buf_states, ib, RS_INDIRECT_ARGUMENT);
+                                            ensure_buffer_state(
+                                                cl,
+                                                &mut buf_states,
+                                                ib,
+                                                RS_INDIRECT_ARGUMENT,
+                                            );
                                             let exec_ind: extern "C" fn(
                                                 ComRaw,
                                                 ComRaw,
@@ -3539,8 +3682,12 @@ impl HalDevice {
                                         dynamic_offsets,
                                     } => {
                                         match bound_bgs.iter().position(|b| b.0 == *group) {
-                                            Some(i) => bound_bgs[i] = (*group, entries, dynamic_offsets),
-                                            None => bound_bgs.push((*group, entries, dynamic_offsets)),
+                                            Some(i) => {
+                                                bound_bgs[i] = (*group, entries, dynamic_offsets)
+                                            }
+                                            None => {
+                                                bound_bgs.push((*group, entries, dynamic_offsets))
+                                            }
                                         }
                                         if !have_pipeline {
                                             continue;
@@ -3568,7 +3715,12 @@ impl HalDevice {
                                         offset,
                                     } => {
                                         if let crate::hal::HalBuffer::Dx12(b) = buffer {
-                                            ensure_buffer_state(cl, &mut buf_states, b, RS_VERTEX_AND_CONSTANT_BUFFER);
+                                            ensure_buffer_state(
+                                                cl,
+                                                &mut buf_states,
+                                                b,
+                                                RS_VERTEX_AND_CONSTANT_BUFFER,
+                                            );
                                             let s_idx = *slot as usize;
                                             if bound_vbs.len() <= s_idx {
                                                 bound_vbs.resize(s_idx + 1, None);
@@ -3605,7 +3757,12 @@ impl HalDevice {
                                         offset,
                                     } => {
                                         if let crate::hal::HalBuffer::Dx12(b) = buffer {
-                                            ensure_buffer_state(cl, &mut buf_states, b, RS_INDEX_BUFFER);
+                                            ensure_buffer_state(
+                                                cl,
+                                                &mut buf_states,
+                                                b,
+                                                RS_INDEX_BUFFER,
+                                            );
                                             let ibv = D3d12IndexBufferView {
                                                 buffer_location: resource_gpu_va(
                                                     b.inner.resource.raw(),
@@ -3729,7 +3886,12 @@ impl HalDevice {
                                         if let (Some(ref sig), crate::hal::HalBuffer::Dx12(ib)) =
                                             (&self.inner.draw_sig, indirect_buffer)
                                         {
-                                            ensure_buffer_state(cl, &mut buf_states, ib, RS_INDIRECT_ARGUMENT);
+                                            ensure_buffer_state(
+                                                cl,
+                                                &mut buf_states,
+                                                ib,
+                                                RS_INDIRECT_ARGUMENT,
+                                            );
                                             // ID3D12GraphicsCommandList::ExecuteIndirect = 59
                                             let exec_ind: extern "C" fn(
                                                 ComRaw,
@@ -3758,7 +3920,12 @@ impl HalDevice {
                                         if let (Some(ref sig), crate::hal::HalBuffer::Dx12(ib)) =
                                             (&self.inner.draw_indexed_sig, indirect_buffer)
                                         {
-                                            ensure_buffer_state(cl, &mut buf_states, ib, RS_INDIRECT_ARGUMENT);
+                                            ensure_buffer_state(
+                                                cl,
+                                                &mut buf_states,
+                                                ib,
+                                                RS_INDIRECT_ARGUMENT,
+                                            );
                                             let exec_ind: extern "C" fn(
                                                 ComRaw,
                                                 ComRaw,
@@ -3798,8 +3965,8 @@ impl HalDevice {
                                             transition: D3d12ResourceTransitionBarrier {
                                                 p_resource: src,
                                                 subresource: 0xffff_ffff,
-                                                state_before: 4,      // RENDER_TARGET
-                                                state_after: 0x2000,  // RESOLVE_SOURCE
+                                                state_before: 4,     // RENDER_TARGET
+                                                state_after: 0x2000, // RESOLVE_SOURCE
                                             },
                                         },
                                         D3d12ResourceBarrier {
@@ -3808,15 +3975,21 @@ impl HalDevice {
                                             transition: D3d12ResourceTransitionBarrier {
                                                 p_resource: dst,
                                                 subresource: 0xffff_ffff,
-                                                state_before: 0,      // COMMON
-                                                state_after: 0x1000,  // RESOLVE_DEST
+                                                state_before: 0,     // COMMON
+                                                state_after: 0x1000, // RESOLVE_DEST
                                             },
                                         },
                                     ];
                                     barrier_fn(cl, 2, to_resolve.as_ptr());
                                     // ID3D12GraphicsCommandList::ResolveSubresource = 19
-                                    let resolve: extern "C" fn(ComRaw, ComRaw, u32, ComRaw, u32, u32) =
-                                        transmute(vtbl(cl, 19));
+                                    let resolve: extern "C" fn(
+                                        ComRaw,
+                                        ComRaw,
+                                        u32,
+                                        ComRaw,
+                                        u32,
+                                        u32,
+                                    ) = transmute(vtbl(cl, 19));
                                     resolve(cl, dst, 0, src, 0, to_dxgi_format(rv.inner.format));
                                     let back = [
                                         D3d12ResourceBarrier {
@@ -3992,12 +4165,7 @@ fn tex_srv_desc_ptr(view: &Dx12TextureViewInner) -> *const D3d12ShaderResourceVi
 /// heap buffers have a fixed state and are skipped.
 type BufferStates = HashMap<usize, u32>;
 
-unsafe fn ensure_buffer_state(
-    cl: ComRaw,
-    states: &mut BufferStates,
-    buf: &HalBuffer,
-    wanted: u32,
-) {
+unsafe fn ensure_buffer_state(cl: ComRaw, states: &mut BufferStates, buf: &HalBuffer, wanted: u32) {
     if buf.inner.cpu_accessible {
         return;
     }
@@ -4038,7 +4206,11 @@ struct D3d12Message {
 unsafe fn dump_info_queue(device: ComRaw, tag: &str) {
     let qi: extern "C" fn(ComRaw, *const Guid, *mut ComRaw) -> HResult = transmute(vtbl(device, 0));
     let mut iq_raw: ComRaw = ptr::null_mut();
-    if qi(device, &IID_ID3D12INFOQUEUE as *const Guid, &mut iq_raw as *mut ComRaw) != S_OK
+    if qi(
+        device,
+        &IID_ID3D12INFOQUEUE as *const Guid,
+        &mut iq_raw as *mut ComRaw,
+    ) != S_OK
         || iq_raw.is_null()
     {
         return;
@@ -4057,8 +4229,12 @@ unsafe fn dump_info_queue(device: ComRaw, tag: &str) {
             continue;
         }
         let mut buf = vec![0u8; len];
-        if get_msg(iq.raw(), i, buf.as_mut_ptr() as *mut D3d12Message, &mut len as *mut usize)
-            != S_OK
+        if get_msg(
+            iq.raw(),
+            i,
+            buf.as_mut_ptr() as *mut D3d12Message,
+            &mut len as *mut usize,
+        ) != S_OK
         {
             continue;
         }

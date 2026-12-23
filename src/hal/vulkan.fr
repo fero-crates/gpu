@@ -843,11 +843,9 @@ const ACCESS_ALL_READS: u32 = ACCESS_INDIRECT_COMMAND_READ
 /// later shader reads, copies and passes. Pipelines are created against render passes with
 /// the same table, since dependencies take part in render pass compatibility.
 fn subpass_dependencies() -> [VkSubpassDependency; 2] {
-    let attachment_stages = STAGE_COLOR_ATTACHMENT_OUTPUT
-        | STAGE_EARLY_FRAGMENT_TESTS
-        | STAGE_LATE_FRAGMENT_TESTS;
-    let attachment_writes = ACCESS_COLOR_ATTACHMENT_WRITE
-        | ACCESS_DEPTH_STENCIL_ATTACHMENT_WRITE;
+    let attachment_stages =
+        STAGE_COLOR_ATTACHMENT_OUTPUT | STAGE_EARLY_FRAGMENT_TESTS | STAGE_LATE_FRAGMENT_TESTS;
+    let attachment_writes = ACCESS_COLOR_ATTACHMENT_WRITE | ACCESS_DEPTH_STENCIL_ATTACHMENT_WRITE;
     let deps = [
         // earlier shader reads / attachment writes / copies -> this pass
         VkSubpassDependency {
@@ -858,17 +856,13 @@ fn subpass_dependencies() -> [VkSubpassDependency; 2] {
                 | STAGE_COMPUTE_SHADER
                 | STAGE_TRANSFER
                 | attachment_stages,
-            dst_stage_mask: attachment_stages
-                | STAGE_VERTEX_SHADER
-                | STAGE_FRAGMENT_SHADER,
+            dst_stage_mask: attachment_stages | STAGE_VERTEX_SHADER | STAGE_FRAGMENT_SHADER,
             src_access_mask: ACCESS_SHADER_READ
                 | ACCESS_SHADER_WRITE
                 | ACCESS_TRANSFER_WRITE
                 | ACCESS_TRANSFER_READ
                 | attachment_writes,
-            dst_access_mask: attachment_writes
-                | ACCESS_SHADER_READ
-                | ACCESS_UNIFORM_READ,
+            dst_access_mask: attachment_writes | ACCESS_SHADER_READ | ACCESS_UNIFORM_READ,
             dependency_flags: 0,
         },
         // this pass's attachments -> later shader reads / copies / passes
@@ -882,9 +876,7 @@ fn subpass_dependencies() -> [VkSubpassDependency; 2] {
                 | STAGE_TRANSFER
                 | attachment_stages,
             src_access_mask: attachment_writes,
-            dst_access_mask: ACCESS_SHADER_READ
-                | ACCESS_TRANSFER_READ
-                | attachment_writes,
+            dst_access_mask: ACCESS_SHADER_READ | ACCESS_TRANSFER_READ | attachment_writes,
             dependency_flags: 0,
         },
     ];
@@ -1557,7 +1549,9 @@ extern "C" fn fero_vk_debug_callback(
         let id = if d.p_message_id_name.is_null() {
             String::new()
         } else {
-            CStr::from_ptr(d.p_message_id_name).to_string_lossy().into_owned()
+            CStr::from_ptr(d.p_message_id_name)
+                .to_string_lossy()
+                .into_owned()
         };
         let msg = if d.p_message.is_null() {
             String::new()
@@ -1591,7 +1585,8 @@ unsafe fn validation_layer_available(get_proc: FnGetInstanceProcAddr) -> bool {
         return false;
     }
     props.iter().take(count as usize).any(|p| {
-        CStr::from_ptr(p.layer_name.as_ptr()).to_bytes() == &VK_LAYER_KHRONOS_VALIDATION[..VK_LAYER_KHRONOS_VALIDATION.len() - 1]
+        CStr::from_ptr(p.layer_name.as_ptr()).to_bytes()
+            == &VK_LAYER_KHRONOS_VALIDATION[..VK_LAYER_KHRONOS_VALIDATION.len() - 1]
     })
 }
 
@@ -3007,7 +3002,11 @@ impl HalDevice {
             p_next: ptr::null(),
             // MUTABLE_FORMAT so views may reinterpret the format (e.g. an sRGB view of a
             // UNORM texture), as TextureViewDescriptor::format allows.
-            flags: if desc.format.is_depth_stencil() { 0 } else { 0x8 },
+            flags: if desc.format.is_depth_stencil() {
+                0
+            } else {
+                0x8
+            },
             image_type: img_type,
             format: to_vk_format(desc.format),
             extent: VkExtent3D {
@@ -4641,8 +4640,12 @@ impl HalDevice {
                                         );
                                     } else {
                                         match pending_bgs.iter().position(|b| b.0 == *group) {
-                                            Some(i) => pending_bgs[i] = (*group, entries, dynamic_offsets),
-                                            None => pending_bgs.push((*group, entries, dynamic_offsets)),
+                                            Some(i) => {
+                                                pending_bgs[i] = (*group, entries, dynamic_offsets)
+                                            }
+                                            None => {
+                                                pending_bgs.push((*group, entries, dynamic_offsets))
+                                            }
                                         }
                                     }
                                 }
@@ -4695,7 +4698,8 @@ impl HalDevice {
                                     let mut clears: Vec<VkClearColorValue> = Vec::new();
                                     // Layouts the attachments end up in, recorded on the images
                                     // after the pass so later descriptors / loads see them.
-                                    let mut post_layouts: Vec<(Arc<VkImageInner>, u32)> = Vec::new();
+                                    let mut post_layouts: Vec<(Arc<VkImageInner>, u32)> =
+                                        Vec::new();
 
                                     for ca in color_attachments.iter() {
                                         let Some(vk_v) = vk_view(&ca.view) else {
@@ -4711,10 +4715,8 @@ impl HalDevice {
                                         };
                                         // Non-swapchain targets finish in SHADER_READ_ONLY so
                                         // they can be sampled next (shadow maps, post passes).
-                                        let sampled = vi
-                                            ._image
-                                            .as_ref()
-                                            .map_or(false, |im| im.sampled);
+                                        let sampled =
+                                            vi._image.as_ref().map_or(false, |im| im.sampled);
                                         let final_layout = if vi.is_swapchain {
                                             1000001002u32 // VK_IMAGE_LAYOUT_PRESENT_SRC_KHR
                                         } else if sampled {
@@ -4845,7 +4847,8 @@ impl HalDevice {
                                                 ._image
                                                 .as_ref()
                                                 .map_or(0, |im| *im.layout.lock().unwrap());
-                                            let ds_initial = if dload == 0 { ds_tracked } else { 0 };
+                                            let ds_initial =
+                                                if dload == 0 { ds_tracked } else { 0 };
                                             if let Some(ref im) = ds_vi._image {
                                                 post_layouts.push((im.clone(), 3));
                                             }
@@ -4997,8 +5000,11 @@ impl HalDevice {
                                         }
                                         let mut cur_pipe: Option<Arc<VkPipelineInner>> = None;
                                         let mut active_occ_query: Option<(VkHandle, u32)> = None;
-                                        let mut pending_bgs: Vec<(u32, &Vec<BoundEntry>, &Vec<u32>)> =
-                                            Vec::new();
+                                        let mut pending_bgs: Vec<(
+                                            u32,
+                                            &Vec<BoundEntry>,
+                                            &Vec<u32>,
+                                        )> = Vec::new();
                                         for rc in commands.iter() {
                                             match rc {
                                                 RenderCmd::SetPipeline(pipe) => {
@@ -5043,9 +5049,22 @@ impl HalDevice {
                                                             &mut temp_desc_pools,
                                                         );
                                                     } else {
-                                                        match pending_bgs.iter().position(|b| b.0 == *group) {
-                                                            Some(i) => pending_bgs[i] = (*group, entries, dynamic_offsets),
-                                                            None => pending_bgs.push((*group, entries, dynamic_offsets)),
+                                                        match pending_bgs
+                                                            .iter()
+                                                            .position(|b| b.0 == *group)
+                                                        {
+                                                            Some(i) => {
+                                                                pending_bgs[i] = (
+                                                                    *group,
+                                                                    entries,
+                                                                    dynamic_offsets,
+                                                                )
+                                                            }
+                                                            None => pending_bgs.push((
+                                                                *group,
+                                                                entries,
+                                                                dynamic_offsets,
+                                                            )),
                                                         }
                                                     }
                                                 }

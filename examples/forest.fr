@@ -4,23 +4,22 @@
 //! shafts (the Tyndall effect) breaking through the canopy, with sunlit dust motes drifting in
 //! the beams. Everything is pure WGSL and runs on Direct3D 12, Vulkan and Metal:
 //!
-//! - trunks and branches from one instanced cylinder mesh that the vertex shader tapers,
-//!   bends and flares into buttress roots, with procedural beech / oak bark and moss;
-//! - canopies of individually oriented leaf sprigs (tens of thousands of instances generated
-//!   in the vertex shader from a cluster buffer), ferns built from arching triangle-strip
-//!   fronds, and a field of grass blades on a camera-anchored grid;
+//! - trunks and branches from one instanced cylinder mesh that the vertex shader tapers, bends and
+//!   flares into buttress roots, with procedural beech / oak bark and moss;
+//! - canopies of individually oriented leaf sprigs (tens of thousands of instances generated in the
+//!   vertex shader from a cluster buffer), ferns built from arching triangle-strip fronds, and a
+//!   field of grass blades on a camera-anchored grid;
 //! - a forest floor of leaf litter, moss and a trampled path;
 //! - a sun shadow map in an `R32Float` target (leaves alpha-tested), sampled with PCF;
-//! - a 4x MSAA HDR scene pass with two colour targets (`Rgba16Float` colour and `R16Float`
-//!   inverse view distance) resolved at the end of the pass, and alpha-to-coverage for the
-//!   leaf and fern cut-outs;
-//! - volumetric fog at half resolution: a ray march from the camera to the surface (or the
-//!   sky) that tests the shadow map at every step and accumulates in-scattered sunlight with
-//!   a Henyey-Greenstein phase function, which is what makes the light shafts;
-//! - a composite pass that upsamples the fog depth-aware over the HDR scene and applies ACES
-//!   tone mapping;
-//! - a compute pass animating dust motes rendered as additive billboards lit only inside the
-//!   beams.
+//! - a 4x MSAA HDR scene pass with two colour targets (`Rgba16Float` colour and `R16Float` inverse
+//!   view distance) resolved at the end of the pass, and alpha-to-coverage for the leaf and fern
+//!   cut-outs;
+//! - volumetric fog at half resolution: a ray march from the camera to the surface (or the sky)
+//!   that tests the shadow map at every step and accumulates in-scattered sunlight with a
+//!   Henyey-Greenstein phase function, which is what makes the light shafts;
+//! - a composite pass that upsamples the fog depth-aware over the HDR scene and applies ACES tone
+//!   mapping;
+//! - a compute pass animating dust motes rendered as additive billboards lit only inside the beams.
 //!
 //! Controls (FPS style): the mouse looks around (the cursor is captured; `Esc` releases it,
 //! clicking the window captures it again), `W`/`S` walk, `A`/`D` strafe, `F` cycles the fog
@@ -38,8 +37,8 @@ use gpu::{
     ColorTargetState, ColorWrites, CommandEncoderDescriptor, CompareFunction, CompositeAlphaMode,
     ComputePipelineDescriptor, DepthStencilState, Device, DeviceDescriptor, Extent3d, Face,
     FragmentState, IndexFormat, Instance, LoadOp, MultisampleState, Origin3d,
-    PipelineLayoutDescriptor, PowerPreference, PresentMode, PrimitiveState, PrimitiveTopology, Queue,
-    RenderPassColorAttachment, RenderPassDepthStencilAttachment, RenderPassDescriptor,
+    PipelineLayoutDescriptor, PowerPreference, PresentMode, PrimitiveState, PrimitiveTopology,
+    Queue, RenderPassColorAttachment, RenderPassDepthStencilAttachment, RenderPassDescriptor,
     RenderPipelineDescriptor, RequestAdapterOptions, ShaderModuleDescriptor, ShaderSource,
     ShaderStages, StencilState, StoreOp, SurfaceConfiguration, SurfaceTarget, TexelCopyBufferInfo,
     TexelCopyBufferLayout, TexelCopyTextureInfo, Texture, TextureAspect, TextureDescriptor,
@@ -1306,10 +1305,22 @@ fn look_at(eye: [f32; 3], center: [f32; 3], up: [f32; 3]) -> Mat4 {
     let s = v3_normalize(v3_cross(f, up));
     let u = v3_cross(s, f);
     [
-        s[0], u[0], -f[0], 0.0,
-        s[1], u[1], -f[1], 0.0,
-        s[2], u[2], -f[2], 0.0,
-        -v3_dot(s, eye), -v3_dot(u, eye), v3_dot(f, eye), 1.0,
+        s[0],
+        u[0],
+        -f[0],
+        0.0,
+        s[1],
+        u[1],
+        -f[1],
+        0.0,
+        s[2],
+        u[2],
+        -f[2],
+        0.0,
+        -v3_dot(s, eye),
+        -v3_dot(u, eye),
+        v3_dot(f, eye),
+        1.0,
     ]
 }
 
@@ -1346,7 +1357,10 @@ struct Rng(u64);
 
 impl Rng {
     fn next_f32(&mut self) -> f32 {
-        self.0 = self.0.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
+        self.0 = self
+            .0
+            .wrapping_mul(6364136223846793005)
+            .wrapping_add(1442695040888963407);
         ((self.0 >> 40) as u32) as f32 / 16777216.0
     }
 
@@ -1667,13 +1681,30 @@ fn pack_globals(cam: &Camera, frame: &Frame) -> Vec<u8> {
     push_f32s(&mut out, &light_view_proj);
     push_f32s(&mut out, &[cam.pos[0], cam.pos[1], cam.pos[2], frame.time]);
     push_f32s(&mut out, &[sun[0], sun[1], sun[2], frame.fog_density]);
-    push_f32s(&mut out, &[SUN_COLOR[0], SUN_COLOR[1], SUN_COLOR[2], SHADOW_SIZE as f32]);
-    push_f32s(&mut out, &[FOG_COLOR[0], FOG_COLOR[1], FOG_COLOR[2], aspect]);
-    push_f32s(&mut out, &[right[0], right[1], right[2], (FOVY * 0.5).tan()]);
+    push_f32s(
+        &mut out,
+        &[SUN_COLOR[0], SUN_COLOR[1], SUN_COLOR[2], SHADOW_SIZE as f32],
+    );
+    push_f32s(
+        &mut out,
+        &[FOG_COLOR[0], FOG_COLOR[1], FOG_COLOR[2], aspect],
+    );
+    push_f32s(
+        &mut out,
+        &[right[0], right[1], right[2], (FOVY * 0.5).tan()],
+    );
     push_f32s(&mut out, &[up[0], up[1], up[2], aspect]);
     push_f32s(&mut out, &[fwd[0], fwd[1], fwd[2], 380.0]);
     push_f32s(&mut out, &[frame.dt, EXPOSURE, frame.dust_strength, 0.0]);
-    push_f32s(&mut out, &[frame.width as f32, frame.height as f32, fog_w as f32, fog_h as f32]);
+    push_f32s(
+        &mut out,
+        &[
+            frame.width as f32,
+            frame.height as f32,
+            fog_w as f32,
+            fog_h as f32,
+        ],
+    );
     out
 }
 
@@ -1822,7 +1853,12 @@ struct PipeOpts {
 }
 
 impl ForestApp {
-    fn new(device: &Device, queue: &Queue, target_format: TextureFormat, cam: &Camera) -> ForestApp {
+    fn new(
+        device: &Device,
+        queue: &Queue,
+        target_format: TextureFormat,
+        cam: &Camera,
+    ) -> ForestApp {
         let shader = device
             .create_shader_module(&ShaderModuleDescriptor {
                 label: Some("forest_scene"),
@@ -1913,7 +1949,9 @@ impl ForestApp {
                 Extent3d::d2(4, 4),
             )
             .unwrap();
-        let dummy_view = dummy_tex.create_view(&TextureViewDescriptor::default()).unwrap();
+        let dummy_view = dummy_tex
+            .create_view(&TextureViewDescriptor::default())
+            .unwrap();
 
         // ---- bind group layout -------------------------------------------
         let all = ShaderStages::VERTEX | ShaderStages::FRAGMENT | ShaderStages::COMPUTE;
@@ -2034,11 +2072,11 @@ impl ForestApp {
         let fog_targets = [ColorTargetState::opaque(HDR_FORMAT)];
         let final_targets = [ColorTargetState::opaque(target_format)];
         let make_pipeline = |label: &str,
-                             vs: &str,
-                             fs: &str,
-                             buffers: &[VertexBufferLayout],
-                             targets: &[ColorTargetState],
-                             opts: PipeOpts| {
+        vs: &str,
+        fs: &str,
+        buffers: &[VertexBufferLayout],
+        targets: &[ColorTargetState],
+        opts: PipeOpts| {
             device
                 .create_render_pipeline(&RenderPipelineDescriptor {
                     label: Some(label),
@@ -2132,9 +2170,30 @@ impl ForestApp {
             &scene_targets,
             scene_opts(Some(Face::Back), false, false),
         );
-        let leaf = make_pipeline("leaf", "vs_leaf", "fs_leaf", &[], &scene_targets, scene_opts(None, true, false));
-        let grass = make_pipeline("grass", "vs_grass", "fs_grass", &[], &scene_targets, scene_opts(None, false, true));
-        let fern = make_pipeline("fern", "vs_fern", "fs_fern", &[], &scene_targets, scene_opts(None, true, true));
+        let leaf = make_pipeline(
+            "leaf",
+            "vs_leaf",
+            "fs_leaf",
+            &[],
+            &scene_targets,
+            scene_opts(None, true, false),
+        );
+        let grass = make_pipeline(
+            "grass",
+            "vs_grass",
+            "fs_grass",
+            &[],
+            &scene_targets,
+            scene_opts(None, false, true),
+        );
+        let fern = make_pipeline(
+            "fern",
+            "vs_fern",
+            "fs_fern",
+            &[],
+            &scene_targets,
+            scene_opts(None, true, true),
+        );
         // the sky fills whatever is still at the far plane after the opaque geometry
         let sky = make_pipeline(
             "sky",
@@ -2164,7 +2223,14 @@ impl ForestApp {
                 strip: false,
             },
         );
-        let fog = make_pipeline("fog", "vs_screen", "fs_fog", &[], &fog_targets, screen_opts());
+        let fog = make_pipeline(
+            "fog",
+            "vs_screen",
+            "fs_fog",
+            &[],
+            &fog_targets,
+            screen_opts(),
+        );
         let composite = make_pipeline(
             "composite",
             "vs_screen",
@@ -2240,12 +2306,23 @@ impl ForestApp {
         }
     }
 
-    fn make_bind_group(&self, device: &Device, label: &str, textures: [&TextureView; 4]) -> gpu::BindGroup {
+    fn make_bind_group(
+        &self,
+        device: &Device,
+        label: &str,
+        textures: [&TextureView; 4],
+    ) -> gpu::BindGroup {
         build_bind_group(
             device,
             &self.bgl,
             label,
-            [&self.globals, &self.dust, &self.limb_inst, &self.cluster_inst, &self.fern_inst],
+            [
+                &self.globals,
+                &self.dust,
+                &self.limb_inst,
+                &self.cluster_inst,
+                &self.fern_inst,
+            ],
             textures,
         )
     }
@@ -2261,17 +2338,55 @@ impl ForestApp {
         let (fog_w, fog_h) = fog_size(width, height);
         let rt = TextureUsages::RENDER_ATTACHMENT;
         let rt_sampled = TextureUsages::RENDER_ATTACHMENT | TextureUsages::TEXTURE_BINDING;
-        let (depth_ms, depth_ms_view) =
-            create_target(device, "scene_depth_ms", width, height, TextureFormat::Depth32Float, MSAA, rt);
-        let (color_ms, color_ms_view) = create_target(device, "scene_hdr_ms", width, height, HDR_FORMAT, MSAA, rt);
-        let (dist_ms, dist_ms_view) = create_target(device, "scene_dist_ms", width, height, DIST_FORMAT, MSAA, rt);
-        let (hdr, hdr_view) = create_target(device, "scene_hdr", width, height, HDR_FORMAT, 1, rt_sampled);
-        let (dist, dist_view) = create_target(device, "scene_dist", width, height, DIST_FORMAT, 1, rt_sampled);
-        let (fog, fog_view) = create_target(device, "fog_half", fog_w, fog_h, HDR_FORMAT, 1, rt_sampled);
+        let (depth_ms, depth_ms_view) = create_target(
+            device,
+            "scene_depth_ms",
+            width,
+            height,
+            TextureFormat::Depth32Float,
+            MSAA,
+            rt,
+        );
+        let (color_ms, color_ms_view) =
+            create_target(device, "scene_hdr_ms", width, height, HDR_FORMAT, MSAA, rt);
+        let (dist_ms, dist_ms_view) = create_target(
+            device,
+            "scene_dist_ms",
+            width,
+            height,
+            DIST_FORMAT,
+            MSAA,
+            rt,
+        );
+        let (hdr, hdr_view) = create_target(
+            device,
+            "scene_hdr",
+            width,
+            height,
+            HDR_FORMAT,
+            1,
+            rt_sampled,
+        );
+        let (dist, dist_view) = create_target(
+            device,
+            "scene_dist",
+            width,
+            height,
+            DIST_FORMAT,
+            1,
+            rt_sampled,
+        );
+        let (fog, fog_view) =
+            create_target(device, "fog_half", fog_w, fog_h, HDR_FORMAT, 1, rt_sampled);
         let bg_fog = self.make_bind_group(
             device,
             "bg_fog",
-            [&self.shadow_view, &self.dummy_view, &self.dummy_view, &dist_view],
+            [
+                &self.shadow_view,
+                &self.dummy_view,
+                &self.dummy_view,
+                &dist_view,
+            ],
         );
         let bg_composite = self.make_bind_group(
             device,
@@ -2738,10 +2853,12 @@ fn main() {
         let fps_dt = now.duration_since(fps_timer).as_secs_f32();
         if fps_dt >= 0.5 {
             let fps = fps_frames as f32 / fps_dt;
-            win.set_title(&format!(
+            win.set_title(
+                &format!(
                 "Misty Dawn Forest — {:.0} FPS — {} — fog {:.3}",
                 fps, gpu_label, FOG_LEVELS[fog_index]
-            ));
+            ),
+            );
             fps_frames = 0;
             fps_timer = now;
         }

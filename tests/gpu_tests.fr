@@ -5,7 +5,7 @@ use gpu::{
     TlasDescriptor, TlasInstance,
 };
 use gpu::{
-    Backends, StorageTextureAccess, BindGroupDescriptor, BindGroupEntry, BindGroupLayoutDescriptor, BindGroupLayoutEntry,
+    Backends, BindGroupDescriptor, BindGroupEntry, BindGroupLayoutDescriptor, BindGroupLayoutEntry,
     BindingResource, BindingType, BlendComponent, BlendFactor, BlendOperation, BlendState,
     BufferBindingType, BufferDescriptor, BufferInitDescriptor, BufferUsages, Color,
     ColorTargetState, ColorWrites, CommandEncoderDescriptor, CompareFunction,
@@ -15,11 +15,11 @@ use gpu::{
     RenderBundleDescriptor, RenderBundleEncoderDescriptor, RenderPassColorAttachment,
     RenderPassDepthStencilAttachment, RenderPassDescriptor, RenderPipelineDescriptor,
     RequestAdapterOptions, SamplerBindingType, SamplerDescriptor, ShaderModuleDescriptor,
-    ShaderSource, ShaderStages, StencilFaceState, StencilOperation, StencilState, StoreOp,
-    TexelCopyBufferInfo, TexelCopyBufferLayout, TexelCopyTextureInfo, TextureAspect,
-    TextureDescriptor, TextureDimension, TextureFormat, TextureSampleType, TextureUsages,
-    TextureViewDescriptor, TextureViewDimension, VertexAttribute, VertexBufferLayout, VertexFormat,
-    VertexState, VertexStepMode,
+    ShaderSource, ShaderStages, StencilFaceState, StencilOperation, StencilState,
+    StorageTextureAccess, StoreOp, TexelCopyBufferInfo, TexelCopyBufferLayout,
+    TexelCopyTextureInfo, TextureAspect, TextureDescriptor, TextureDimension, TextureFormat,
+    TextureSampleType, TextureUsages, TextureViewDescriptor, TextureViewDimension, VertexAttribute,
+    VertexBufferLayout, VertexFormat, VertexState, VertexStepMode,
 };
 
 fn f32_slice_to_bytes(vals: &[f32]) -> Vec<u8> {
@@ -3779,8 +3779,10 @@ fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
     let out = rb_buf
         .read_blocking(&device, 0, (STRIDE * COUNT) as u64)
         .unwrap();
-    let get_f32 = |off: usize| f32::from_le_bytes([out[off], out[off + 1], out[off + 2], out[off + 3]]);
-    let get_u32 = |off: usize| u32::from_le_bytes([out[off], out[off + 1], out[off + 2], out[off + 3]]);
+    let get_f32 =
+        |off: usize| f32::from_le_bytes([out[off], out[off + 1], out[off + 2], out[off + 3]]);
+    let get_u32 =
+        |off: usize| u32::from_le_bytes([out[off], out[off + 1], out[off + 2], out[off + 3]]);
     let near = |a: f32, b: f32| (a - b).abs() < 1e-4;
     for i in 0..COUNT {
         let base = i * STRIDE;
@@ -4519,7 +4521,9 @@ fn main(@builtin(local_invocation_id) lid: vec3<u32>) {
     let out_f = mk(32 * 4);
     let out_u = mk(20 * 4);
     let counter = mk(4);
-    queue.write_buffer(&counter, 0, &0u32.to_le_bytes()).unwrap();
+    queue
+        .write_buffer(&counter, 0, &0u32.to_le_bytes())
+        .unwrap();
     let rb = device
         .create_buffer(&BufferDescriptor {
             label: None,
@@ -4754,8 +4758,18 @@ fn fs_half_alpha() -> @location(0) vec4<f32> {
             .unwrap()
     };
     let resolved_usage = TextureUsages::RENDER_ATTACHMENT | TextureUsages::COPY_SRC;
-    let color_ms = tex("color_ms", TextureFormat::Rgba8Unorm, 4, TextureUsages::RENDER_ATTACHMENT);
-    let value_ms = tex("value_ms", TextureFormat::R32Float, 4, TextureUsages::RENDER_ATTACHMENT);
+    let color_ms = tex(
+        "color_ms",
+        TextureFormat::Rgba8Unorm,
+        4,
+        TextureUsages::RENDER_ATTACHMENT,
+    );
+    let value_ms = tex(
+        "value_ms",
+        TextureFormat::R32Float,
+        4,
+        TextureUsages::RENDER_ATTACHMENT,
+    );
     let color_1x = tex("color_1x", TextureFormat::Rgba8Unorm, 1, resolved_usage);
     let value_1x = tex("value_1x", TextureFormat::R32Float, 1, resolved_usage);
     let a2c_1x = tex("a2c_1x", TextureFormat::Rgba8Unorm, 1, resolved_usage);
@@ -4867,4 +4881,114 @@ fn fs_half_alpha() -> @location(0) vec4<f32> {
     let mid = (((h / 2) * w + w / 2) * 4) as usize;
     let a = a2c[mid];
     assert!(a > 80 && a < 176, "alpha 0.5 with alpha-to-coverage should cover ~half the samples, got {}", a);
+}
+
+#[test]
+fn copy_texture_to_texture_subregion_mismatched_sizes() {
+    let Some((device, queue)) = try_request_gpu() else {
+        return;
+    };
+    let src = device
+        .create_texture(&TextureDescriptor {
+            label: Some("copy_src_64"),
+            size: Extent3d::d2(64, 64),
+            mip_level_count: 1,
+            sample_count: 1,
+            dimension: TextureDimension::D2,
+            format: TextureFormat::Rgba8Unorm,
+            usage: TextureUsages::COPY_SRC | TextureUsages::COPY_DST,
+        })
+        .unwrap();
+    let dst = device
+        .create_texture(&TextureDescriptor {
+            label: Some("copy_dst_128"),
+            size: Extent3d::d2(128, 128),
+            mip_level_count: 1,
+            sample_count: 1,
+            dimension: TextureDimension::D2,
+            format: TextureFormat::Rgba8Unorm,
+            usage: TextureUsages::COPY_SRC | TextureUsages::COPY_DST,
+        })
+        .unwrap();
+
+    // Upload a 4x4 bright magenta patch into src at (4, 8)
+    let mut patch = vec![0u8; 4 * 4 * 4];
+    for i in 0..16 {
+        patch[i * 4] = 250;
+        patch[i * 4 + 1] = 20;
+        patch[i * 4 + 2] = 210;
+        patch[i * 4 + 3] = 255;
+    }
+    queue
+        .write_texture(
+            TexelCopyTextureInfo {
+                texture: &src,
+                mip_level: 0,
+                origin: Origin3d { x: 4, y: 8, z: 0 },
+                aspect: TextureAspect::All,
+            },
+            &patch,
+            TexelCopyBufferLayout {
+                offset: 0,
+                bytes_per_row: Some(16),
+                rows_per_image: Some(4),
+            },
+            Extent3d::d2(4, 4),
+        )
+        .unwrap();
+
+    // Copy 32x32 subregion from src(0, 0) into larger dst(16, 24)
+    let mut enc = device.create_command_encoder(&CommandEncoderDescriptor {
+        label: Some("subregion_copy"),
+    });
+    enc.copy_texture_to_texture(
+        TexelCopyTextureInfo {
+            texture: &src,
+            mip_level: 0,
+            origin: Origin3d::ZERO,
+            aspect: TextureAspect::All,
+        },
+        TexelCopyTextureInfo {
+            texture: &dst,
+            mip_level: 0,
+            origin: Origin3d { x: 16, y: 24, z: 0 },
+            aspect: TextureAspect::All,
+        },
+        Extent3d::d2(32, 32),
+    );
+    let rb = device
+        .create_buffer(&BufferDescriptor {
+            label: Some("copy_dst_rb"),
+            size: (128 * 128 * 4) as u64,
+            usage: BufferUsages::COPY_DST | BufferUsages::MAP_READ,
+            mapped_at_creation: false,
+        })
+        .unwrap();
+    enc.copy_texture_to_buffer(
+        TexelCopyTextureInfo {
+            texture: &dst,
+            mip_level: 0,
+            origin: Origin3d::ZERO,
+            aspect: TextureAspect::All,
+        },
+        TexelCopyBufferInfo {
+            buffer: &rb,
+            layout: TexelCopyBufferLayout {
+                offset: 0,
+                bytes_per_row: Some(128 * 4),
+                rows_per_image: Some(128),
+            },
+        },
+        Extent3d::d2(128, 128),
+    );
+    queue.submit(vec![enc.finish()]).unwrap();
+    let bytes = rb
+        .read_blocking(&device, 0, (128 * 128 * 4) as u64)
+        .unwrap();
+    // Pixel (4, 8) in src lands at (16 + 4, 24 + 8) = (20, 32) in dst
+    let off = (32 * 128 + 20) * 4;
+    assert_eq!(&bytes[off..off + 4], &[250, 20, 210, 255]);
+    // Outside copied region remains zero
+    let outside = (32 * 128 + 19) * 4;
+    assert_eq!(&bytes[outside..outside + 4], &[0, 0, 0, 0]);
 }

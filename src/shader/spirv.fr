@@ -644,14 +644,7 @@ impl SpirvBuilder {
         self.convert(body, val, fk, tk, fl)
     }
 
-    fn convert(
-        &mut self,
-        body: &mut Vec<u32>,
-        val: u32,
-        from: char,
-        to: char,
-        lanes: u32,
-    ) -> u32 {
+    fn convert(&mut self, body: &mut Vec<u32>, val: u32, from: char, to: char, lanes: u32) -> u32 {
         if from == to {
             return val;
         }
@@ -734,7 +727,8 @@ impl SpirvBuilder {
             _ => self.ty_f32(),
         };
         let id = self.alloc_id();
-        // OpTypeImage: SampledType, Dim=2D(1), Depth=0, Arrayed=0, MS=0, Sampled=2 (storage), Format
+        // OpTypeImage: SampledType, Dim=2D(1), Depth=0, Arrayed=0, MS=0, Sampled=2 (storage),
+        // Format
         push_inst(
             &mut self.types_and_globals,
             OP_TYPE_IMAGE,
@@ -1029,7 +1023,11 @@ impl SpirvBuilder {
                 };
                 let ptr_ty = self.ty_ptr(sc, val_ty);
                 let var_id = self.alloc_id();
-                push_inst(&mut self.types_and_globals, OP_VARIABLE, &[ptr_ty, var_id, sc]);
+                push_inst(
+                    &mut self.types_and_globals,
+                    OP_VARIABLE,
+                    &[ptr_ty, var_id, sc],
+                );
                 let is_struct = self.structs.contains_key(&g.ty.name);
                 self.globals.insert(
                     g.name.clone(),
@@ -1110,7 +1108,8 @@ impl SpirvBuilder {
                             OP_MEMBER_DECORATE,
                             &[bt, 0, DEC_OFFSET, 0],
                         );
-                        self.struct_fields.insert(bt, vec![("0".to_string(), arr_ty)]);
+                        self.struct_fields
+                            .insert(bt, vec![("0".to_string(), arr_ty)]);
                         (bt, Some(et))
                     } else {
                         let t = self.resolve_type(&g.ty);
@@ -1177,7 +1176,8 @@ impl SpirvBuilder {
                             OP_MEMBER_DECORATE,
                             &[bt, 0, DEC_OFFSET, 0],
                         );
-                        self.struct_fields.insert(bt, vec![("0".to_string(), inner_ty)]);
+                        self.struct_fields
+                            .insert(bt, vec![("0".to_string(), inner_ty)]);
                         (bt, inner_ty)
                     };
 
@@ -1243,7 +1243,11 @@ impl SpirvBuilder {
         let mut stmts_body = Vec::new();
         let mut local_vars: HashMap<String, (u32, u32)> = HashMap::new();
         let entry_out = EntryOut::None;
-        self.cur_ret_ty = if f.ret_ty.is_some() { Some(ret_ty) } else { None };
+        self.cur_ret_ty = if f.ret_ty.is_some() {
+            Some(ret_ty)
+        } else {
+            None
+        };
         let terminated = self.emit_stmts(
             &mut stmts_body,
             &f.body,
@@ -1564,7 +1568,9 @@ impl SpirvBuilder {
                             rhs: Box::new(value.clone()),
                         }
                     };
-                    if let Some((val_id, val_ty)) = self.emit_expr(body, &rhs_expr, locals, local_vars) {
+                    if let Some((val_id, val_ty)) =
+                        self.emit_expr(body, &rhs_expr, locals, local_vars)
+                    {
                         if let Expr::Ident(ref vname) = *target {
                             if let Some(&(ptr_id, var_ty)) = local_vars.get(vname) {
                                 let v = self.coerce(body, val_id, val_ty, var_ty);
@@ -1572,7 +1578,8 @@ impl SpirvBuilder {
                                 continue;
                             }
                             if let Some(g) = self.globals.get(vname).cloned() {
-                                if g.storage_class == SC_WORKGROUP || g.storage_class == SC_PRIVATE {
+                                if g.storage_class == SC_WORKGROUP || g.storage_class == SC_PRIVATE
+                                {
                                     let v = self.coerce(body, val_id, val_ty, g.val_ty_id);
                                     push_inst(body, OP_STORE, &[g.var_id, v]);
                                     continue;
@@ -1799,7 +1806,8 @@ impl SpirvBuilder {
                     if returns_value {
                         if let Some(e) = expr {
                             if let Some((v, vt)) = self.emit_expr(body, e, locals, local_vars) {
-                                let v = self.cur_ret_ty.map_or(v, |rt| self.coerce(body, v, vt, rt));
+                                let v =
+                                    self.cur_ret_ty.map_or(v, |rt| self.coerce(body, v, vt, rt));
                                 push_inst(body, OP_RETURN_VALUE, &[v]);
                                 return true;
                             }
@@ -1854,7 +1862,11 @@ impl SpirvBuilder {
             }
             Expr::Ident(name) => {
                 if let Some(&(var_id, ty)) = local_vars.get(name) {
-                    let sc = self.var_storage.get(&var_id).copied().unwrap_or(SC_FUNCTION);
+                    let sc = self
+                        .var_storage
+                        .get(&var_id)
+                        .copied()
+                        .unwrap_or(SC_FUNCTION);
                     return Some((var_id, sc, ty, Vec::new()));
                 }
                 let g = self.globals.get(name).cloned()?;
@@ -1864,7 +1876,11 @@ impl SpirvBuilder {
                 if g.storage_class == SC_WORKGROUP || g.storage_class == SC_PRIVATE {
                     return Some((g.var_id, g.storage_class, g.val_ty_id, Vec::new()));
                 }
-                let block_ty = self.block_types.get(&g.var_id).copied().unwrap_or(g.val_ty_id);
+                let block_ty = self
+                    .block_types
+                    .get(&g.var_id)
+                    .copied()
+                    .unwrap_or(g.val_ty_id);
                 if g.is_direct_struct {
                     return Some((g.var_id, g.storage_class, block_ty, Vec::new()));
                 }
@@ -1879,10 +1895,7 @@ impl SpirvBuilder {
             Expr::Field { base, field } => {
                 let (var, sc, ty, mut idx) = self.resolve_lvalue(body, base, locals, local_vars)?;
                 if let Some(fields) = self.struct_fields.get(&ty).cloned() {
-                    let (k, (_, fty)) = fields
-                        .iter()
-                        .enumerate()
-                        .find(|(_, (n, _))| n == field)?;
+                    let (k, (_, fty)) = fields.iter().enumerate().find(|(_, (n, _))| n == field)?;
                     let kid = self.const_u32_id(k as u32);
                     idx.push(kid);
                     return Some((var, sc, *fty, idx));
@@ -2101,7 +2114,11 @@ impl SpirvBuilder {
             let z = self.splat(body, zero, k, lanes);
             let o = self.splat(body, one, k, lanes);
             let res = self.alloc_id();
-            push_inst(body, OP_EXT_INST, &[t0, res, self.glsl_ext_id, 43, a0, z, o]);
+            push_inst(
+                body,
+                OP_EXT_INST,
+                &[t0, res, self.glsl_ext_id, 43, a0, z, o],
+            );
             return Some((res, t0));
         }
         if name == "countLeadingZeros" {
@@ -2109,7 +2126,11 @@ impl SpirvBuilder {
             let msb = self.alloc_id();
             push_inst(body, OP_EXT_INST, &[t0, msb, self.glsl_ext_id, 75, a0]);
             let (k, lanes) = self.type_kind(t0).unwrap_or(('u', 1));
-            let c31 = if k == 'i' { self.const_i32_id(31) } else { self.const_u32_id(31) };
+            let c31 = if k == 'i' {
+                self.const_i32_id(31)
+            } else {
+                self.const_u32_id(31)
+            };
             let c31v = self.splat(body, c31, k, lanes);
             let res = self.alloc_id();
             push_inst(body, OP_ISUB, &[t0, res, c31v, msb]);
@@ -2120,10 +2141,18 @@ impl SpirvBuilder {
             let lsb = self.alloc_id();
             push_inst(body, OP_EXT_INST, &[t0, lsb, self.glsl_ext_id, 73, a0]);
             let (k, lanes) = self.type_kind(t0).unwrap_or(('u', 1));
-            let c32 = if k == 'i' { self.const_i32_id(32) } else { self.const_u32_id(32) };
+            let c32 = if k == 'i' {
+                self.const_i32_id(32)
+            } else {
+                self.const_u32_id(32)
+            };
             let c32v = self.splat(body, c32, k, lanes);
             let res = self.alloc_id();
-            push_inst(body, OP_EXT_INST, &[t0, res, self.glsl_ext_id, 38, lsb, c32v]);
+            push_inst(
+                body,
+                OP_EXT_INST,
+                &[t0, res, self.glsl_ext_id, 38, lsb, c32v],
+            );
             return Some((res, t0));
         }
         let v2f = self.ty_vec("f32", 2);
@@ -2159,9 +2188,30 @@ impl SpirvBuilder {
             "sqrt" => (31, t0),
             "inverseSqrt" => (32, t0),
             "determinant" => (33, fty),
-            "min" => (match kind { 'f' => 37, 'u' => 38, _ => 39 }, t0),
-            "max" => (match kind { 'f' => 40, 'u' => 41, _ => 42 }, t0),
-            "clamp" => (match kind { 'f' => 43, 'u' => 44, _ => 45 }, t0),
+            "min" => (
+                match kind {
+                    'f' => 37,
+                    'u' => 38,
+                    _ => 39,
+                },
+                t0,
+            ),
+            "max" => (
+                match kind {
+                    'f' => 40,
+                    'u' => 41,
+                    _ => 42,
+                },
+                t0,
+            ),
+            "clamp" => (
+                match kind {
+                    'f' => 43,
+                    'u' => 44,
+                    _ => 45,
+                },
+                t0,
+            ),
             "mix" => (46, t0),
             "step" => (48, args.get(1).map_or(t0, |a| a.1)),
             "smoothstep" => (49, args.get(2).map_or(t0, |a| a.1)),
@@ -2210,9 +2260,9 @@ impl SpirvBuilder {
             "workgroupBarrier" | "storageBarrier" | "textureBarrier" => {
                 let wg = self.const_u32_id(2); // Scope::Workgroup
                 let sem = match name {
-                    "storageBarrier" => 0x8 | 0x40,   // AcquireRelease | UniformMemory
-                    "textureBarrier" => 0x8 | 0x800,  // AcquireRelease | ImageMemory
-                    _ => 0x8 | 0x100,                 // AcquireRelease | WorkgroupMemory
+                    "storageBarrier" => 0x8 | 0x40,  // AcquireRelease | UniformMemory
+                    "textureBarrier" => 0x8 | 0x800, // AcquireRelease | ImageMemory
+                    _ => 0x8 | 0x100,                // AcquireRelease | WorkgroupMemory
                 };
                 let sem_id = self.const_u32_id(sem);
                 push_inst(body, OP_CONTROL_BARRIER, &[wg, wg, sem_id]);
@@ -2253,7 +2303,11 @@ impl SpirvBuilder {
             "countOneBits" | "reverseBits" if eval_args.len() == 1 => {
                 let (v, vty) = eval_args[0];
                 let res = self.alloc_id();
-                let op = if name == "countOneBits" { OP_BIT_COUNT } else { OP_BIT_REVERSE };
+                let op = if name == "countOneBits" {
+                    OP_BIT_COUNT
+                } else {
+                    OP_BIT_REVERSE
+                };
                 push_inst(body, op, &[vty, res, v]);
                 Some(Some((res, vty)))
             }
@@ -2261,7 +2315,11 @@ impl SpirvBuilder {
                 let (v, vty) = eval_args[0];
                 let kind = self.type_kind(vty).map_or('u', |k| k.0);
                 let res = self.alloc_id();
-                let op = if kind == 'i' { OP_BIT_FIELD_S_EXTRACT } else { OP_BIT_FIELD_U_EXTRACT };
+                let op = if kind == 'i' {
+                    OP_BIT_FIELD_S_EXTRACT
+                } else {
+                    OP_BIT_FIELD_U_EXTRACT
+                };
                 push_inst(body, op, &[vty, res, v, eval_args[1].0, eval_args[2].0]);
                 Some(Some((res, vty)))
             }
@@ -2347,18 +2405,15 @@ impl SpirvBuilder {
             Some(Expr::Ident(n)) => n.clone(),
             _ => String::new(),
         };
-        let is_storage = self
-            .globals
-            .get(&tex_name)
-            .map_or(false, |g| {
-                let mut st = false;
-                for (k, id) in self.type_cache.iter() {
-                    if *id == g.val_ty_id && k.starts_with("storage_image2d_") {
-                        st = true;
-                    }
+        let is_storage = self.globals.get(&tex_name).map_or(false, |g| {
+            let mut st = false;
+            for (k, id) in self.type_cache.iter() {
+                if *id == g.val_ty_id && k.starts_with("storage_image2d_") {
+                    st = true;
                 }
-                st
-            });
+            }
+            st
+        });
         let v4f = self.ty_vec("f32", 4);
         match name {
             "textureLoad" if eval_args.len() >= 2 => {
@@ -2381,7 +2436,11 @@ impl SpirvBuilder {
                 } else {
                     self.const_i32_id(0)
                 };
-                push_inst(body, OP_IMAGE_FETCH, &[v4f, res, img, coord, IMG_OP_LOD, lod]);
+                push_inst(
+                    body,
+                    OP_IMAGE_FETCH,
+                    &[v4f, res, img, coord, IMG_OP_LOD, lod],
+                );
                 Some(Some((res, v4f)))
             }
             "textureStore" if eval_args.len() == 3 => {
@@ -2421,7 +2480,11 @@ impl SpirvBuilder {
             "textureSampleLevel" if eval_args.len() == 4 => {
                 let si_ty = self.ty_sampled_image2d();
                 let si = self.alloc_id();
-                push_inst(body, OP_SAMPLED_IMAGE, &[si_ty, si, eval_args[0].0, eval_args[1].0]);
+                push_inst(
+                    body,
+                    OP_SAMPLED_IMAGE,
+                    &[si_ty, si, eval_args[0].0, eval_args[1].0],
+                );
                 let res = self.alloc_id();
                 push_inst(
                     body,
@@ -2433,7 +2496,11 @@ impl SpirvBuilder {
             "textureSampleBias" if eval_args.len() == 4 => {
                 let si_ty = self.ty_sampled_image2d();
                 let si = self.alloc_id();
-                push_inst(body, OP_SAMPLED_IMAGE, &[si_ty, si, eval_args[0].0, eval_args[1].0]);
+                push_inst(
+                    body,
+                    OP_SAMPLED_IMAGE,
+                    &[si_ty, si, eval_args[0].0, eval_args[1].0],
+                );
                 let res = self.alloc_id();
                 push_inst(
                     body,
@@ -2445,26 +2512,50 @@ impl SpirvBuilder {
             "textureSampleGrad" if eval_args.len() == 5 => {
                 let si_ty = self.ty_sampled_image2d();
                 let si = self.alloc_id();
-                push_inst(body, OP_SAMPLED_IMAGE, &[si_ty, si, eval_args[0].0, eval_args[1].0]);
+                push_inst(
+                    body,
+                    OP_SAMPLED_IMAGE,
+                    &[si_ty, si, eval_args[0].0, eval_args[1].0],
+                );
                 let res = self.alloc_id();
                 push_inst(
                     body,
                     OP_IMAGE_SAMPLE_EXPLICIT_LOD,
-                    &[v4f, res, si, eval_args[2].0, IMG_OP_GRAD, eval_args[3].0, eval_args[4].0],
+                    &[
+                        v4f,
+                        res,
+                        si,
+                        eval_args[2].0,
+                        IMG_OP_GRAD,
+                        eval_args[3].0,
+                        eval_args[4].0,
+                    ],
                 );
                 Some(Some((res, v4f)))
             }
             "textureSampleCompareLevel" if eval_args.len() == 4 => {
                 let si_ty = self.ty_sampled_depth_image2d();
                 let si = self.alloc_id();
-                push_inst(body, OP_SAMPLED_IMAGE, &[si_ty, si, eval_args[0].0, eval_args[1].0]);
+                push_inst(
+                    body,
+                    OP_SAMPLED_IMAGE,
+                    &[si_ty, si, eval_args[0].0, eval_args[1].0],
+                );
                 let fty = self.ty_f32();
                 let zero = self.const_f32_id(0.0);
                 let res = self.alloc_id();
                 push_inst(
                     body,
                     OP_IMAGE_SAMPLE_DREF_EXPLICIT_LOD,
-                    &[fty, res, si, eval_args[2].0, eval_args[3].0, IMG_OP_LOD, zero],
+                    &[
+                        fty,
+                        res,
+                        si,
+                        eval_args[2].0,
+                        eval_args[3].0,
+                        IMG_OP_LOD,
+                        zero,
+                    ],
                 );
                 Some(Some((res, fty)))
             }
@@ -2508,7 +2599,8 @@ impl SpirvBuilder {
         let sem_id = self.const_u32_id(0); // Relaxed
         let kind = self.type_kind(pointee).map_or('u', |k| k.0);
         let value = if args.len() >= 2 {
-            self.emit_expr(body, &args[1], locals, local_vars).map(|v| v.0)
+            self.emit_expr(body, &args[1], locals, local_vars)
+                .map(|v| v.0)
         } else {
             None
         };
@@ -2529,8 +2621,20 @@ impl SpirvBuilder {
                 let op = match name {
                     "atomicAdd" => OP_ATOMIC_IADD,
                     "atomicSub" => OP_ATOMIC_ISUB,
-                    "atomicMin" => if kind == 'i' { OP_ATOMIC_SMIN } else { OP_ATOMIC_UMIN },
-                    "atomicMax" => if kind == 'i' { OP_ATOMIC_SMAX } else { OP_ATOMIC_UMAX },
+                    "atomicMin" => {
+                        if kind == 'i' {
+                            OP_ATOMIC_SMIN
+                        } else {
+                            OP_ATOMIC_UMIN
+                        }
+                    }
+                    "atomicMax" => {
+                        if kind == 'i' {
+                            OP_ATOMIC_SMAX
+                        } else {
+                            OP_ATOMIC_UMAX
+                        }
+                    }
                     "atomicAnd" => OP_ATOMIC_AND,
                     "atomicOr" => OP_ATOMIC_OR,
                     "atomicXor" => OP_ATOMIC_XOR,
@@ -2615,7 +2719,11 @@ impl SpirvBuilder {
         let lanes = ll.max(rl);
         // vector * scalar fast path
         if op == "*" && kind == 'f' && ll != rl && (ll == 1 || rl == 1) {
-            let (vec, vty, sc) = if ll == 1 { (r0, rty0, l0) } else { (l0, lty0, r0) };
+            let (vec, vty, sc) = if ll == 1 {
+                (r0, rty0, l0)
+            } else {
+                (l0, lty0, r0)
+            };
             let res = self.alloc_id();
             push_inst(body, OP_VECTOR_TIMES_SCALAR, &[vty, res, vec, sc]);
             return Some((res, vty));
@@ -2876,7 +2984,11 @@ impl SpirvBuilder {
                     }
                     let ptr_mat = self.ty_ptr(SC_FUNCTION, base_ty);
                     let var_id = self.alloc_id();
-                    push_inst(&mut self.fn_vars, OP_VARIABLE, &[ptr_mat, var_id, SC_FUNCTION]);
+                    push_inst(
+                        &mut self.fn_vars,
+                        OP_VARIABLE,
+                        &[ptr_mat, var_id, SC_FUNCTION],
+                    );
                     push_inst(body, OP_STORE, &[var_id, base_id]);
                     let ptr_col = self.ty_ptr(SC_FUNCTION, col_ty);
                     let chain = self.alloc_id();
@@ -2980,7 +3092,11 @@ impl SpirvBuilder {
                     return Some((res, fty));
                 }
                 if let Some(&(fid, ret_ty)) = self.helper_fns.get(&callee.name) {
-                    let param_tys = self.helper_fn_params.get(&callee.name).cloned().unwrap_or_default();
+                    let param_tys = self
+                        .helper_fn_params
+                        .get(&callee.name)
+                        .cloned()
+                        .unwrap_or_default();
                     let res = self.alloc_id();
                     let mut ops = vec![ret_ty, res, fid];
                     for (i, &(aid, aty)) in eval_args.iter().enumerate() {

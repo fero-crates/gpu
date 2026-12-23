@@ -762,7 +762,8 @@ fn infer_hlsl_type(expr: Option<&Expr>, module: &Module, env: &HashMap<String, S
                     | "pack4x8unorm" | "pack2x16snorm" | "pack2x16unorm" | "pack2x16float"
             ) {
                 "uint".to_string()
-            } else if matches!(callee.name.as_str(), "unpack2x16snorm" | "unpack2x16unorm" | "unpack2x16float") {
+            } else if matches!(callee.name.as_str(), "unpack2x16snorm" | "unpack2x16unorm" | "unpack2x16float")
+            {
                 "float2".to_string()
             } else if matches!(callee.name.as_str(), "all" | "any") {
                 "bool".to_string()
@@ -819,11 +820,7 @@ fn infer_hlsl_type(expr: Option<&Expr>, module: &Module, env: &HashMap<String, S
                     }
                 } else if op == "*" && is_hlsl_matrix(&rt) {
                     // vec * mat -> vec, scalar * mat -> mat
-                    if hlsl_is_scalar(&lt) {
-                        rt
-                    } else {
-                        lt
-                    }
+                    if hlsl_is_scalar(&lt) { rt } else { lt }
                 } else if hlsl_is_scalar(&lt) && !hlsl_is_scalar(&rt) {
                     rt
                 } else {
@@ -910,7 +907,9 @@ fn emit_expr(expr: &Expr, module: &Module, env: &HashMap<String, String>) -> Str
             }
             if callee.name.starts_with("atomic") && !args.is_empty() {
                 if let Some(a) = resolve_storage_access(&args[0], module, env) {
-                    if let Some(code) = emit_storage_atomic(&callee.name, &a, &args[1..], module, env) {
+                    if let Some(code) =
+                        emit_storage_atomic(&callee.name, &a, &args[1..], module, env)
+                    {
                         return code;
                     }
                 }
@@ -972,7 +971,11 @@ fn emit_expr(expr: &Expr, module: &Module, env: &HashMap<String, String>) -> Str
                 let signed = args
                     .first()
                     .map_or(false, |a| storage_atomic_is_signed(a, module));
-                let tmp = if signed { "__fero_atomic_tmp_i" } else { "__fero_atomic_tmp_u" };
+                let tmp = if signed {
+                    "__fero_atomic_tmp_i"
+                } else {
+                    "__fero_atomic_tmp_u"
+                };
                 let target = &rendered_args[0];
                 match callee.name.as_str() {
                     "atomicLoad" => return target.clone(),
@@ -986,7 +989,9 @@ fn emit_expr(expr: &Expr, module: &Module, env: &HashMap<String, String>) -> Str
                     {
                         let (intrinsic, value) = match callee.name.as_str() {
                             "atomicAdd" => ("InterlockedAdd", rendered_args[1].clone()),
-                            "atomicSub" => ("InterlockedAdd", format!("(0u - ({}))", rendered_args[1])),
+                            "atomicSub" => {
+                                ("InterlockedAdd", format!("(0u - ({}))", rendered_args[1]))
+                            }
                             "atomicMin" => ("InterlockedMin", rendered_args[1].clone()),
                             "atomicMax" => ("InterlockedMax", rendered_args[1].clone()),
                             "atomicAnd" => ("InterlockedAnd", rendered_args[1].clone()),
@@ -1040,7 +1045,10 @@ fn emit_expr(expr: &Expr, module: &Module, env: &HashMap<String, String>) -> Str
                 );
             }
             if callee.name == "textureDimensions" && !rendered_args.is_empty() {
-                let level = rendered_args.get(1).cloned().unwrap_or_else(|| "0u".to_string());
+                let level = rendered_args
+                    .get(1)
+                    .cloned()
+                    .unwrap_or_else(|| "0u".to_string());
                 return format!("__fero_tex_dims_{}({})", rendered_args[0], level);
             }
             if callee.name == "textureNumLevels" && rendered_args.len() == 1 {
@@ -1281,9 +1289,7 @@ fn classify_storage_ty(ty: &TypeExpr, module: &Module) -> StorageTy {
         "mat3x3" | "mat3x3f" => StorageTy::Matrix(3),
         "mat4x4" | "mat4x4f" => StorageTy::Matrix(4),
         "array" => match (ty.generics.first(), ty.generics.get(1)) {
-            (Some(TypeArg::Type(e)), Some(TypeArg::Int(n))) => {
-                StorageTy::FixedArray(e.clone(), *n)
-            }
+            (Some(TypeArg::Type(e)), Some(TypeArg::Int(n))) => StorageTy::FixedArray(e.clone(), *n),
             (Some(TypeArg::Type(e)), None) => StorageTy::RuntimeArray(e.clone()),
             _ => StorageTy::Other,
         },
@@ -1530,16 +1536,16 @@ fn storage_load_expr(g: &str, ty: &TypeExpr, off: &str, module: &Module) -> Stri
 fn storage_store_stmt(g: &str, ty: &TypeExpr, off: &str, value: &str, module: &Module) -> String {
     match classify_storage_ty(ty, module) {
         StorageTy::Scalar(s) => format!("{}.Store({}, {})", g, off, store_cast(&s, value)),
-        StorageTy::Vector(s, n) => {
-            format!("{}.Store{}({}, {})", g, n, off, store_cast(&s, value))
-        }
-        StorageTy::Matrix(_) | StorageTy::Struct(_) => format!(
+        StorageTy::Vector(s, n) => format!("{}.Store{}({}, {})", g, n, off, store_cast(&s, value)),
+        StorageTy::Matrix(_) | StorageTy::Struct(_) => {
+            format!(
             "__fero_st_{}_{}({}, {})",
             g,
             storage_ty_mangle(ty, module),
             off,
             value
-        ),
+        )
+        }
         _ => String::new(),
     }
 }
@@ -1582,7 +1588,8 @@ fn emit_storage_assign(
     }
     // Component / swizzle write: read-modify-write the containing vector or matrix.
     let t = hlsl_type(&a.ty);
-    Some(format!(
+    Some(
+        format!(
         "{{ {} __fero_tmp = {}; __fero_tmp{} {} {}; {}; }}",
         t,
         storage_load_expr(&a.global, &a.ty, &a.off, module),
@@ -1590,7 +1597,8 @@ fn emit_storage_assign(
         op,
         rhs,
         storage_store_stmt(&a.global, &a.ty, &a.off, "__fero_tmp", module)
-    ))
+    ),
+    )
 }
 
 /// Atomic built-ins on `atomic<T>` values in storage buffers.
@@ -1614,32 +1622,32 @@ fn emit_storage_atomic(
     };
     let value = |e: &Expr| {
         let v = emit_expr(e, module, env);
-        if signed {
-            format!("asuint({})", v)
-        } else {
-            v
-        }
+        if signed { format!("asuint({})", v) } else { v }
     };
     match name {
         "atomicLoad" => Some(wrap_out(format!("{}.Load({})", a.global, a.off))),
-        "atomicStore" if rest.len() == 1 && a.rw => Some(format!(
+        "atomicStore" if rest.len() == 1 && a.rw => Some(
+            format!(
             "{}.Store({}, {})",
             a.global,
             a.off,
             value(&rest[0])
-        )),
+        ),
+        ),
         "atomicAdd" | "atomicSub" | "atomicMin" | "atomicMax" | "atomicAnd" | "atomicOr"
         | "atomicXor" | "atomicExchange"
             if rest.len() == 1 && a.rw =>
         {
             let op = name.trim_start_matches("atomic").to_ascii_lowercase();
-            Some(wrap_out(format!(
+            Some(wrap_out(
+                format!(
                 "__fero_atomic_{}_{}({}, {})",
                 op,
                 a.global,
                 a.off,
                 value(&rest[0])
-            )))
+            ),
+            ))
         }
         _ => None,
     }
@@ -1982,16 +1990,16 @@ fn uniform_load_expr(g: &str, ty: &TypeExpr, reg: &str, byte: u32, module: &Modu
     let (r, b) = uniform_reg(reg, byte);
     match classify_storage_ty(ty, module) {
         StorageTy::Scalar(s) => load_cast(&s, format!("{}[{}].{}", g, r, uniform_swizzle(b, 1))),
-        StorageTy::Vector(s, n) => {
-            load_cast(&s, format!("{}[{}].{}", g, r, uniform_swizzle(b, n)))
-        }
-        StorageTy::Matrix(_) | StorageTy::Struct(_) => format!(
+        StorageTy::Vector(s, n) => load_cast(&s, format!("{}[{}].{}", g, r, uniform_swizzle(b, n))),
+        StorageTy::Matrix(_) | StorageTy::Struct(_) => {
+            format!(
             "__fero_uld_{}_{}_b{}({})",
             g,
             storage_ty_mangle(ty, module),
             b,
             r
-        ),
+        )
+        }
         _ => g.to_string(),
     }
 }
