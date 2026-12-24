@@ -10,7 +10,9 @@ use std::{
 
 use crate::{
     error::{GpuError, GpuResult},
-    hal::{BoundResource, ComputeCmd, RecordedCommand, RenderCmd, VERTEX_BUFFER_SLOT_BASE},
+    hal::{
+        BoundEntry, BoundResource, ComputeCmd, RecordedCommand, RenderCmd, VERTEX_BUFFER_SLOT_BASE,
+    },
     types::{
         AdapterInfo, AddressMode, Backend, Backends, BlasDescriptor, BlendFactor, BlendOperation,
         BufferDescriptor, BufferUsages, Color, ColorWrites, CompareFunction, CompositeAlphaMode,
@@ -533,6 +535,49 @@ fn to_mtl_address_mode(m: AddressMode) -> usize {
     }
 }
 
+/// Records the sizes of the buffers of a bind group by buffer slot (for `arrayLength`).
+fn bound_sizes(sizes: &mut [u32; 31], group: u32, entries: &[BoundEntry], dynamic_offsets: &[u32]) {
+    let mut dynamic = dynamic_offsets.iter();
+    for e in entries.iter() {
+        let BoundResource::Buffer {
+            buffer,
+            offset,
+            size,
+        } = &e.resource
+        else {
+            continue;
+        };
+        let start = *offset + dynamic.next().map_or(0, |o| *o as u64);
+        let bytes = size.unwrap_or_else(|| buffer.size.saturating_sub(start));
+        if let Some(s) = sizes.get_mut((group * 6 + e.binding) as usize) {
+            *s = bytes as u32;
+        }
+    }
+}
+
+/// Gives a stage the table of buffer sizes.
+unsafe fn set_sizes(encoder: ObjcId, selector: ObjcSel, sizes: &[u32; 31]) {
+    let set_bytes: extern "C" fn(ObjcId, ObjcSel, *const u8, usize, usize) =
+        transmute(objc_msgSend as *const u8);
+    set_bytes(
+        encoder,
+        selector,
+        sizes.as_ptr() as *const u8,
+        31 * 4,
+        crate::shader::SIZES_SLOT as usize,
+    );
+}
+
+/// Gives the vertex and fragment stages that read it the table of buffer sizes.
+unsafe fn set_stage_sizes(encoder: ObjcId, stages: (bool, bool), sizes: &[u32; 31]) {
+    if stages.0 {
+        set_sizes(encoder, sel(b"setVertexBytes:length:atIndex:\0"), sizes);
+    }
+    if stages.1 {
+        set_sizes(encoder, sel(b"setFragmentBytes:length:atIndex:\0"), sizes);
+    }
+}
+
 fn to_mtl_index_type(fmt: IndexFormat) -> usize {
     match fmt {
         IndexFormat::Uint16 => 0,
@@ -611,6 +656,7 @@ pub(crate) struct HalTlas {
 pub(crate) struct HalShaderModule {
     library: Arc<ObjcHandle>,
     workgroup_sizes: Arc<HashMap<String, [u32; 3]>>,
+    uses_sizes: bool,
 }
 
 #[derive(Clone)]
@@ -620,12 +666,16 @@ pub(crate) struct HalRenderPipeline {
     primitive: usize,
     cull_mode: usize,
     front_face: usize,
+    /// By stage: whether it reads the table of buffer sizes.
+    vertex_sizes: bool,
+    fragment_sizes: bool,
 }
 
 #[derive(Clone)]
 pub(crate) struct HalComputePipeline {
     state: Arc<ObjcHandle>,
     workgroup_size: [u32; 3],
+    uses_sizes: bool,
 }
 
 pub(crate) struct HalSurface {
@@ -1183,11 +1233,11 @@ impl HalDevice {
         _label: Option<&str>,
         source: &ShaderSource,
     ) -> GpuResult<HalShaderModule> {
-        let (owned_msl, workgroup_sizes) = match source {
-            ShaderSource::Msl(s) => ((*s).to_string(), HashMap::new()),
+        let (owned_msl, workgroup_sizes, uses_sizes) = match source {
+            ShaderSource::Msl(s) => ((*s).to_string(), HashMap::new(), false),
             ShaderSource::Wgsl(wgsl) => {
                 let tr = crate::shader::compile_wgsl_to_msl(wgsl)?;
-                (tr.source, tr.workgroup_sizes)
+                (tr.source, tr.workgroup_sizes, tr.uses_sizes)
             }
             ShaderSource::SpirV(_) | ShaderSource::Hlsl(_) => {
                 return Err(GpuError::Unsupported(
@@ -1215,6 +1265,7 @@ impl HalDevice {
             Ok(HalShaderModule {
                 library: Arc::new(ObjcHandle::from_owned(lib)),
                 workgroup_sizes: Arc::new(workgroup_sizes),
+                uses_sizes,
             })
         }
     }
@@ -1226,7 +1277,7 @@ impl HalDevice {
         let shader = &desc.module.inner;
         unsafe {
             let _pool = AutoreleasePool::new();
-            let fn_name = ns_string(desc.entry_point);
+            let fn_name = ns_string(crate::shader::entry_name(desc.entry_point));
             let func = msg1_id_id(
                 shader.library.raw(),
                 sel(b"newFunctionWithName:\0"),
@@ -1271,6 +1322,7 @@ impl HalDevice {
             Ok(HalComputePipeline {
                 state: Arc::new(ObjcHandle::from_owned(state)),
                 workgroup_size: wg,
+                uses_sizes: shader.uses_sizes,
             })
         }
     }
@@ -1291,7 +1343,7 @@ impl HalDevice {
             let _rpd_guard = ObjcHandle::from_owned(rpd);
 
             // Vertex function
-            let vs_name = ns_string(desc.vertex.entry_point);
+            let vs_name = ns_string(crate::shader::entry_name(desc.vertex.entry_point));
             let vs_fn = msg1_id_id(
                 vs_shader.library.raw(),
                 sel(b"newFunctionWithName:\0"),
@@ -1350,7 +1402,7 @@ impl HalDevice {
             let mut _fs_guard: Option<ObjcHandle> = None;
             if let Some(ref frag) = desc.fragment {
                 let fs_shader = &frag.module.inner;
-                let fs_name = ns_string(frag.entry_point);
+                let fs_name = ns_string(crate::shader::entry_name(frag.entry_point));
                 let fs_fn = msg1_id_id(
                     fs_shader.library.raw(),
                     sel(b"newFunctionWithName:\0"),
@@ -1506,6 +1558,11 @@ impl HalDevice {
             }
 
             Ok(HalRenderPipeline {
+                vertex_sizes: vs_shader.uses_sizes,
+                fragment_sizes: desc
+                    .fragment
+                    .as_ref()
+                    .is_some_and(|f| f.module.inner.uses_sizes),
                 state: Arc::new(ObjcHandle::from_owned(pso)),
                 depth_stencil,
                 primitive: to_mtl_primitive(desc.primitive.topology),
@@ -1851,6 +1908,8 @@ unsafe fn encode_metal_command(device: ObjcId, cb: ObjcId, cmd: &RecordedCommand
         RecordedCommand::ComputePass { commands } => {
             let enc = msg0_id(cb, sel(b"computeCommandEncoder\0"));
             let mut cur_wg = [64u32, 1, 1];
+            let mut sizes = [0u32; 31];
+            let mut needs_sizes = false;
             let set_buf: extern "C" fn(ObjcId, ObjcSel, ObjcId, usize, usize) =
                 transmute(objc_msgSend as *const u8);
             let set_tex: extern "C" fn(ObjcId, ObjcSel, ObjcId, usize) =
@@ -1867,12 +1926,20 @@ unsafe fn encode_metal_command(device: ObjcId, cb: ObjcId, cmd: &RecordedCommand
                     ComputeCmd::SetPipeline(pipe) => {
                         msg1_void_id(enc, sel(b"setComputePipelineState:\0"), pipe.state.raw());
                         cur_wg = pipe.workgroup_size;
+                        needs_sizes = pipe.uses_sizes;
+                        if needs_sizes {
+                            set_sizes(enc, sel(b"setBytes:length:atIndex:\0"), &sizes);
+                        }
                     }
                     ComputeCmd::SetBindGroup {
                         group,
                         entries,
                         dynamic_offsets,
                     } => {
+                        bound_sizes(&mut sizes, *group, entries, dynamic_offsets);
+                        if needs_sizes {
+                            set_sizes(enc, sel(b"setBytes:length:atIndex:\0"), &sizes);
+                        }
                         let mut dyn_idx = 0usize;
                         for e in entries.iter() {
                             if !e.visibility.contains(ShaderStages::COMPUTE) {
@@ -2144,6 +2211,8 @@ unsafe fn encode_metal_command(device: ObjcId, cb: ObjcId, cmd: &RecordedCommand
                 usize,
             ) = transmute(objc_msgSend as *const u8);
 
+            let mut sizes = [0u32; 31];
+            let mut needs_sizes = (false, false);
             for rc in commands.iter() {
                 match rc {
                     RenderCmd::SetPipeline(pipe) => {
@@ -2154,12 +2223,16 @@ unsafe fn encode_metal_command(device: ObjcId, cb: ObjcId, cmd: &RecordedCommand
                             msg1_void_id(enc, sel(b"setDepthStencilState:\0"), ds.raw());
                         }
                         cur_prim = pipe.primitive;
+                        needs_sizes = (pipe.vertex_sizes, pipe.fragment_sizes);
+                        set_stage_sizes(enc, needs_sizes, &sizes);
                     }
                     RenderCmd::SetBindGroup {
                         group,
                         entries,
                         dynamic_offsets,
                     } => {
+                        bound_sizes(&mut sizes, *group, entries, dynamic_offsets);
+                        set_stage_sizes(enc, needs_sizes, &sizes);
                         let mut dyn_idx = 0usize;
                         for e in entries.iter() {
                             match &e.resource {

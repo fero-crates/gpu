@@ -27,6 +27,7 @@ pub(crate) use msl::MslTranslation;
 pub(crate) struct MslTranslation {
     pub(crate) source: String,
     pub(crate) workgroup_sizes: HashMap<String, [u32; 3]>,
+    pub(crate) uses_sizes: bool,
 }
 
 #[cfg(not(feature = "wgsl"))]
@@ -52,6 +53,21 @@ pub(crate) struct ReflectedBinding {
 pub(crate) fn wgsl_to_msl(wgsl: &str) -> GpuResult<String> {
     let module = parser::parse_wgsl_for(wgsl, msl::MSL_RESERVED)?;
     Ok(msl::emit_msl(&module)?.source)
+}
+
+// Used by the macOS Metal backend; unused on other platforms.
+#[cfg(feature = "wgsl")]
+#[allow(unused_imports)]
+pub(crate) use msl::{SIZES_SLOT, entry_name};
+
+#[cfg(not(feature = "wgsl"))]
+#[allow(dead_code)]
+pub(crate) const SIZES_SLOT: u32 = 30;
+
+#[cfg(not(feature = "wgsl"))]
+#[allow(dead_code)]
+pub(crate) fn entry_name(name: &str) -> &str {
+    name
 }
 
 /// Parses WGSL source code and returns both MSL source and `@workgroup_size` metadata.

@@ -19,7 +19,7 @@ fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
 "#;
 
     let msl = wgsl_to_msl(wgsl).unwrap();
-    assert!(msl.contains("kernel void main("));
+    assert!(msl.contains("kernel void _wgsl_main("));
     assert!(msl.contains("thread_position_in_grid"));
     assert!(msl.contains("[[buffer(0)]]"));
     assert!(msl.contains("[[buffer(1)]]"));
@@ -868,4 +868,35 @@ fn splats_and_reserved_names_all_backends() {
         assert!(msl.contains(needle), "MSL missing {needle:?} in {msl}");
     }
     wgsl_to_spirv(SPLAT_AND_NAMES_WGSL).unwrap();
+}
+
+#[test]
+fn msl_entry_names_sizes_and_fragment_outputs() {
+    let wgsl = r#"
+struct List { count: u32, items: array<vec4<f32>> };
+struct Out { @location(0) color: vec4<f32>, @location(1) id: vec4<f32> };
+@group(0) @binding(0) var<storage, read> src: array<u32>;
+@group(1) @binding(2) var<storage, read> list: List;
+fn total() -> u32 { return arrayLength(&src) + arrayLength(&list.items); }
+@fragment
+fn main() -> Out {
+    let n = f32(sign(i32(total())));
+    return Out(vec4<f32>(n), select(vec4<f32>(0.0), vec4<f32>(1.0), n > 0.0));
+}
+"#;
+    let msl = wgsl_to_msl(wgsl).unwrap();
+    for needle in [
+        "float4 color [[color(0)]]",
+        "float4 id [[color(1)]]",
+        "fragment Out _wgsl_main(",
+        "constant uint* _wgsl_sizes [[buffer(30)]]",
+        "uint total(",
+        "constant uint* _wgsl_sizes)",
+        "_wgsl_sizes[0] / uint(sizeof(src[0]))",
+        "_wgsl_sizes[8]",
+        "__fero_sign(",
+        "__fero_select(",
+    ] {
+        assert!(msl.contains(needle), "{needle}\n{msl}");
+    }
 }
