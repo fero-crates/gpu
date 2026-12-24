@@ -872,6 +872,11 @@ struct Dx12Runtime {
     _d3d12: WinDll,
 }
 
+/// Held while a software device executes a command list. D3D12 allows queues to execute at the
+/// same time, but WARP then crashes on its worker threads when the queues belong to different
+/// devices of one process, so those take turns. Hardware devices never take this lock.
+static WARP_EXECUTION: Mutex<()> = Mutex::new(());
+
 struct Dx12DeviceInner {
     dispatch_sig: Option<ComPtr>,
     draw_indexed_sig: Option<ComPtr>,
@@ -898,6 +903,8 @@ struct Dx12DeviceInner {
     /// overwrite long-lived views such as shadow-map targets.
     rtv_free: Mutex<Vec<u32>>,
     dsv_free: Mutex<Vec<u32>>,
+    /// The device runs on WARP, see [`WARP_EXECUTION`].
+    software: bool,
     rt: Arc<Dx12Runtime>,
 }
 
@@ -1753,6 +1760,7 @@ impl HalAdapter {
             Ok(HalDevice {
                 inner: Arc::new(Dx12DeviceInner {
                     rt: self.rt.clone(),
+                    software: self.info.device_type == DeviceType::Cpu,
                     device,
                     queue,
                     cmd_alloc,
@@ -4121,8 +4129,15 @@ impl HalDevice {
             let exec: extern "C" fn(ComRaw, u32, *const ComRaw) =
                 transmute(vtbl(self.inner.queue.raw(), 10));
             let lists: [ComRaw; 1] = [cl];
-            exec(self.inner.queue.raw(), 1, lists.as_ptr());
-            self.poll_wait();
+            {
+                let _turn = if self.inner.software {
+                    Some(WARP_EXECUTION.lock().unwrap_or_else(|e| e.into_inner()))
+                } else {
+                    None
+                };
+                exec(self.inner.queue.raw(), 1, lists.as_ptr());
+                self.poll_wait();
+            }
             if self.inner.rt.debug {
                 dump_info_queue(self.inner.device.raw(), "submit");
             }

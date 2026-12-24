@@ -1,3 +1,5 @@
+use std::sync::{Arc, Barrier};
+
 #[cfg(target_os = "macos")]
 use gpu::{
     AccelerationStructureFlags, AccelerationStructureGeometryFlags, AddressMode, BlasDescriptor,
@@ -9,7 +11,7 @@ use gpu::{
     BindingResource, BindingType, BlendComponent, BlendFactor, BlendOperation, BlendState,
     BufferBindingType, BufferDescriptor, BufferInitDescriptor, BufferUsages, Color,
     ColorTargetState, ColorWrites, CommandEncoderDescriptor, CompareFunction,
-    ComputePipelineDescriptor, DepthStencilState, Device, DeviceDescriptor, Extent3d,
+    ComputePipelineDescriptor, DepthStencilState, Device, DeviceDescriptor, DeviceType, Extent3d,
     FragmentState, GpuError, Instance, LoadOp, MultisampleState, Origin3d,
     PipelineLayoutDescriptor, PrimitiveState, QuerySetDescriptor, QueryType, Queue,
     RenderBundleDescriptor, RenderBundleEncoderDescriptor, RenderPassColorAttachment,
@@ -2035,25 +2037,61 @@ fn fs_white() -> @location(0) vec4<f32> {
 
 #[test]
 fn cross_platform_wgsl_compute_and_render_smoke() {
-    let Some((device, queue)) = try_request_gpu() else {
-        return;
-    };
+    if let Some((device, queue)) = try_request_gpu() {
+        compute_and_render(&device, &queue, 3);
+    }
+}
 
+/// Independent devices may be driven from different threads. WARP, the D3D12 software adapter,
+/// used to crash the process here, so it is asked for by name even when there is a real GPU.
+#[test]
+fn software_devices_submit_from_many_threads() {
+    const THREADS: u32 = 16;
+    const ROUNDS: u32 = 8;
+    let start = Arc::new(Barrier::new(THREADS as usize));
+    let threads: Vec<_> = (0..THREADS)
+        .map(|thread| {
+            let start = start.clone();
+            std::thread::spawn(move || {
+                let adapter = Instance::new(Backends::PRIMARY)
+                    .enumerate_adapters()
+                    .into_iter()
+                    .find(|a| a.get_info().device_type == DeviceType::Cpu);
+                let gpu = adapter.map(|a| a.request_device(&DeviceDescriptor::default()).unwrap());
+                start.wait();
+                if let Some((device, queue)) = gpu {
+                    for round in 0..ROUNDS {
+                        compute_and_render(&device, &queue, thread * ROUNDS + round);
+                    }
+                }
+            })
+        })
+        .collect();
+    for thread in threads {
+        thread.join().unwrap();
+    }
+}
+
+/// Runs a compute and a render pass and checks what they wrote. The driver compiles the shaders
+/// anew for each `offset`.
+fn compute_and_render(device: &Device, queue: &Queue, offset: u32) {
     // Cross-platform WGSL compute test (runs on Metal, DX12/WARP, Vulkan/Lavapipe)
-    let c_wgsl = r#"
+    let c_wgsl = format!(
+        r#"
 @group(0) @binding(0) var<storage, read> src: array<f32>;
 @group(0) @binding(1) var<storage, read_write> dst: array<f32>;
 
 @compute @workgroup_size(16, 1, 1)
-fn double_vals(@builtin(global_invocation_id) gid: vec3<u32>) {
+fn double_vals(@builtin(global_invocation_id) gid: vec3<u32>) {{
     let i = gid.x;
-    dst[i] = src[i] * 2.0 + 3.0;
-}
-"#;
+    dst[i] = src[i] * 2.0 + {offset}.0;
+}}
+"#
+    );
     let c_mod = device
         .create_shader_module(&ShaderModuleDescriptor {
             label: Some("xplat_compute"),
-            source: ShaderSource::Wgsl(c_wgsl),
+            source: ShaderSource::Wgsl(&c_wgsl),
         })
         .unwrap();
     let bgl = device.create_bind_group_layout(&BindGroupLayoutDescriptor {
@@ -2152,7 +2190,7 @@ fn double_vals(@builtin(global_invocation_id) gid: vec3<u32>) {
     queue.submit(vec![enc.finish()]).unwrap();
     let got = bytes_to_f32_vec(&rb_buf.read_blocking(&device, 0, 16 * 4).unwrap());
     for i in 0..16 {
-        assert!((got[i] - ((i as f32) * 2.0 + 3.0)).abs() < 1e-4);
+        assert!((got[i] - ((i as f32) * 2.0 + offset as f32)).abs() < 1e-4);
     }
 
     // Cross-platform WGSL offscreen render test (fullscreen cyan triangle + readback)
