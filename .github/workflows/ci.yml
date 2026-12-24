@@ -64,8 +64,10 @@ jobs:
       - name: Check benchmarks
         run: fero bench --no-run --check -D warnings
 
-      - name: Check doc coverage
-        run: fero doc --show-coverage --show-missing
+      - name: Check documentation
+        run: |
+          fero doc --no-deps --all-features -D warnings
+          fero doc --show-coverage --show-missing
 
       - name: Check cross-platform targets
         if: runner.os == 'Linux'

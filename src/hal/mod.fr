@@ -112,6 +112,7 @@ pub(crate) struct BlasGeometryBuildRecord {
     pub(crate) index_offset: u64,
     pub(crate) index_format: Option<IndexFormat>,
     pub(crate) index_count: Option<u32>,
+    // Preserved for ray tracing backends that inspect per-geometry flags.
     #[allow(dead_code)]
     pub(crate) flags: AccelerationStructureGeometryFlags,
 }
@@ -121,6 +122,7 @@ pub(crate) struct BlasGeometryBuildRecord {
 pub(crate) struct TlasInstanceBuildRecord {
     pub(crate) blas: HalBlas,
     pub(crate) transform: [f32; 12],
+    // Preserved for ray tracing backends that expose instance custom indices.
     #[allow(dead_code)]
     pub(crate) custom_index: u32,
     pub(crate) mask: u8,
@@ -132,6 +134,7 @@ pub(crate) struct TlasInstanceBuildRecord {
 pub(crate) struct BoundEntry {
     pub(crate) binding: u32,
     pub(crate) visibility: ShaderStages,
+    // Read by DX12/Vulkan backends; unused on Metal/WebGPU.
     #[allow(dead_code)]
     pub(crate) ty: BindingType,
     pub(crate) resource: BoundResource,

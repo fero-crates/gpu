@@ -1,5 +1,6 @@
 //! Fallback no-op HAL used when a platform GPU backend feature is disabled.
 
+// Fallback stub module; items may be unused depending on enabled backend features.
 #![allow(dead_code)]
 
 use crate::{

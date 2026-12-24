@@ -19,6 +19,7 @@ use std::collections::HashMap;
 #[cfg(feature = "wgsl")]
 pub(crate) use msl::MslTranslation;
 
+// Used by the macOS Metal backend when `wgsl` is disabled.
 #[cfg(not(feature = "wgsl"))]
 #[allow(dead_code)]
 pub(crate) struct MslTranslation {
@@ -33,6 +34,7 @@ use crate::error::GpuResult;
 use crate::shader::parser::{AddressSpace, parse_u32_lit};
 
 /// Reflected resource binding extracted from WGSL `@group/@binding` declarations.
+// Used by the Vulkan backend; unused on macOS/WebGPU.
 #[allow(dead_code)]
 #[derive(Copy, Clone, Debug)]
 pub(crate) struct ReflectedBinding {
@@ -44,14 +46,14 @@ pub(crate) struct ReflectedBinding {
 }
 
 /// Parses WGSL source code and compiles it to Apple Metal Shading Language (MSL).
-#[cfg(feature = "wgsl")]
-#[allow(dead_code)]
+#[cfg(all(test, feature = "wgsl"))]
 pub(crate) fn wgsl_to_msl(wgsl: &str) -> GpuResult<String> {
     let module = parser::parse_wgsl(wgsl)?;
     Ok(msl::emit_msl(&module)?.source)
 }
 
 /// Parses WGSL source code and returns both MSL source and `@workgroup_size` metadata.
+// Used by the macOS Metal backend; unused on other platforms.
 #[cfg(feature = "wgsl")]
 #[allow(dead_code)]
 pub(crate) fn compile_wgsl_to_msl(wgsl: &str) -> GpuResult<MslTranslation> {
@@ -59,6 +61,7 @@ pub(crate) fn compile_wgsl_to_msl(wgsl: &str) -> GpuResult<MslTranslation> {
     msl::emit_msl(&module)
 }
 
+// Used by the macOS Metal backend when `wgsl` is disabled.
 #[cfg(not(feature = "wgsl"))]
 #[allow(dead_code)]
 pub(crate) fn compile_wgsl_to_msl(_wgsl: &str) -> GpuResult<MslTranslation> {
@@ -68,8 +71,7 @@ pub(crate) fn compile_wgsl_to_msl(_wgsl: &str) -> GpuResult<MslTranslation> {
 }
 
 /// Parses WGSL source code and compiles it to Khronos SPIR-V 1.3 binary words.
-#[cfg(feature = "wgsl")]
-#[allow(dead_code)]
+#[cfg(all(test, feature = "wgsl"))]
 pub(crate) fn wgsl_to_spirv(wgsl: &str) -> GpuResult<Vec<u32>> {
     let module = parser::parse_wgsl(wgsl)?;
     spirv::emit_spirv(&module)
@@ -77,6 +79,7 @@ pub(crate) fn wgsl_to_spirv(wgsl: &str) -> GpuResult<Vec<u32>> {
 
 /// Parses WGSL source code and returns both SPIR-V 1.3 words and reflected `@group/@binding`
 /// layout metadata for automatic Vulkan pipeline layout synthesis.
+// Used by the Vulkan backend; unused on macOS/WebGPU.
 #[cfg(feature = "wgsl")]
 #[allow(dead_code)]
 pub(crate) fn compile_wgsl_to_spirv_with_bindings(
@@ -120,6 +123,7 @@ pub(crate) fn compile_wgsl_to_spirv_with_bindings(
     Ok((words, bindings))
 }
 
+// Used by the Vulkan backend when `wgsl` is disabled.
 #[cfg(not(feature = "wgsl"))]
 #[allow(dead_code)]
 pub(crate) fn compile_wgsl_to_spirv_with_bindings(
@@ -131,6 +135,7 @@ pub(crate) fn compile_wgsl_to_spirv_with_bindings(
 }
 
 /// Parses WGSL source code and compiles it to Microsoft HLSL (Shader Model 5.1) for Direct3D 12.
+// Used by the Windows Direct3D 12 backend; unused on other platforms.
 #[cfg(feature = "wgsl")]
 #[allow(dead_code)]
 pub(crate) fn wgsl_to_hlsl(wgsl: &str) -> GpuResult<String> {
@@ -138,6 +143,7 @@ pub(crate) fn wgsl_to_hlsl(wgsl: &str) -> GpuResult<String> {
     hlsl::emit_hlsl(&module)
 }
 
+// Used by the Windows Direct3D 12 backend when `wgsl` is disabled.
 #[cfg(not(feature = "wgsl"))]
 #[allow(dead_code)]
 pub(crate) fn wgsl_to_hlsl(_wgsl: &str) -> GpuResult<String> {
