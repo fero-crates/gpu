@@ -81,6 +81,71 @@ float2 __fero_unpack2x16float(uint u) { return float2(f16tof32(u & 0xffffu), f16
 
 "#;
 
+/// WGSL allows these names, but in HLSL they are keywords, types or the intrinsics which this
+/// backend emits calls to.
+pub(crate) const HLSL_RESERVED: &[&str] = &[
+    "asfloat",
+    "asint",
+    "asuint",
+    "cbuffer",
+    "centroid",
+    "clip",
+    "column_major",
+    "countbits",
+    "ddx",
+    "ddx_coarse",
+    "ddx_fine",
+    "ddy",
+    "ddy_coarse",
+    "ddy_fine",
+    "double",
+    "dword",
+    "faceforward",
+    "firstbithigh",
+    "firstbitlow",
+    "float",
+    "float2",
+    "float3",
+    "float4",
+    "frac",
+    "groupshared",
+    "half",
+    "in",
+    "inline",
+    "inout",
+    "int",
+    "int2",
+    "int3",
+    "int4",
+    "lerp",
+    "line",
+    "lineadj",
+    "linear",
+    "mad",
+    "matrix",
+    "mul",
+    "noperspective",
+    "out",
+    "packoffset",
+    "point",
+    "register",
+    "reversebits",
+    "row_major",
+    "rsqrt",
+    "sample",
+    "string",
+    "tbuffer",
+    "technique",
+    "texture",
+    "triangle",
+    "triangleadj",
+    "uint",
+    "uint2",
+    "uint3",
+    "uint4",
+    "vector",
+];
+
 /// Translates a parsed WGSL [`Module`] into Microsoft HLSL (Shader Model 5.1).
 pub(crate) fn emit_hlsl(module: &Module) -> GpuResult<String> {
     let mut out = String::new();
@@ -112,6 +177,7 @@ pub(crate) fn emit_hlsl(module: &Module) -> GpuResult<String> {
     for st in module.structs.iter() {
         let is_fout = frag_out_structs.iter().any(|n| n == &st.name);
         emit_struct(&mut out, st, is_fout);
+        emit_struct_constructor(&mut out, st);
         out.push('\n');
     }
 
@@ -189,9 +255,30 @@ fn emit_struct(out: &mut String, st: &StructDecl, is_frag_output: bool) {
     out.push_str("};\n");
 }
 
+/// HLSL has no expression which builds a struct from its fields, so every struct gets a function.
+fn emit_struct_constructor(out: &mut String, st: &StructDecl) {
+    let mut params = Vec::new();
+    let mut body = String::new();
+    for (i, field) in st.fields.iter().enumerate() {
+        if field.ty.name == "array" {
+            let (Some(TypeArg::Type(elem)), Some(TypeArg::Int(n))) =
+                (field.ty.generics.first(), field.ty.generics.get(1))
+            else {
+                return;
+            };
+            params.push(format!("{} f{}[{}]", hlsl_type(elem), i, n));
+        } else {
+            params.push(format!("{} f{}", hlsl_type(&field.ty), i));
+        }
+        let _ = writeln!(body, "    s.{} = f{};", field.name, i);
+    }
+    let name = &st.name;
+    let params = params.join(", ");
+    let _ = writeln!(out, "{name} __fero_make_{name}({params}) {{\n    {name} s;\n{body}    return s;\n}}");
+}
+
 fn emit_global(out: &mut String, g: &GlobalVar, module: &Module) {
-    // Resource names must not collide with HLSL keywords (`out`, `in`, `sample`, ...).
-    let name = hlsl_ident(&g.name);
+    let name = &g.name;
     if g.space == AddressSpace::Workgroup {
         if g.ty.name == "array" && g.ty.generics.len() == 2 {
             if let (TypeArg::Type(ref elem), TypeArg::Int(n)) =
@@ -368,7 +455,7 @@ fn emit_func(out: &mut String, f: &FuncDecl, module: &Module) {
         }
         s.push_str(&hlsl_type(&p.ty));
         s.push(' ');
-        s.push_str(&hlsl_ident(&p.name));
+        s.push_str(&p.name);
         if let Some(b) = get_builtin(&p.attrs) {
             let _ = write!(s, " : {}", map_builtin_semantic(b));
         } else if (f.stage == ShaderStage::Vertex || f.stage == ShaderStage::Fragment)
@@ -457,7 +544,7 @@ fn emit_stmt(
                             out,
                             "{} {}[{}] = {{ {} }};",
                             elem_hlsl,
-                            hlsl_ident(name),
+                            name,
                             n,
                             rendered.join(", ")
                         );
@@ -475,7 +562,7 @@ fn emit_stmt(
             env.insert(name.clone(), ty_str.clone());
             out.push_str(&ty_str);
             out.push(' ');
-            out.push_str(&hlsl_ident(name));
+            out.push_str(name);
             if let Some(expr) = init {
                 out.push_str(" = ");
                 out.push_str(&emit_expr(expr, module, env));
@@ -535,6 +622,16 @@ fn emit_stmt(
             out.push('\n');
         }
         Stmt::Switch { selector, cases } => {
+            // FXC rejects `continue` in a switch: set a flag, leave the switch, and
+            // continue after it.
+            let flag = if cases.iter().any(|c| c.body.iter().any(continues)) {
+                Some(format!("_wgsl_continue{}", indent))
+            } else {
+                None
+            };
+            if let Some(f) = &flag {
+                let _ = writeln!(out, "{}bool {} = false;", pad, f);
+            }
             out.push_str(&pad);
             out.push_str("switch (");
             out.push_str(&emit_expr(selector, module, env));
@@ -554,6 +651,9 @@ fn emit_stmt(
                 out.push_str(&cpad);
                 out.push_str("{\n");
                 let mut case_env = env.clone();
+                if let Some(f) = &flag {
+                    case_env.insert(CONTINUE_FLAG.to_string(), f.clone());
+                }
                 for s in c.body.iter() {
                     emit_stmt(out, s, indent + 2, module, &mut case_env);
                 }
@@ -564,11 +664,17 @@ fn emit_stmt(
             }
             out.push_str(&pad);
             out.push_str("}\n");
+            if let Some(f) = &flag {
+                let _ = writeln!(out, "{}if ({}) {{", pad, f);
+                emit_stmt(out, &Stmt::Continue, indent + 1, module, env);
+                let _ = writeln!(out, "{}}}", pad);
+            }
         }
         Stmt::Loop { body } => {
             out.push_str(&pad);
             out.push_str("while (true) {\n");
             let mut loop_env = env.clone();
+            loop_env.remove(CONTINUE_FLAG);
             for s in body.iter() {
                 emit_stmt(out, s, indent + 1, module, &mut loop_env);
             }
@@ -581,6 +687,7 @@ fn emit_stmt(
             out.push_str(&emit_expr(cond, module, env));
             out.push_str(") {\n");
             let mut loop_env = env.clone();
+            loop_env.remove(CONTINUE_FLAG);
             for s in body.iter() {
                 emit_stmt(out, s, indent + 1, module, &mut loop_env);
             }
@@ -596,12 +703,13 @@ fn emit_stmt(
             out.push_str(&pad);
             out.push_str("for (");
             let mut for_env = env.clone();
+            for_env.remove(CONTINUE_FLAG);
             if let Some(i) = init {
                 out.push_str(&emit_inline_stmt(i, module, &mut for_env));
             }
             out.push_str("; ");
             if let Some(c) = cond {
-                out.push_str(&emit_expr(c, module, env));
+                out.push_str(&emit_expr(c, module, &for_env));
             }
             out.push_str("; ");
             if let Some(u) = update {
@@ -618,10 +726,16 @@ fn emit_stmt(
             out.push_str(&pad);
             out.push_str("break;\n");
         }
-        Stmt::Continue => {
-            out.push_str(&pad);
-            out.push_str("continue;\n");
-        }
+        Stmt::Continue => match env.get(CONTINUE_FLAG) {
+            Some(f) => {
+                let _ = writeln!(out, "{}{} = true;", pad, f);
+                let _ = writeln!(out, "{}break;", pad);
+            }
+            None => {
+                out.push_str(&pad);
+                out.push_str("continue;\n");
+            }
+        },
         Stmt::Discard => {
             out.push_str(&pad);
             out.push_str("discard;\n");
@@ -634,6 +748,27 @@ fn emit_stmt(
     }
 }
 
+/// The key (not an identifier) under which a type environment holds the name of the flag that
+/// stands for `continue` in the enclosing `switch`.
+const CONTINUE_FLAG: &str = "switch continue";
+
+/// Whether the statement has a `continue` of the loop around it.
+fn continues(stmt: &Stmt) -> bool {
+    match stmt {
+        Stmt::Continue => true,
+        Stmt::If {
+            then_body,
+            else_body,
+            ..
+        } => {
+            then_body.iter().any(continues)
+                || else_body.as_ref().is_some_and(|b| b.iter().any(continues))
+        }
+        Stmt::Switch { cases, .. } => cases.iter().any(|c| c.body.iter().any(continues)),
+        _ => false,
+    }
+}
+
 fn emit_inline_stmt(stmt: &Stmt, module: &Module, env: &mut HashMap<String, String>) -> String {
     match stmt {
         Stmt::Var { name, ty, init, .. } => {
@@ -642,7 +777,7 @@ fn emit_inline_stmt(stmt: &Stmt, module: &Module, env: &mut HashMap<String, Stri
                 None => infer_hlsl_type(init.as_ref(), module, env),
             };
             env.insert(name.clone(), t.clone());
-            let ename = hlsl_ident(name);
+            let ename = name;
             match init {
                 Some(e) => format!("{} {} = {}", t, ename, emit_expr(e, module, env)),
                 None => format!("{} {}", t, ename),
@@ -839,15 +974,6 @@ fn is_hlsl_matrix(ty: &str) -> bool {
     matches!(ty, "float2x2" | "float3x3" | "float4x4")
 }
 
-fn hlsl_ident(name: &str) -> String {
-    match name {
-        "in" | "out" | "inout" | "point" | "line" | "sample" | "linear" | "centroid"
-        | "noperspective" | "triangle" | "discard" | "inline" | "register" | "packoffset"
-        | "cbuffer" | "tbuffer" | "groupshared" => format!("_wgsl_{}", name),
-        _ => name.to_string(),
-    }
-}
-
 fn emit_expr(expr: &Expr, module: &Module, env: &HashMap<String, String>) -> String {
     if matches!(expr, Expr::Ident(_) | Expr::Field { .. } | Expr::Index { .. }) {
         if let Some(a) = resolve_storage_access(expr, module, env) {
@@ -858,7 +984,7 @@ fn emit_expr(expr: &Expr, module: &Module, env: &HashMap<String, String>) -> Str
         }
     }
     match expr {
-        Expr::Ident(s) => hlsl_ident(s),
+        Expr::Ident(s) => s.clone(),
         Expr::IntLit(s) => s
             .strip_suffix('i')
             .map_or_else(|| s.clone(), |v| v.to_string()),
@@ -1093,7 +1219,10 @@ fn emit_expr(expr: &Expr, module: &Module, env: &HashMap<String, String>) -> Str
                 );
             }
             if is_struct_name(&callee.name, &module.structs) {
-                return format!("({}){{ {} }}", callee.name, rendered_args.join(", "));
+                if rendered_args.is_empty() {
+                    return format!("({})0", callee.name);
+                }
+                return format!("__fero_make_{}({})", callee.name, rendered_args.join(", "));
             }
             // HLSL matrix constructors fill rows; WGSL constructors take columns (or
             // column-major scalars), so build the transpose and flip it.
@@ -1105,6 +1234,12 @@ fn emit_expr(expr: &Expr, module: &Module, env: &HashMap<String, String>) -> Str
                 return format!("transpose({}({}))", hlsl_type(callee), rendered_args.join(", "));
             }
             let cname = hlsl_callee_name(callee);
+            if callee.name.starts_with("vec") && rendered_args.len() <= 1 {
+                // HLSL constructors want every component; a cast repeats a scalar and
+                // converts a vector. Without arguments the value is zero.
+                let arg = rendered_args.first().map_or("0", |a| a.as_str());
+                return format!("(({})({}))", cname, arg);
+            }
             format!("{}({})", cname, rendered_args.join(", "))
         }
     }
@@ -1441,7 +1576,7 @@ fn resolve_storage_access(
                 .iter()
                 .find(|g| &g.name == name && is_storage_global(g))?;
             Some(StorageAccess {
-                global: hlsl_ident(&g.name),
+                global: g.name.clone(),
                 rw: g.space == AddressSpace::StorageReadWrite,
                 ty: resolve_alias(&g.ty, module).clone(),
                 off: "0u".to_string(),
@@ -1849,7 +1984,7 @@ fn emit_type_helpers(
 fn emit_storage_helpers(out: &mut String, module: &Module) {
     let mut any = false;
     for g in module.globals.iter() {
-        let gname = hlsl_ident(&g.name);
+        let gname = g.name.clone();
         // textureDimensions / textureNumLevels need GetDimensions, which is a statement.
         match g.ty.name.as_str() {
             "texture_2d" | "texture_depth_2d" => {
@@ -2025,7 +2160,7 @@ fn resolve_uniform_access(
                 .iter()
                 .find(|g| &g.name == name && g.space == AddressSpace::Uniform)?;
             Some(UniformAccess {
-                global: hlsl_ident(&g.name),
+                global: g.name.clone(),
                 ty: resolve_alias(&g.ty, module).clone(),
                 reg: "0u".to_string(),
                 byte: 0,
@@ -2241,6 +2376,7 @@ fn map_builtin_semantic(name: &str) -> &str {
         "frag_depth" => "SV_Depth",
         "global_invocation_id" => "SV_DispatchThreadID",
         "local_invocation_id" => "SV_GroupThreadID",
+        "local_invocation_index" => "SV_GroupIndex",
         "workgroup_id" => "SV_GroupID",
         other => other,
     }

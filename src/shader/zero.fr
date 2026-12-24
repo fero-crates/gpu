@@ -1,0 +1,215 @@
+//! Zero initialization of `var<workgroup>`.
+//!
+//! WGSL starts workgroup memory at zero for every workgroup; Vulkan, Direct3D 12 and Metal
+//! leave it undefined. The entry points that use such variables get a prologue in which the
+//! first invocation clears them and the others wait.
+
+use crate::shader::{
+    msl::{collect_stmt_refs, compute_helper_globals},
+    parser::{
+        AddressSpace, Attr, Expr, FuncDecl, FuncParam, GlobalVar, Module, ShaderStage, Stmt,
+        TypeArg, TypeExpr,
+    },
+};
+
+const INDEX_BUILTIN: &str = "local_invocation_index";
+
+/// Adds the clearing prologue to the compute entry points of `module` that need it.
+pub(crate) fn clear_workgroup_memory(module: &mut Module) {
+    let shared: Vec<GlobalVar> = module
+        .globals
+        .iter()
+        .filter(|g| g.space == AddressSpace::Workgroup)
+        .cloned()
+        .collect();
+    if shared.is_empty() {
+        return;
+    }
+    let by_helper = compute_helper_globals(module);
+    let helpers: Vec<String> = module
+        .functions
+        .iter()
+        .filter(|f| f.stage == ShaderStage::Helper)
+        .map(|f| f.name.clone())
+        .collect();
+    for i in 0..module.functions.len() {
+        if module.functions[i].stage != ShaderStage::Compute {
+            continue;
+        }
+        let f = module.functions[i].clone();
+        let refs: Vec<&GlobalVar> = shared.iter().collect();
+        let mut bound: Vec<String> = f.params.iter().map(|p| p.name.clone()).collect();
+        let mut used: Vec<String> = Vec::new();
+        let mut called: Vec<String> = Vec::new();
+        collect_stmt_refs(&f.body, &refs, &helpers, &mut bound, &mut used, &mut called);
+        for h in called.iter() {
+            if let Some(names) = by_helper.get(h) {
+                used.extend(names.iter().cloned());
+            }
+        }
+        let mut clear = Vec::new();
+        for g in shared.iter() {
+            if used.iter().any(|n| n == &g.name) {
+                clear_place(Expr::Ident(g.name.clone()), &g.ty, module, 0, &mut clear);
+            }
+        }
+        if clear.is_empty() {
+            continue;
+        }
+        let mut f = f;
+        let index = invocation_index(&mut f, module);
+        let mut body = vec![
+            Stmt::If {
+                cond: binary("==", index, Expr::IntLit("0u".to_string())),
+                then_body: clear,
+                else_body: None,
+            },
+            Stmt::Expr(call(named("workgroupBarrier"), Vec::new())),
+        ];
+        body.append(&mut f.body);
+        f.body = body;
+        module.functions[i] = f;
+    }
+}
+
+/// The entry point's `local_invocation_index`, added to its parameters if it has none.
+fn invocation_index(f: &mut FuncDecl, module: &Module) -> Expr {
+    let is_index = |attrs: &[Attr]| {
+        attrs
+            .iter()
+            .any(|a| a.name == "builtin" && a.args.iter().any(|x| x == INDEX_BUILTIN))
+    };
+    for p in f.params.iter() {
+        if is_index(&p.attrs) {
+            return Expr::Ident(p.name.clone());
+        }
+        let Some(st) = module.structs.iter().find(|s| s.name == p.ty.name) else {
+            continue;
+        };
+        if let Some(field) = st.fields.iter().find(|x| is_index(&x.attrs)) {
+            return Expr::Field {
+                base: Box::new(Expr::Ident(p.name.clone())),
+                field: field.name.clone(),
+            };
+        }
+    }
+    let name = "_wgsl_local_index".to_string();
+    f.params.push(FuncParam {
+        attrs: vec![Attr {
+            name: "builtin".to_string(),
+            args: vec![INDEX_BUILTIN.to_string()],
+        }],
+        name: name.clone(),
+        ty: named("u32"),
+    });
+    Expr::Ident(name)
+}
+
+/// Appends the statements that set `place`, of type `ty`, to zero.
+fn clear_place(place: Expr, ty: &TypeExpr, module: &Module, depth: usize, out: &mut Vec<Stmt>) {
+    if let Some(a) = module.aliases.iter().find(|a| a.name == ty.name) {
+        clear_place(place, &a.ty, module, depth, out);
+        return;
+    }
+    if let Some(st) = module.structs.iter().find(|s| s.name == ty.name) {
+        for field in st.fields.iter() {
+            let member = Expr::Field {
+                base: Box::new(place.clone()),
+                field: field.name.clone(),
+            };
+            clear_place(member, &field.ty, module, depth, out);
+        }
+        return;
+    }
+    match (ty.name.as_str(), ty.generics.as_slice()) {
+        ("atomic", [TypeArg::Type(t)]) => {
+            let pointer = Expr::Unary {
+                op: "&".to_string(),
+                expr: Box::new(place),
+            };
+            out.push(Stmt::Expr(call(
+                named("atomicStore"),
+                vec![pointer, zero(t)],
+            )));
+        }
+        ("array", [TypeArg::Type(elem), TypeArg::Int(n)]) => {
+            let i = Expr::Ident(format!("_wgsl_i{}", depth));
+            let element = Expr::Index {
+                base: Box::new(place),
+                index: Box::new(i.clone()),
+            };
+            let mut body = Vec::new();
+            clear_place(element, elem, module, depth + 1, &mut body);
+            let next = binary("+", i.clone(), Expr::IntLit("1u".to_string()));
+            out.push(Stmt::For {
+                init: Some(Box::new(Stmt::Var {
+                    is_let: false,
+                    name: format!("_wgsl_i{}", depth),
+                    ty: Some(named("u32")),
+                    init: Some(Expr::IntLit("0u".to_string())),
+                })),
+                cond: Some(binary("<", i.clone(), Expr::IntLit(format!("{}u", n)))),
+                update: Some(Box::new(assign(i, next))),
+                body,
+            });
+        }
+        _ => out.push(assign(place, zero(ty))),
+    }
+}
+
+/// The zero value of a scalar, vector or matrix type.
+fn zero(ty: &TypeExpr) -> Expr {
+    match ty.name.as_str() {
+        "bool" => Expr::BoolLit(false),
+        "u32" => Expr::IntLit("0u".to_string()),
+        "i32" => Expr::IntLit("0".to_string()),
+        "f32" => Expr::FloatLit("0.0".to_string()),
+        "f16" => call(ty.clone(), vec![Expr::FloatLit("0.0".to_string())]),
+        name if name.starts_with("mat") => {
+            // matCxR: C columns of vecR.
+            let digit = |i: usize| name.as_bytes().get(i).map_or(4, |b| (*b - b'0') as usize);
+            let (columns, rows) = (digit(3), digit(5));
+            let elem = match ty.generics.first() {
+                Some(t) => t.clone(),
+                None if name.ends_with('h') => TypeArg::Type(named("f16")),
+                None => TypeArg::Type(named("f32")),
+            };
+            let column = TypeExpr {
+                name: format!("vec{}", rows),
+                generics: vec![elem],
+            };
+            let args = (0..columns)
+                .map(|_| call(column.clone(), Vec::new()))
+                .collect();
+            call(ty.clone(), args)
+        }
+        _ => call(ty.clone(), Vec::new()),
+    }
+}
+
+fn named(name: &str) -> TypeExpr {
+    TypeExpr {
+        name: name.to_string(),
+        generics: Vec::new(),
+    }
+}
+
+fn call(callee: TypeExpr, args: Vec<Expr>) -> Expr {
+    Expr::Call { callee, args }
+}
+
+fn binary(op: &str, lhs: Expr, rhs: Expr) -> Expr {
+    Expr::Binary {
+        op: op.to_string(),
+        lhs: Box::new(lhs),
+        rhs: Box::new(rhs),
+    }
+}
+
+fn assign(target: Expr, value: Expr) -> Stmt {
+    Stmt::Assign {
+        target,
+        op: "=".to_string(),
+        value,
+    }
+}

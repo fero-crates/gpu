@@ -13,13 +13,79 @@ use crate::{
 struct MslCtx<'a> {
     structs: &'a [StructDecl],
     helper_globals: &'a HashMap<String, Vec<String>>,
+    globals: &'a [GlobalVar],
+    helpers: &'a [String],
+    /// The module calls `arrayLength`: every function gets the sizes of the bound buffers.
+    uses_sizes: bool,
+    /// Fields with a packed type; reading one gives the packed vector, not a `float3`.
+    packed: Vec<String>,
 }
 
 /// Result of translating WGSL into Apple MSL.
 pub(crate) struct MslTranslation {
     pub(crate) source: String,
     pub(crate) workgroup_sizes: HashMap<String, [u32; 3]>,
+    /// The functions read the table of buffer sizes at `SIZES_SLOT`.
+    pub(crate) uses_sizes: bool,
 }
+
+/// WGSL allows these names, but in MSL they are keywords, types, macros or the functions which
+/// this backend emits calls to.
+pub(crate) const MSL_RESERVED: &[&str] = &[
+    "access",
+    "bool2",
+    "bool3",
+    "bool4",
+    "char",
+    "clz",
+    "constant",
+    "ctz",
+    "device",
+    "dfdx",
+    "dfdy",
+    "double",
+    "extract_bits",
+    "faceforward",
+    "float",
+    "float2",
+    "float3",
+    "float4",
+    "fragment",
+    "half",
+    "half2",
+    "half3",
+    "half4",
+    "insert_bits",
+    "int",
+    "int2",
+    "int3",
+    "int4",
+    "kernel",
+    "level",
+    "long",
+    "metal",
+    "object",
+    "popcount",
+    "ray_data",
+    "reverse_bits",
+    "rint",
+    "rsqrt",
+    "short",
+    "signed",
+    "thread",
+    "threadgroup",
+    "threadgroup_imageblock",
+    "uchar",
+    "uint",
+    "uint2",
+    "uint3",
+    "uint4",
+    "ulong",
+    "unsigned",
+    "ushort",
+    "vertex",
+    "void",
+];
 
 /// Translates a parsed WGSL [`Module`] into Apple Metal Shading Language (MSL).
 /// WGSL builtins that have no direct Metal Shading Language counterpart.
@@ -48,8 +114,82 @@ inline float3 __fero_quantize_f16(float3 x) { return float3(half3(x)); }
 inline float4 __fero_quantize_f16(float4 x) { return float4(half4(x)); }
 inline uint __fero_pack2x16float(float2 v) { return as_type<uint>(half2(v)); }
 inline float2 __fero_unpack2x16float(uint u) { return float2(as_type<half2>(u)); }
+inline float __fero_sign(float v) { return sign(v); }
+inline half __fero_sign(half v) { return sign(v); }
+inline int __fero_sign(int v) { return int(v > 0) - int(v < 0); }
+inline float2 __fero_sign(float2 v) { return sign(v); }
+inline half2 __fero_sign(half2 v) { return sign(v); }
+inline int2 __fero_sign(int2 v) { return int2(v > int2(0)) - int2(v < int2(0)); }
+inline float3 __fero_sign(float3 v) { return sign(v); }
+inline half3 __fero_sign(half3 v) { return sign(v); }
+inline int3 __fero_sign(int3 v) { return int3(v > int3(0)) - int3(v < int3(0)); }
+inline float4 __fero_sign(float4 v) { return sign(v); }
+inline half4 __fero_sign(half4 v) { return sign(v); }
+inline int4 __fero_sign(int4 v) { return int4(v > int4(0)) - int4(v < int4(0)); }
+template <typename F, typename T> inline T __fero_select(F f, T t, bool c) { return c ? t : T(f); }
+template <typename T, int N> inline vec<T, N> __fero_select(vec<T, N> f, vec<T, N> t, vec<bool, N> c) { return select(f, t, c); }
+template <typename T> inline T __fero_unpack(T v) { return v; }
+inline float3 __fero_unpack(packed_float3 v) { return float3(v); }
+inline int3 __fero_unpack(packed_int3 v) { return int3(v); }
+inline uint3 __fero_unpack(packed_uint3 v) { return uint3(v); }
 
 "#;
+
+/// The buffer slot of the table of bound buffer sizes in bytes, by buffer slot.
+pub(crate) const SIZES_SLOT: u32 = 30;
+const SIZES_NAME: &str = "_wgsl_sizes";
+
+/// The MSL name of a WGSL function: Metal does not allow an entry point called `main`.
+pub(crate) fn entry_name(name: &str) -> &str {
+    if name == "main" { "_wgsl_main" } else { name }
+}
+
+fn calls_array_length(module: &Module) -> bool {
+    let target = ["arrayLength".to_string()];
+    module.functions.iter().any(|f| {
+        let mut called = Vec::new();
+        collect_stmt_refs(
+            &f.body,
+            &[],
+            &target,
+            &mut Vec::new(),
+            &mut Vec::new(),
+            &mut called,
+        );
+        !called.is_empty()
+    })
+}
+
+/// `arrayLength(&buffer)` or `arrayLength(&buffer.last_field)`, from the size of the binding.
+fn emit_array_length(pointer: &Expr, ctx: &MslCtx) -> String {
+    let place = match pointer {
+        Expr::Unary { op, expr } if op == "&" => expr.as_ref(),
+        other => other,
+    };
+    let root = match place {
+        Expr::Field { base, .. } => base.as_ref(),
+        other => other,
+    };
+    let global = match root {
+        Expr::Ident(name) => ctx.globals.iter().find(|g| &g.name == name),
+        _ => None,
+    };
+    let Some(g) = global else {
+        return "0u".to_string();
+    };
+    let slot = get_attr_u32(&g.attrs, "group").unwrap_or(0) * 6
+        + get_attr_u32(&g.attrs, "binding").unwrap_or(0);
+    let p = emit_expr(place, ctx);
+    match place {
+        Expr::Field { .. } => {
+            let r = emit_expr(root, ctx);
+            format!(
+                "((({SIZES_NAME}[{slot}]) - uint((device const uchar*)(&{p}) - (device const uchar*)(&{r}))) / uint(sizeof({p}[0])))"
+            )
+        }
+        _ => format!("({SIZES_NAME}[{slot}] / uint(sizeof({p}[0])))"),
+    }
+}
 
 pub(crate) fn emit_msl(module: &Module) -> GpuResult<MslTranslation> {
     let mut out = String::new();
@@ -57,9 +197,19 @@ pub(crate) fn emit_msl(module: &Module) -> GpuResult<MslTranslation> {
     out.push_str(MSL_PRELUDE);
 
     let helper_globals = compute_helper_globals(module);
+    let helpers: Vec<String> = module
+        .functions
+        .iter()
+        .filter(|f| f.stage == ShaderStage::Helper)
+        .map(|f| f.name.clone())
+        .collect();
     let ctx = MslCtx {
         structs: &module.structs,
         helper_globals: &helper_globals,
+        globals: &module.globals,
+        helpers: &helpers,
+        uses_sizes: calls_array_length(module),
+        packed: packed_fields(module),
     };
 
     // Determine which structs are used as vertex inputs (attributes) vs inter-stage.
@@ -73,6 +223,13 @@ pub(crate) fn emit_msl(module: &Module) -> GpuResult<MslTranslation> {
             }
         }
     }
+
+    let fragment_outputs: Vec<String> = module
+        .functions
+        .iter()
+        .filter(|f| f.stage == ShaderStage::Fragment)
+        .filter_map(|f| f.ret_ty.as_ref().map(|t| t.name.clone()))
+        .collect();
 
     // Type aliases
     for a in module.aliases.iter() {
@@ -88,8 +245,14 @@ pub(crate) fn emit_msl(module: &Module) -> GpuResult<MslTranslation> {
 
     // Struct definitions
     for st in module.structs.iter() {
-        let is_vin = vertex_input_structs.iter().any(|n| n == &st.name);
-        emit_struct(&mut out, st, is_vin);
+        let role = if vertex_input_structs.iter().any(|n| n == &st.name) {
+            StructRole::VertexInput
+        } else if fragment_outputs.iter().any(|n| n == &st.name) {
+            StructRole::FragmentOutput
+        } else {
+            StructRole::Other
+        };
+        emit_struct(&mut out, st, role, module);
         out.push('\n');
     }
 
@@ -124,6 +287,7 @@ pub(crate) fn emit_msl(module: &Module) -> GpuResult<MslTranslation> {
     Ok(MslTranslation {
         source: out,
         workgroup_sizes,
+        uses_sizes: ctx.uses_sizes,
     })
 }
 
@@ -131,7 +295,7 @@ fn is_forwardable_global(g: &GlobalVar) -> bool {
     g.space == AddressSpace::Workgroup || emit_global_param_inner(g, false).is_some()
 }
 
-fn compute_helper_globals(module: &Module) -> HashMap<String, Vec<String>> {
+pub(crate) fn compute_helper_globals(module: &Module) -> HashMap<String, Vec<String>> {
     let forwardable: Vec<&GlobalVar> = module
         .globals
         .iter()
@@ -208,7 +372,7 @@ fn compute_helper_globals(module: &Module) -> HashMap<String, Vec<String>> {
     ordered
 }
 
-fn collect_stmt_refs(
+pub(crate) fn collect_stmt_refs(
     stmts: &[Stmt],
     globals: &[&GlobalVar],
     helpers: &[String],
@@ -366,13 +530,85 @@ fn collect_expr_refs(
     }
 }
 
-fn emit_struct(out: &mut String, st: &StructDecl, is_vertex_input: bool) {
+/// What the `@location` fields of a struct stand for.
+#[derive(Clone, Copy, PartialEq)]
+enum StructRole {
+    VertexInput,
+    FragmentOutput,
+    /// Passed between the stages, or without locations.
+    Other,
+}
+
+/// `ty` with aliases replaced by what they stand for.
+fn resolved<'a>(ty: &'a TypeExpr, module: &'a Module) -> &'a TypeExpr {
+    let mut t = ty;
+    while let Some(a) = module.aliases.iter().find(|a| a.name == t.name) {
+        t = &a.ty;
+    }
+    t
+}
+
+/// Whether WGSL aligns `ty` to 4 bytes, so that it can start right behind a `vec3`.
+fn aligned_to_4(ty: &TypeExpr, module: &Module) -> bool {
+    let t = resolved(ty, module);
+    match t.name.as_str() {
+        "f32" | "i32" | "u32" | "atomic" => true,
+        "array" => matches!(t.generics.first(), Some(TypeArg::Type(e)) if aligned_to_4(e, module)),
+        name => module
+            .structs
+            .iter()
+            .find(|s| s.name == name)
+            .is_some_and(|s| s.fields.iter().all(|f| aligned_to_4(&f.ty, module))),
+    }
+}
+
+/// The packed MSL type of field `i`, if it needs one. An MSL `float3` takes 16 bytes, but in WGSL
+/// a scalar behind a `vec3<f32>` fills its last 4 bytes.
+fn packed_type(st: &StructDecl, i: usize, module: &Module) -> Option<&'static str> {
+    if st
+        .fields
+        .iter()
+        .any(|f| has_builtin(&f.attrs) || has_location(&f.attrs))
+    {
+        return None;
+    }
+    let next = st.fields.get(i + 1)?;
+    if !aligned_to_4(&next.ty, module) {
+        return None;
+    }
+    match msl_type(resolved(&st.fields[i].ty, module)).as_str() {
+        "float3" => Some("packed_float3"),
+        "int3" => Some("packed_int3"),
+        "uint3" => Some("packed_uint3"),
+        _ => None,
+    }
+}
+
+/// The names of all fields with a packed type.
+fn packed_fields(module: &Module) -> Vec<String> {
+    let mut names = Vec::new();
+    for st in module.structs.iter() {
+        for (i, f) in st.fields.iter().enumerate() {
+            if packed_type(st, i, module).is_some() && !names.contains(&f.name) {
+                names.push(f.name.clone());
+            }
+        }
+    }
+    names
+}
+
+fn emit_struct(out: &mut String, st: &StructDecl, role: StructRole, module: &Module) {
     out.push_str("struct ");
     out.push_str(&st.name);
     out.push_str(" {\n");
-    for field in st.fields.iter() {
+    for (i, field) in st.fields.iter().enumerate() {
         out.push_str("    ");
-        out.push_str(&msl_type(&field.ty));
+        if let Some(packed) = packed_type(st, i, module) {
+            out.push_str("alignas(16) ");
+            out.push_str(packed);
+        } else {
+            out.push_str(&msl_type(&field.ty));
+        }
         out.push(' ');
         out.push_str(&field.name);
         if let Some(b) = get_builtin(&field.attrs) {
@@ -380,11 +616,11 @@ fn emit_struct(out: &mut String, st: &StructDecl, is_vertex_input: bool) {
             out.push_str(map_builtin_attr(b));
             out.push_str("]]");
         } else if let Some(loc) = get_location(&field.attrs) {
-            if is_vertex_input {
-                let _ = write!(out, " [[attribute({})]]", loc);
-            } else {
-                let _ = write!(out, " [[user(loc{})]]", loc);
-            }
+            let _ = match role {
+                StructRole::VertexInput => write!(out, " [[attribute({})]]", loc),
+                StructRole::FragmentOutput => write!(out, " [[color({})]]", loc),
+                StructRole::Other => write!(out, " [[user(loc{})]]", loc),
+            };
         }
         if has_flat_interpolate(&field.attrs) {
             out.push_str(" [[flat]]");
@@ -439,7 +675,7 @@ fn emit_func(out: &mut String, f: &FuncDecl, module: &Module, ctx: &MslCtx) {
         out.push_str("void");
     }
     out.push(' ');
-    out.push_str(&f.name);
+    out.push_str(entry_name(&f.name));
     out.push('(');
 
     let mut params = Vec::new();
@@ -488,6 +724,14 @@ fn emit_func(out: &mut String, f: &FuncDecl, module: &Module, ctx: &MslCtx) {
                 }
             }
         }
+    }
+
+    if ctx.uses_sizes {
+        params.push(if f.stage == ShaderStage::Helper {
+            format!("constant uint* {}", SIZES_NAME)
+        } else {
+            format!("constant uint* {} [[buffer({})]]", SIZES_NAME, SIZES_SLOT)
+        });
     }
 
     out.push_str(&params.join(", "));
@@ -634,11 +878,7 @@ fn emit_stmt(out: &mut String, stmt: &Stmt, indent: usize, ctx: &MslCtx) {
         }
         Stmt::Assign { target, op, value } => {
             out.push_str(&pad);
-            out.push_str(&emit_expr(target, ctx));
-            out.push(' ');
-            out.push_str(op);
-            out.push(' ');
-            out.push_str(&emit_expr(value, ctx));
+            out.push_str(&emit_assign(target, op, value, ctx));
             out.push_str(";\n");
         }
         Stmt::Return(expr) => {
@@ -783,11 +1023,47 @@ fn emit_inline_stmt(stmt: &Stmt, ctx: &MslCtx) -> String {
                 None => format!("{} {}", t, name),
             }
         }
-        Stmt::Assign { target, op, value } => {
-            format!("{} {} {}", emit_expr(target, ctx), op, emit_expr(value, ctx))
-        }
+        Stmt::Assign { target, op, value } => emit_assign(target, op, value, ctx),
         Stmt::Expr(e) => emit_expr(e, ctx),
         _ => String::new(),
+    }
+}
+
+fn is_packed(expr: &Expr, ctx: &MslCtx) -> bool {
+    matches!(expr, Expr::Field { field, .. } if ctx.packed.contains(field))
+}
+
+fn emit_assign(target: &Expr, op: &str, value: &Expr, ctx: &MslCtx) -> String {
+    let place = emit_place(target, ctx);
+    let value = emit_expr(value, ctx);
+    // Packed vectors have no compound assignment with every operand.
+    match op.strip_suffix('=') {
+        Some(binary) if !binary.is_empty() && is_packed(target, ctx) => {
+            format!("{} = {} {} ({})", place, emit_expr(target, ctx), binary, value)
+        }
+        _ => format!("{} {} {}", place, op, value),
+    }
+}
+
+/// An expression which is written to or whose address is taken.
+fn emit_place(expr: &Expr, ctx: &MslCtx) -> String {
+    match expr {
+        Expr::Field { base, field } => {
+            let component = match field.as_str() {
+                "x" | "r" => Some(0),
+                "y" | "g" => Some(1),
+                "z" | "b" => Some(2),
+                _ => None,
+            };
+            match component {
+                Some(i) if is_packed(base, ctx) => format!("{}[{}]", emit_place(base, ctx), i),
+                _ => format!("{}.{}", emit_place(base, ctx), field),
+            }
+        }
+        Expr::Index { base, index } => {
+            format!("{}[{}]", emit_place(base, ctx), emit_expr(index, ctx))
+        }
+        e => emit_expr(e, ctx),
     }
 }
 
@@ -799,13 +1075,17 @@ fn emit_expr(expr: &Expr, ctx: &MslCtx) -> String {
             .map_or_else(|| s.clone(), |v| v.to_string()),
         Expr::FloatLit(s) => s.clone(),
         Expr::BoolLit(b) => if *b { "true" } else { "false" }.to_string(),
+        Expr::Unary { op, expr } if op == "&" => format!("(&{})", emit_place(expr, ctx)),
         Expr::Unary { op, expr } => format!("({}{})", op, emit_expr(expr, ctx)),
         Expr::Binary { op, lhs, rhs } => {
             format!("({} {} {})", emit_expr(lhs, ctx), op, emit_expr(rhs, ctx))
         }
+        Expr::Field { .. } if is_packed(expr, ctx) => {
+            format!("__fero_unpack({})", emit_place(expr, ctx))
+        }
         Expr::Field { base, field } => format!("{}.{}", emit_expr(base, ctx), field),
         Expr::Index { base, index } => {
-            format!("{}[{}]", emit_expr(base, ctx), emit_expr(index, ctx))
+            format!("{}[{}]", emit_place(base, ctx), emit_expr(index, ctx))
         }
         Expr::Call { callee, args } => {
             let mut rendered_args: Vec<String> = args.iter().map(|a| emit_expr(a, ctx)).collect();
@@ -968,10 +1248,13 @@ fn emit_expr(expr: &Expr, ctx: &MslCtx) -> String {
                 );
             }
             if callee.name == "select" && rendered_args.len() == 3 {
-                return format!(
-                    "(({}) ? ({}) : ({}))",
-                    rendered_args[2], rendered_args[1], rendered_args[0]
-                );
+                return format!("__fero_select({})", rendered_args.join(", "));
+            }
+            if callee.name == "sign" && rendered_args.len() == 1 {
+                return format!("__fero_sign({})", rendered_args[0]);
+            }
+            if callee.name == "arrayLength" && args.len() == 1 {
+                return emit_array_length(&args[0], ctx);
             }
             // WGSL fixed array constructor: array<vec2<f32>, 3>(a, b, c) -> array<float2, 3>{{a, b,
             // c}}
@@ -986,6 +1269,9 @@ fn emit_expr(expr: &Expr, ctx: &MslCtx) -> String {
                 for gname in fwd.iter() {
                     rendered_args.push(gname.clone());
                 }
+            }
+            if ctx.uses_sizes && ctx.helpers.iter().any(|h| h == &callee.name) {
+                rendered_args.push(SIZES_NAME.to_string());
             }
             let cname = msl_callee_name(callee);
             format!("{}({})", cname, rendered_args.join(", "))
@@ -1120,6 +1406,7 @@ fn map_builtin_attr(name: &str) -> &str {
         "frag_depth" => "depth(any)",
         "global_invocation_id" => "thread_position_in_grid",
         "local_invocation_id" => "thread_position_in_threadgroup",
+        "local_invocation_index" => "thread_index_in_threadgroup",
         "workgroup_id" => "threadgroup_position_in_grid",
         "num_workgroups" => "threadgroups_per_grid",
         "subgroup_invocation_id" => "thread_index_in_simdgroup",

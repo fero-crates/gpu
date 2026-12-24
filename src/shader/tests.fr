@@ -19,7 +19,7 @@ fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
 "#;
 
     let msl = wgsl_to_msl(wgsl).unwrap();
-    assert!(msl.contains("kernel void main("));
+    assert!(msl.contains("kernel void _wgsl_main("));
     assert!(msl.contains("thread_position_in_grid"));
     assert!(msl.contains("[[buffer(0)]]"));
     assert!(msl.contains("[[buffer(1)]]"));
@@ -826,4 +826,101 @@ fn builtin_coverage_all_backends() {
         pc += wc;
     }
     assert!(caps.contains(&50) && caps.contains(&51), "capabilities: {:?}", caps);
+}
+
+/// Vector constructors with one or no argument, and names that mean something in HLSL or MSL.
+const SPLAT_AND_NAMES_WGSL: &str = r#"
+struct Line { half: f32, point: vec2<f32> };
+@group(0) @binding(0) var<storage, read_write> out: array<f32>;
+fn lerp(float: vec3<f32>, kernel: f32) -> vec3<f32> {
+    return mix(float, vec3<f32>(kernel), 0.5);
+}
+@compute @workgroup_size(1, 1, 1)
+fn fill(@builtin(global_invocation_id) device: vec3<u32>) {
+    var line: Line;
+    line.half = 2.0;
+    line.point = vec2<f32>();
+    let sample = lerp(vec3<f32>(1.0), line.half);
+    let whole = vec3<i32>(vec3<f32>(device) + 3.0);
+    out[0] = sample.x + sample.z;
+    out[1] = line.point.y + f32(whole.y);
+}
+"#;
+
+#[test]
+fn splats_and_reserved_names_all_backends() {
+    let hlsl = wgsl_to_hlsl(SPLAT_AND_NAMES_WGSL).unwrap();
+    assert!(hlsl.contains("((float3)(1.0))"), "{hlsl}");
+    assert!(hlsl.contains("((float2)(0))"), "{hlsl}");
+    assert!(hlsl.contains("float3 _wgsl_lerp(float3 _wgsl_float"), "{hlsl}");
+    assert!(hlsl.contains("float _wgsl_half;"), "{hlsl}");
+    // The builtin keeps the name of the intrinsic.
+    assert!(hlsl.contains(" lerp("), "{hlsl}");
+
+    let msl = wgsl_to_msl(SPLAT_AND_NAMES_WGSL).unwrap();
+    for needle in [
+        "_wgsl_float",
+        "_wgsl_kernel",
+        "_wgsl_device",
+        "_wgsl_half",
+        "kernel void fill(",
+    ] {
+        assert!(msl.contains(needle), "MSL missing {needle:?} in {msl}");
+    }
+    wgsl_to_spirv(SPLAT_AND_NAMES_WGSL).unwrap();
+}
+
+#[test]
+fn msl_entry_names_sizes_and_fragment_outputs() {
+    let wgsl = r#"
+struct List { count: u32, items: array<vec4<f32>> };
+struct Out { @location(0) color: vec4<f32>, @location(1) id: vec4<f32> };
+@group(0) @binding(0) var<storage, read> src: array<u32>;
+@group(1) @binding(2) var<storage, read> list: List;
+fn total() -> u32 { return arrayLength(&src) + arrayLength(&list.items); }
+@fragment
+fn main() -> Out {
+    let n = f32(sign(i32(total())));
+    return Out(vec4<f32>(n), select(vec4<f32>(0.0), vec4<f32>(1.0), n > 0.0));
+}
+"#;
+    let msl = wgsl_to_msl(wgsl).unwrap();
+    for needle in [
+        "float4 color [[color(0)]]",
+        "float4 id [[color(1)]]",
+        "fragment Out _wgsl_main(",
+        "constant uint* _wgsl_sizes [[buffer(30)]]",
+        "uint total(",
+        "constant uint* _wgsl_sizes)",
+        "_wgsl_sizes[0] / uint(sizeof(src[0]))",
+        "_wgsl_sizes[8]",
+        "__fero_sign(",
+        "__fero_select(",
+    ] {
+        assert!(msl.contains(needle), "{needle}\n{msl}");
+    }
+}
+
+#[test]
+fn msl_packs_a_vec3_in_front_of_a_scalar() {
+    let wgsl = r#"
+struct Light { gain: f32, dir: vec3<f32>, power: f32, tint: vec3<f32> };
+@group(0) @binding(0) var<storage, read_write> lights: array<Light>;
+@compute @workgroup_size(1)
+fn main() {
+    lights[0].dir.y = lights[1].dir.x;
+    lights[0].dir += lights[1].tint;
+    lights[0].dir = normalize(lights[0].dir);
+}
+"#;
+    let msl = wgsl_to_msl(wgsl).unwrap();
+    for needle in [
+        "alignas(16) packed_float3 dir;",
+        "    float3 tint;",
+        "lights[0].dir[1] = __fero_unpack(lights[1].dir).x;",
+        "lights[0].dir = __fero_unpack(lights[0].dir) + (lights[1].tint);",
+        "lights[0].dir = normalize(__fero_unpack(lights[0].dir));",
+    ] {
+        assert!(msl.contains(needle), "{needle}\n{msl}");
+    }
 }

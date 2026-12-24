@@ -13,9 +13,8 @@ use gpu::{
 #[bench]
 fn gpu_buffer_copy_64k(b: &mut Bencher) {
     let instance = Instance::new(Backends::PRIMARY);
-    let adapter = match instance.request_adapter(&RequestAdapterOptions::default()) {
-        Ok(a) => a,
-        Err(_) => return,
+    let Ok(adapter) = instance.request_adapter(&RequestAdapterOptions::default()) else {
+        return;
     };
     let (device, queue) = adapter
         .request_device(&DeviceDescriptor::default())

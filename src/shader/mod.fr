@@ -12,6 +12,8 @@ mod parser;
 mod spirv;
 #[cfg(all(test, feature = "wgsl"))]
 mod tests;
+#[cfg(feature = "wgsl")]
+mod zero;
 
 #[cfg(not(feature = "wgsl"))]
 use std::collections::HashMap;
@@ -25,6 +27,7 @@ pub(crate) use msl::MslTranslation;
 pub(crate) struct MslTranslation {
     pub(crate) source: String,
     pub(crate) workgroup_sizes: HashMap<String, [u32; 3]>,
+    pub(crate) uses_sizes: bool,
 }
 
 #[cfg(not(feature = "wgsl"))]
@@ -48,8 +51,23 @@ pub(crate) struct ReflectedBinding {
 /// Parses WGSL source code and compiles it to Apple Metal Shading Language (MSL).
 #[cfg(all(test, feature = "wgsl"))]
 pub(crate) fn wgsl_to_msl(wgsl: &str) -> GpuResult<String> {
-    let module = parser::parse_wgsl(wgsl)?;
+    let module = parser::parse_wgsl_for(wgsl, msl::MSL_RESERVED)?;
     Ok(msl::emit_msl(&module)?.source)
+}
+
+// Used by the macOS Metal backend; unused on other platforms.
+#[cfg(feature = "wgsl")]
+#[allow(unused_imports)]
+pub(crate) use msl::{SIZES_SLOT, entry_name};
+
+#[cfg(not(feature = "wgsl"))]
+#[allow(dead_code)]
+pub(crate) const SIZES_SLOT: u32 = 30;
+
+#[cfg(not(feature = "wgsl"))]
+#[allow(dead_code)]
+pub(crate) fn entry_name(name: &str) -> &str {
+    name
 }
 
 /// Parses WGSL source code and returns both MSL source and `@workgroup_size` metadata.
@@ -57,7 +75,7 @@ pub(crate) fn wgsl_to_msl(wgsl: &str) -> GpuResult<String> {
 #[cfg(feature = "wgsl")]
 #[allow(dead_code)]
 pub(crate) fn compile_wgsl_to_msl(wgsl: &str) -> GpuResult<MslTranslation> {
-    let module = parser::parse_wgsl(wgsl)?;
+    let module = parser::parse_wgsl_for(wgsl, msl::MSL_RESERVED)?;
     msl::emit_msl(&module)
 }
 
@@ -139,7 +157,7 @@ pub(crate) fn compile_wgsl_to_spirv_with_bindings(
 #[cfg(feature = "wgsl")]
 #[allow(dead_code)]
 pub(crate) fn wgsl_to_hlsl(wgsl: &str) -> GpuResult<String> {
-    let module = parser::parse_wgsl(wgsl)?;
+    let module = parser::parse_wgsl_for(wgsl, hlsl::HLSL_RESERVED)?;
     hlsl::emit_hlsl(&module)
 }
 
