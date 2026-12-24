@@ -827,3 +827,45 @@ fn builtin_coverage_all_backends() {
     }
     assert!(caps.contains(&50) && caps.contains(&51), "capabilities: {:?}", caps);
 }
+
+/// Vector constructors with one or no argument, and names that mean something in HLSL or MSL.
+const SPLAT_AND_NAMES_WGSL: &str = r#"
+struct Line { half: f32, point: vec2<f32> };
+@group(0) @binding(0) var<storage, read_write> out: array<f32>;
+fn lerp(float: vec3<f32>, kernel: f32) -> vec3<f32> {
+    return mix(float, vec3<f32>(kernel), 0.5);
+}
+@compute @workgroup_size(1, 1, 1)
+fn fill(@builtin(global_invocation_id) device: vec3<u32>) {
+    var line: Line;
+    line.half = 2.0;
+    line.point = vec2<f32>();
+    let sample = lerp(vec3<f32>(1.0), line.half);
+    let whole = vec3<i32>(vec3<f32>(device) + 3.0);
+    out[0] = sample.x + sample.z;
+    out[1] = line.point.y + f32(whole.y);
+}
+"#;
+
+#[test]
+fn splats_and_reserved_names_all_backends() {
+    let hlsl = wgsl_to_hlsl(SPLAT_AND_NAMES_WGSL).unwrap();
+    assert!(hlsl.contains("((float3)(1.0))"), "{hlsl}");
+    assert!(hlsl.contains("((float2)(0))"), "{hlsl}");
+    assert!(hlsl.contains("float3 _wgsl_lerp(float3 _wgsl_float"), "{hlsl}");
+    assert!(hlsl.contains("float _wgsl_half;"), "{hlsl}");
+    // The builtin keeps the name of the intrinsic.
+    assert!(hlsl.contains(" lerp("), "{hlsl}");
+
+    let msl = wgsl_to_msl(SPLAT_AND_NAMES_WGSL).unwrap();
+    for needle in [
+        "_wgsl_float",
+        "_wgsl_kernel",
+        "_wgsl_device",
+        "_wgsl_half",
+        "kernel void fill(",
+    ] {
+        assert!(msl.contains(needle), "MSL missing {needle:?} in {msl}");
+    }
+    wgsl_to_spirv(SPLAT_AND_NAMES_WGSL).unwrap();
+}

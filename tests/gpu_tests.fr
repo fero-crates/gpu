@@ -4992,3 +4992,214 @@ fn copy_texture_to_texture_subregion_mismatched_sizes() {
     let outside = (32 * 128 + 19) * 4;
     assert_eq!(&bytes[outside..outside + 4], &[0, 0, 0, 0]);
 }
+
+/// Runs vector splats and identifiers that are keywords of a target language on the device.
+#[test]
+fn cross_platform_splats_and_reserved_names() {
+    let Some((device, queue)) = try_request_gpu() else {
+        return;
+    };
+    let wgsl = r#"
+struct Line { half: f32, point: vec2<f32> };
+@group(0) @binding(0) var<storage, read_write> out: array<f32>;
+fn lerp(float: vec3<f32>, kernel: f32) -> vec3<f32> {
+    return mix(float, vec3<f32>(kernel), 0.5);
+}
+@compute @workgroup_size(1, 1, 1)
+fn fill(@builtin(global_invocation_id) device: vec3<u32>) {
+    var line: Line;
+    line.half = 2.0;
+    line.point = vec2<f32>();
+    let sample = lerp(vec3<f32>(1.0), line.half);
+    let whole = vec3<i32>(vec3<f32>(device) + 4.0);
+    out[0] = sample.x + sample.z;
+    out[1] = line.point.y + f32(whole.y);
+}
+"#;
+    let module = device
+        .create_shader_module(&ShaderModuleDescriptor {
+            label: Some("splats"),
+            source: ShaderSource::Wgsl(wgsl),
+        })
+        .unwrap();
+    let bgl = device.create_bind_group_layout(&BindGroupLayoutDescriptor {
+        label: None,
+        entries: &[BindGroupLayoutEntry {
+            binding: 0,
+            visibility: ShaderStages::COMPUTE,
+            ty: BindingType::Buffer {
+                ty: BufferBindingType::Storage { read_only: false },
+            },
+        }],
+    });
+    let pl = device.create_pipeline_layout(&PipelineLayoutDescriptor {
+        label: None,
+        bind_group_layouts: &[&bgl],
+    });
+    let pipe = device
+        .create_compute_pipeline(&ComputePipelineDescriptor {
+            label: None,
+            layout: Some(&pl),
+            module: &module,
+            entry_point: "fill",
+            workgroup_size: [1, 1, 1],
+        })
+        .unwrap();
+    let buffer = |usage: BufferUsages| {
+        device
+            .create_buffer(&BufferDescriptor {
+                label: None,
+                size: 8,
+                usage,
+                mapped_at_creation: false,
+            })
+            .unwrap()
+    };
+    let out = buffer(BufferUsages::STORAGE | BufferUsages::COPY_SRC);
+    let read = buffer(BufferUsages::COPY_DST | BufferUsages::MAP_READ);
+    let bg = device
+        .create_bind_group(&BindGroupDescriptor {
+            label: None,
+            layout: &bgl,
+            entries: &[BindGroupEntry {
+                binding: 0,
+                resource: BindingResource::Buffer {
+                    buffer: &out,
+                    offset: 0,
+                    size: None,
+                },
+            }],
+        })
+        .unwrap();
+    let mut enc = device.create_command_encoder(&CommandEncoderDescriptor::default());
+    {
+        let mut pass = enc.begin_compute_pass();
+        pass.set_pipeline(&pipe);
+        pass.set_bind_group(0, &bg);
+        pass.dispatch_workgroups(1, 1, 1);
+    }
+    enc.copy_buffer_to_buffer(&out, 0, &read, 0, 8);
+    queue.submit(vec![enc.finish()]).unwrap();
+    let got = bytes_to_f32_vec(&read.read_blocking(&device, 0, 8).unwrap());
+    assert_eq!(got, [3.0, 4.0]);
+}
+
+/// Runs shadowed names, `switch`, and functions that return from every branch on the device.
+#[test]
+fn cross_platform_scopes_and_switch() {
+    let Some((device, queue)) = try_request_gpu() else {
+        return;
+    };
+    let wgsl = r#"
+const TWO: i32 = 2;
+@group(0) @binding(0) var<storage, read_write> out: array<f32>;
+fn pick(k: i32) -> vec3<f32> {
+    if k == 0 {
+        return vec3<f32>(1.0);
+    } else {
+        return vec3<f32>(5.0);
+    }
+}
+fn score(k: i32) -> f32 {
+    var r = 0.0;
+    switch k {
+        case 0, 1: { r = 1.0; }
+        case TWO: {
+            if r == 0.0 { r = 20.0; break; }
+            r = 9.0;
+        }
+        case -3: { return 300.0; }
+        default: { r = 4000.0; }
+    }
+    return r;
+}
+@compute @workgroup_size(1, 1, 1)
+fn fill(@builtin(global_invocation_id) id: vec3<u32>) {
+    let c = 0.25;
+    var sum = 0.0;
+    if id.x == 0u {
+        var c = vec3<f32>(3.0);
+        c.x = c.x + 1.0;
+        sum = c.x;
+    }
+    for (var i = 0; i < 4; i = i + 1) {
+        switch i {
+            case 1: { continue; }
+            default: {}
+        }
+        let c = f32(i);
+        sum = sum + c;
+    }
+    if c < 0.5 { sum = sum + c; }
+    out[0] = sum + pick(1).y;
+    // (Not score(-3): FXC folds a switch on a negative constant to the wrong case.)
+    out[1] = score(1) + score(2) + score(i32(id.x) - 3) + score(7);
+}
+"#;
+    let module = device
+        .create_shader_module(&ShaderModuleDescriptor {
+            label: Some("scopes"),
+            source: ShaderSource::Wgsl(wgsl),
+        })
+        .unwrap();
+    let bgl = device.create_bind_group_layout(&BindGroupLayoutDescriptor {
+        label: None,
+        entries: &[BindGroupLayoutEntry {
+            binding: 0,
+            visibility: ShaderStages::COMPUTE,
+            ty: BindingType::Buffer {
+                ty: BufferBindingType::Storage { read_only: false },
+            },
+        }],
+    });
+    let pl = device.create_pipeline_layout(&PipelineLayoutDescriptor {
+        label: None,
+        bind_group_layouts: &[&bgl],
+    });
+    let pipe = device
+        .create_compute_pipeline(&ComputePipelineDescriptor {
+            label: None,
+            layout: Some(&pl),
+            module: &module,
+            entry_point: "fill",
+            workgroup_size: [1, 1, 1],
+        })
+        .unwrap();
+    let buffer = |usage: BufferUsages| {
+        device
+            .create_buffer(&BufferDescriptor {
+                label: None,
+                size: 8,
+                usage,
+                mapped_at_creation: false,
+            })
+            .unwrap()
+    };
+    let out = buffer(BufferUsages::STORAGE | BufferUsages::COPY_SRC);
+    let read = buffer(BufferUsages::COPY_DST | BufferUsages::MAP_READ);
+    let bg = device
+        .create_bind_group(&BindGroupDescriptor {
+            label: None,
+            layout: &bgl,
+            entries: &[BindGroupEntry {
+                binding: 0,
+                resource: BindingResource::Buffer {
+                    buffer: &out,
+                    offset: 0,
+                    size: None,
+                },
+            }],
+        })
+        .unwrap();
+    let mut enc = device.create_command_encoder(&CommandEncoderDescriptor::default());
+    {
+        let mut pass = enc.begin_compute_pass();
+        pass.set_pipeline(&pipe);
+        pass.set_bind_group(0, &bg);
+        pass.dispatch_workgroups(1, 1, 1);
+    }
+    enc.copy_buffer_to_buffer(&out, 0, &read, 0, 8);
+    queue.submit(vec![enc.finish()]).unwrap();
+    let got = bytes_to_f32_vec(&read.read_blocking(&device, 0, 8).unwrap());
+    assert_eq!(got, [14.25, 4321.0]);
+}

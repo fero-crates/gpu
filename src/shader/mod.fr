@@ -48,7 +48,7 @@ pub(crate) struct ReflectedBinding {
 /// Parses WGSL source code and compiles it to Apple Metal Shading Language (MSL).
 #[cfg(all(test, feature = "wgsl"))]
 pub(crate) fn wgsl_to_msl(wgsl: &str) -> GpuResult<String> {
-    let module = parser::parse_wgsl(wgsl)?;
+    let module = parser::parse_wgsl_for(wgsl, msl::MSL_RESERVED)?;
     Ok(msl::emit_msl(&module)?.source)
 }
 
@@ -57,7 +57,7 @@ pub(crate) fn wgsl_to_msl(wgsl: &str) -> GpuResult<String> {
 #[cfg(feature = "wgsl")]
 #[allow(dead_code)]
 pub(crate) fn compile_wgsl_to_msl(wgsl: &str) -> GpuResult<MslTranslation> {
-    let module = parser::parse_wgsl(wgsl)?;
+    let module = parser::parse_wgsl_for(wgsl, msl::MSL_RESERVED)?;
     msl::emit_msl(&module)
 }
 
@@ -139,7 +139,7 @@ pub(crate) fn compile_wgsl_to_spirv_with_bindings(
 #[cfg(feature = "wgsl")]
 #[allow(dead_code)]
 pub(crate) fn wgsl_to_hlsl(wgsl: &str) -> GpuResult<String> {
-    let module = parser::parse_wgsl(wgsl)?;
+    let module = parser::parse_wgsl_for(wgsl, hlsl::HLSL_RESERVED)?;
     hlsl::emit_hlsl(&module)
 }
 

@@ -99,7 +99,9 @@ const OP_SELECTION_MERGE: u16 = 247;
 const OP_LABEL: u16 = 248;
 const OP_BRANCH: u16 = 249;
 const OP_BRANCH_CONDITIONAL: u16 = 250;
+const OP_SWITCH: u16 = 251;
 const OP_KILL: u16 = 252;
+const OP_UNREACHABLE: u16 = 255;
 // Additional core opcodes used by the builtin / operator coverage.
 const OP_TRANSPOSE: u16 = 84;
 const OP_VECTOR_EXTRACT_DYNAMIC: u16 = 77;
@@ -286,7 +288,8 @@ enum EntryOut {
 
 #[derive(Clone, Copy)]
 struct LoopTargets {
-    continue_lbl: u32,
+    /// `None` in a `switch` outside of any loop.
+    continue_lbl: Option<u32>,
     merge_lbl: u32,
 }
 
@@ -1262,8 +1265,8 @@ impl SpirvBuilder {
         fn_body.extend(stmts_body);
         if !terminated {
             if f.ret_ty.is_some() {
-                let z = self.const_f32_id(0.0);
-                push_inst(&mut fn_body, OP_RETURN_VALUE, &[z]);
+                // Every path of a WGSL function with a result returns.
+                push_inst(&mut fn_body, OP_UNREACHABLE, &[]);
             } else {
                 push_inst(&mut fn_body, OP_RETURN, &[]);
             }
@@ -1496,6 +1499,71 @@ impl SpirvBuilder {
         ep_interface_vars
     }
 
+    /// Emits the statements of a nested block: the names it declares end with it.
+    fn emit_block(
+        &mut self,
+        body: &mut Vec<u32>,
+        stmts: &[Stmt],
+        locals: &HashMap<String, (u32, u32)>,
+        local_vars: &HashMap<String, (u32, u32)>,
+        entry_out: &EntryOut,
+        loop_targets: Option<LoopTargets>,
+        returns_value: bool,
+    ) -> bool {
+        let mut locals = locals.clone();
+        let mut local_vars = local_vars.clone();
+        self.emit_stmts(
+            body,
+            stmts,
+            &mut locals,
+            &mut local_vars,
+            entry_out,
+            loop_targets,
+            returns_value,
+        )
+    }
+
+    /// The value of an integer constant expression (a `case` selector).
+    fn const_int(&self, e: &Expr) -> Option<i64> {
+        match e {
+            Expr::IntLit(s) => {
+                let s = s.trim_end_matches(|c: char| c == 'u' || c == 'i');
+                match s.strip_prefix("0x").or_else(|| s.strip_prefix("0X")) {
+                    Some(hex) => i64::from_str_radix(hex, 16).ok(),
+                    None => s.parse().ok(),
+                }
+            }
+            Expr::Ident(name) => self.const_int(&self.consts.get(name)?.1),
+            Expr::Unary { op, expr } => {
+                let v = self.const_int(expr)?;
+                match op.as_str() {
+                    "-" => Some(-v),
+                    "~" => Some(!v),
+                    _ => None,
+                }
+            }
+            Expr::Binary { op, lhs, rhs } => {
+                let (l, r) = (self.const_int(lhs)?, self.const_int(rhs)?);
+                match op.as_str() {
+                    "+" => Some(l + r),
+                    "-" => Some(l - r),
+                    "*" => Some(l * r),
+                    "|" => Some(l | r),
+                    "&" => Some(l & r),
+                    "<<" => Some(l << r),
+                    _ => None,
+                }
+            }
+            // i32(1), u32(1)
+            Expr::Call { callee, args }
+                if args.len() == 1 && (callee.name == "i32" || callee.name == "u32") =>
+            {
+                self.const_int(&args[0])
+            }
+            _ => None,
+        }
+    }
+
     fn emit_stmts(
         &mut self,
         body: &mut Vec<u32>,
@@ -1524,6 +1592,7 @@ impl SpirvBuilder {
                                     }
                                     None => (v, vt),
                                 };
+                                local_vars.remove(name);
                                 locals.insert(name.clone(), pair);
                             }
                         }
@@ -1554,6 +1623,7 @@ impl SpirvBuilder {
                         if let Some((v, _)) = init_val {
                             push_inst(body, OP_STORE, &[var_id, v]);
                         }
+                        locals.remove(name);
                         local_vars.insert(name.clone(), (var_id, val_ty));
                     }
                 }
@@ -1613,7 +1683,7 @@ impl SpirvBuilder {
                     push_inst(body, OP_BRANCH_CONDITIONAL, &[cond_id, then_lbl, else_lbl]);
 
                     push_inst(body, OP_LABEL, &[then_lbl]);
-                    let then_term = self.emit_stmts(
+                    let then_term = self.emit_block(
                         body,
                         then_body,
                         locals,
@@ -1628,7 +1698,7 @@ impl SpirvBuilder {
 
                     if let Some(eb) = else_body {
                         push_inst(body, OP_LABEL, &[else_lbl]);
-                        let else_term = self.emit_stmts(
+                        let else_term = self.emit_block(
                             body,
                             eb,
                             locals,
@@ -1639,6 +1709,11 @@ impl SpirvBuilder {
                         );
                         if !else_term {
                             push_inst(body, OP_BRANCH, &[merge_lbl]);
+                        }
+                        if then_term && else_term {
+                            push_inst(body, OP_LABEL, &[merge_lbl]);
+                            push_inst(body, OP_UNREACHABLE, &[]);
+                            return true;
                         }
                     }
 
@@ -1655,10 +1730,10 @@ impl SpirvBuilder {
                     push_inst(body, OP_BRANCH, &[body_lbl]);
                     push_inst(body, OP_LABEL, &[body_lbl]);
                     let lt = Some(LoopTargets {
-                        continue_lbl: cont_lbl,
+                        continue_lbl: Some(cont_lbl),
                         merge_lbl,
                     });
-                    let term = self.emit_stmts(
+                    let term = self.emit_block(
                         body,
                         lbody,
                         locals,
@@ -1695,10 +1770,10 @@ impl SpirvBuilder {
 
                     push_inst(body, OP_LABEL, &[body_lbl]);
                     let lt = Some(LoopTargets {
-                        continue_lbl: cont_lbl,
+                        continue_lbl: Some(cont_lbl),
                         merge_lbl,
                     });
-                    let term = self.emit_stmts(
+                    let term = self.emit_block(
                         body,
                         lbody,
                         locals,
@@ -1721,6 +1796,8 @@ impl SpirvBuilder {
                     update,
                     body: lbody,
                 } => {
+                    // The initializer's names are visible in the loop only.
+                    let outer = (locals.clone(), local_vars.clone());
                     if let Some(i_stmt) = init {
                         let one = [i_stmt.as_ref().clone()];
                         let _ = self.emit_stmts(
@@ -1754,10 +1831,10 @@ impl SpirvBuilder {
 
                     push_inst(body, OP_LABEL, &[body_lbl]);
                     let lt = Some(LoopTargets {
-                        continue_lbl: cont_lbl,
+                        continue_lbl: Some(cont_lbl),
                         merge_lbl,
                     });
-                    let term = self.emit_stmts(
+                    let term = self.emit_block(
                         body,
                         lbody,
                         locals,
@@ -1785,6 +1862,49 @@ impl SpirvBuilder {
                     }
                     push_inst(body, OP_BRANCH, &[header_lbl]);
                     push_inst(body, OP_LABEL, &[merge_lbl]);
+                    (*locals, *local_vars) = outer;
+                }
+                Stmt::Switch { selector, cases } => {
+                    let Some((sel, _)) = self.emit_expr(body, selector, locals, local_vars) else {
+                        continue;
+                    };
+                    let merge_lbl = self.alloc_id();
+                    let labels: Vec<u32> = cases.iter().map(|_| self.alloc_id()).collect();
+                    let default_lbl = cases
+                        .iter()
+                        .position(|c| c.is_default)
+                        .map_or(merge_lbl, |i| labels[i]);
+                    let mut ops = vec![sel, default_lbl];
+                    for (c, lbl) in cases.iter().zip(labels.iter()) {
+                        for e in c.selectors.iter() {
+                            if let Some(n) = self.const_int(e) {
+                                ops.push(n as u32);
+                                ops.push(*lbl);
+                            }
+                        }
+                    }
+                    push_inst(body, OP_SELECTION_MERGE, &[merge_lbl, 0]);
+                    push_inst(body, OP_SWITCH, &ops);
+                    let targets = Some(LoopTargets {
+                        continue_lbl: loop_targets.and_then(|lt| lt.continue_lbl),
+                        merge_lbl,
+                    });
+                    for (c, lbl) in cases.iter().zip(labels.iter()) {
+                        push_inst(body, OP_LABEL, &[*lbl]);
+                        let term = self.emit_block(
+                            body,
+                            &c.body,
+                            locals,
+                            local_vars,
+                            entry_out,
+                            targets,
+                            returns_value,
+                        );
+                        if !term {
+                            push_inst(body, OP_BRANCH, &[merge_lbl]);
+                        }
+                    }
+                    push_inst(body, OP_LABEL, &[merge_lbl]);
                 }
                 Stmt::Break => {
                     if let Some(lt) = loop_targets {
@@ -1793,8 +1913,8 @@ impl SpirvBuilder {
                     }
                 }
                 Stmt::Continue => {
-                    if let Some(lt) = loop_targets {
-                        push_inst(body, OP_BRANCH, &[lt.continue_lbl]);
+                    if let Some(lbl) = loop_targets.and_then(|lt| lt.continue_lbl) {
+                        push_inst(body, OP_BRANCH, &[lbl]);
                         return true;
                     }
                 }
@@ -1839,7 +1959,6 @@ impl SpirvBuilder {
                 Stmt::Expr(e) => {
                     let _ = self.emit_expr(body, e, locals, local_vars);
                 }
-                _ => {}
             }
         }
         false
@@ -2869,7 +2988,8 @@ impl SpirvBuilder {
                 }
                 // Direct member access on uniform / storage struct global: u.mvp
                 if let Expr::Ident(ref gname) = **base {
-                    if let Some(ginfo) = self.globals.get(gname).cloned() {
+                    let hidden = locals.contains_key(gname) || local_vars.contains_key(gname);
+                    if let Some(ginfo) = self.globals.get(gname).filter(|_| !hidden).cloned() {
                         if ginfo.is_direct_struct {
                             if let Some(fields) = self.struct_fields.get(&ginfo.val_ty_id).cloned()
                             {
@@ -3148,6 +3268,16 @@ impl SpirvBuilder {
                     | "vec4u" | "vec2i" | "vec3i" | "vec4i" => {
                         let ty = self.resolve_type(callee);
                         let (tk, tl) = self.type_kind(ty)?;
+                        if eval_args.is_empty() {
+                            let zero = match tk {
+                                'f' => self.const_f32_id(0.0),
+                                'i' => self.const_i32_id(0),
+                                'b' => self.const_bool_id(false),
+                                _ => self.const_u32_id(0),
+                            };
+                            let v = self.splat(body, zero, tk, tl);
+                            return Some((v, ty));
+                        }
                         if eval_args.len() == 1 {
                             let (a, at) = eval_args[0];
                             let (ak, al) = self.type_kind(at)?;

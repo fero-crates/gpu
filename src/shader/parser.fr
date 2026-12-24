@@ -182,9 +182,71 @@ pub(crate) enum Expr {
 }
 
 pub(crate) fn parse_wgsl(src: &str) -> GpuResult<Module> {
-    let tokens = tokenize(src)?;
+    parse_wgsl_for(src, &[])
+}
+
+/// Parses WGSL for a target language in which the names in `reserved` cannot be identifiers.
+///
+/// Every use of such a name (variables, parameters, fields, helper functions, resources) gets
+/// the prefix `_wgsl_`. Attributes and entry points keep their names.
+pub(crate) fn parse_wgsl_for(src: &str, reserved: &[&str]) -> GpuResult<Module> {
+    let mut tokens = tokenize(src)?;
+    if !reserved.is_empty() {
+        rename_reserved(&mut tokens, reserved);
+    }
     let mut p = Parser { tokens, pos: 0 };
     p.parse_module()
+}
+
+fn rename_reserved(tokens: &mut [Token], reserved: &[&str]) {
+    let mut entry_points: Vec<String> = Vec::new();
+    let mut is_entry = false;
+    let mut in_attribute: Vec<bool> = vec![false; tokens.len()];
+    let mut i = 0;
+    while i < tokens.len() {
+        match tokens[i].kind {
+            TokenKind::At => {
+                if let Some(Token {
+                    kind: TokenKind::Ident(name),
+                    ..
+                }) = tokens.get(i + 1)
+                {
+                    is_entry |= matches!(name.as_str(), "vertex" | "fragment" | "compute");
+                }
+                // The attribute name and its arguments.
+                let mut end = i + 2;
+                if matches!(tokens.get(end).map(|t| &t.kind), Some(TokenKind::LParen)) {
+                    while end < tokens.len() && tokens[end].kind != TokenKind::RParen {
+                        end += 1;
+                    }
+                }
+                for flag in in_attribute.iter_mut().take(end).skip(i) {
+                    *flag = true;
+                }
+                i = end;
+                continue;
+            }
+            TokenKind::Ident(ref word) if word == "fn" && is_entry => {
+                is_entry = false;
+                if let Some(Token {
+                    kind: TokenKind::Ident(name),
+                    ..
+                }) = tokens.get(i + 1)
+                {
+                    entry_points.push(name.clone());
+                }
+            }
+            _ => {}
+        }
+        i += 1;
+    }
+    for (t, skip) in tokens.iter_mut().zip(in_attribute) {
+        if let TokenKind::Ident(ref mut name) = t.kind {
+            if !skip && reserved.contains(&name.as_str()) && !entry_points.contains(name) {
+                *name = format!("_wgsl_{name}");
+            }
+        }
+    }
 }
 
 struct Parser {
