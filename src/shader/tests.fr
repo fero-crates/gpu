@@ -900,3 +900,27 @@ fn main() -> Out {
         assert!(msl.contains(needle), "{needle}\n{msl}");
     }
 }
+
+#[test]
+fn msl_packs_a_vec3_in_front_of_a_scalar() {
+    let wgsl = r#"
+struct Light { gain: f32, dir: vec3<f32>, power: f32, tint: vec3<f32> };
+@group(0) @binding(0) var<storage, read_write> lights: array<Light>;
+@compute @workgroup_size(1)
+fn main() {
+    lights[0].dir.y = lights[1].dir.x;
+    lights[0].dir += lights[1].tint;
+    lights[0].dir = normalize(lights[0].dir);
+}
+"#;
+    let msl = wgsl_to_msl(wgsl).unwrap();
+    for needle in [
+        "alignas(16) packed_float3 dir;",
+        "    float3 tint;",
+        "lights[0].dir[1] = __fero_unpack(lights[1].dir).x;",
+        "lights[0].dir = __fero_unpack(lights[0].dir) + (lights[1].tint);",
+        "lights[0].dir = normalize(__fero_unpack(lights[0].dir));",
+    ] {
+        assert!(msl.contains(needle), "{needle}\n{msl}");
+    }
+}

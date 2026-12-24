@@ -177,6 +177,7 @@ pub(crate) fn emit_hlsl(module: &Module) -> GpuResult<String> {
     for st in module.structs.iter() {
         let is_fout = frag_out_structs.iter().any(|n| n == &st.name);
         emit_struct(&mut out, st, is_fout);
+        emit_struct_constructor(&mut out, st);
         out.push('\n');
     }
 
@@ -252,6 +253,28 @@ fn emit_struct(out: &mut String, st: &StructDecl, is_frag_output: bool) {
         out.push_str(";\n");
     }
     out.push_str("};\n");
+}
+
+/// HLSL has no expression which builds a struct from its fields, so every struct gets a function.
+fn emit_struct_constructor(out: &mut String, st: &StructDecl) {
+    let mut params = Vec::new();
+    let mut body = String::new();
+    for (i, field) in st.fields.iter().enumerate() {
+        if field.ty.name == "array" {
+            let (Some(TypeArg::Type(elem)), Some(TypeArg::Int(n))) =
+                (field.ty.generics.first(), field.ty.generics.get(1))
+            else {
+                return;
+            };
+            params.push(format!("{} f{}[{}]", hlsl_type(elem), i, n));
+        } else {
+            params.push(format!("{} f{}", hlsl_type(&field.ty), i));
+        }
+        let _ = writeln!(body, "    s.{} = f{};", field.name, i);
+    }
+    let name = &st.name;
+    let params = params.join(", ");
+    let _ = writeln!(out, "{name} __fero_make_{name}({params}) {{\n    {name} s;\n{body}    return s;\n}}");
 }
 
 fn emit_global(out: &mut String, g: &GlobalVar, module: &Module) {
@@ -1196,7 +1219,10 @@ fn emit_expr(expr: &Expr, module: &Module, env: &HashMap<String, String>) -> Str
                 );
             }
             if is_struct_name(&callee.name, &module.structs) {
-                return format!("({}){{ {} }}", callee.name, rendered_args.join(", "));
+                if rendered_args.is_empty() {
+                    return format!("({})0", callee.name);
+                }
+                return format!("__fero_make_{}({})", callee.name, rendered_args.join(", "));
             }
             // HLSL matrix constructors fill rows; WGSL constructors take columns (or
             // column-major scalars), so build the transpose and flip it.

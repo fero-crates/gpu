@@ -17,6 +17,8 @@ struct MslCtx<'a> {
     helpers: &'a [String],
     /// The module calls `arrayLength`: every function gets the sizes of the bound buffers.
     uses_sizes: bool,
+    /// Fields with a packed type; reading one gives the packed vector, not a `float3`.
+    packed: Vec<String>,
 }
 
 /// Result of translating WGSL into Apple MSL.
@@ -126,6 +128,10 @@ inline half4 __fero_sign(half4 v) { return sign(v); }
 inline int4 __fero_sign(int4 v) { return int4(v > int4(0)) - int4(v < int4(0)); }
 template <typename F, typename T> inline T __fero_select(F f, T t, bool c) { return c ? t : T(f); }
 template <typename T, int N> inline vec<T, N> __fero_select(vec<T, N> f, vec<T, N> t, vec<bool, N> c) { return select(f, t, c); }
+template <typename T> inline T __fero_unpack(T v) { return v; }
+inline float3 __fero_unpack(packed_float3 v) { return float3(v); }
+inline int3 __fero_unpack(packed_int3 v) { return int3(v); }
+inline uint3 __fero_unpack(packed_uint3 v) { return uint3(v); }
 
 "#;
 
@@ -203,6 +209,7 @@ pub(crate) fn emit_msl(module: &Module) -> GpuResult<MslTranslation> {
         globals: &module.globals,
         helpers: &helpers,
         uses_sizes: calls_array_length(module),
+        packed: packed_fields(module),
     };
 
     // Determine which structs are used as vertex inputs (attributes) vs inter-stage.
@@ -245,7 +252,7 @@ pub(crate) fn emit_msl(module: &Module) -> GpuResult<MslTranslation> {
         } else {
             StructRole::Other
         };
-        emit_struct(&mut out, st, role);
+        emit_struct(&mut out, st, role, module);
         out.push('\n');
     }
 
@@ -532,13 +539,76 @@ enum StructRole {
     Other,
 }
 
-fn emit_struct(out: &mut String, st: &StructDecl, role: StructRole) {
+/// `ty` with aliases replaced by what they stand for.
+fn resolved<'a>(ty: &'a TypeExpr, module: &'a Module) -> &'a TypeExpr {
+    let mut t = ty;
+    while let Some(a) = module.aliases.iter().find(|a| a.name == t.name) {
+        t = &a.ty;
+    }
+    t
+}
+
+/// Whether WGSL aligns `ty` to 4 bytes, so that it can start right behind a `vec3`.
+fn aligned_to_4(ty: &TypeExpr, module: &Module) -> bool {
+    let t = resolved(ty, module);
+    match t.name.as_str() {
+        "f32" | "i32" | "u32" | "atomic" => true,
+        "array" => matches!(t.generics.first(), Some(TypeArg::Type(e)) if aligned_to_4(e, module)),
+        name => module
+            .structs
+            .iter()
+            .find(|s| s.name == name)
+            .is_some_and(|s| s.fields.iter().all(|f| aligned_to_4(&f.ty, module))),
+    }
+}
+
+/// The packed MSL type of field `i`, if it needs one. An MSL `float3` takes 16 bytes, but in WGSL
+/// a scalar behind a `vec3<f32>` fills its last 4 bytes.
+fn packed_type(st: &StructDecl, i: usize, module: &Module) -> Option<&'static str> {
+    if st
+        .fields
+        .iter()
+        .any(|f| has_builtin(&f.attrs) || has_location(&f.attrs))
+    {
+        return None;
+    }
+    let next = st.fields.get(i + 1)?;
+    if !aligned_to_4(&next.ty, module) {
+        return None;
+    }
+    match msl_type(resolved(&st.fields[i].ty, module)).as_str() {
+        "float3" => Some("packed_float3"),
+        "int3" => Some("packed_int3"),
+        "uint3" => Some("packed_uint3"),
+        _ => None,
+    }
+}
+
+/// The names of all fields with a packed type.
+fn packed_fields(module: &Module) -> Vec<String> {
+    let mut names = Vec::new();
+    for st in module.structs.iter() {
+        for (i, f) in st.fields.iter().enumerate() {
+            if packed_type(st, i, module).is_some() && !names.contains(&f.name) {
+                names.push(f.name.clone());
+            }
+        }
+    }
+    names
+}
+
+fn emit_struct(out: &mut String, st: &StructDecl, role: StructRole, module: &Module) {
     out.push_str("struct ");
     out.push_str(&st.name);
     out.push_str(" {\n");
-    for field in st.fields.iter() {
+    for (i, field) in st.fields.iter().enumerate() {
         out.push_str("    ");
-        out.push_str(&msl_type(&field.ty));
+        if let Some(packed) = packed_type(st, i, module) {
+            out.push_str("alignas(16) ");
+            out.push_str(packed);
+        } else {
+            out.push_str(&msl_type(&field.ty));
+        }
         out.push(' ');
         out.push_str(&field.name);
         if let Some(b) = get_builtin(&field.attrs) {
@@ -808,11 +878,7 @@ fn emit_stmt(out: &mut String, stmt: &Stmt, indent: usize, ctx: &MslCtx) {
         }
         Stmt::Assign { target, op, value } => {
             out.push_str(&pad);
-            out.push_str(&emit_expr(target, ctx));
-            out.push(' ');
-            out.push_str(op);
-            out.push(' ');
-            out.push_str(&emit_expr(value, ctx));
+            out.push_str(&emit_assign(target, op, value, ctx));
             out.push_str(";\n");
         }
         Stmt::Return(expr) => {
@@ -957,11 +1023,47 @@ fn emit_inline_stmt(stmt: &Stmt, ctx: &MslCtx) -> String {
                 None => format!("{} {}", t, name),
             }
         }
-        Stmt::Assign { target, op, value } => {
-            format!("{} {} {}", emit_expr(target, ctx), op, emit_expr(value, ctx))
-        }
+        Stmt::Assign { target, op, value } => emit_assign(target, op, value, ctx),
         Stmt::Expr(e) => emit_expr(e, ctx),
         _ => String::new(),
+    }
+}
+
+fn is_packed(expr: &Expr, ctx: &MslCtx) -> bool {
+    matches!(expr, Expr::Field { field, .. } if ctx.packed.contains(field))
+}
+
+fn emit_assign(target: &Expr, op: &str, value: &Expr, ctx: &MslCtx) -> String {
+    let place = emit_place(target, ctx);
+    let value = emit_expr(value, ctx);
+    // Packed vectors have no compound assignment with every operand.
+    match op.strip_suffix('=') {
+        Some(binary) if !binary.is_empty() && is_packed(target, ctx) => {
+            format!("{} = {} {} ({})", place, emit_expr(target, ctx), binary, value)
+        }
+        _ => format!("{} {} {}", place, op, value),
+    }
+}
+
+/// An expression which is written to or whose address is taken.
+fn emit_place(expr: &Expr, ctx: &MslCtx) -> String {
+    match expr {
+        Expr::Field { base, field } => {
+            let component = match field.as_str() {
+                "x" | "r" => Some(0),
+                "y" | "g" => Some(1),
+                "z" | "b" => Some(2),
+                _ => None,
+            };
+            match component {
+                Some(i) if is_packed(base, ctx) => format!("{}[{}]", emit_place(base, ctx), i),
+                _ => format!("{}.{}", emit_place(base, ctx), field),
+            }
+        }
+        Expr::Index { base, index } => {
+            format!("{}[{}]", emit_place(base, ctx), emit_expr(index, ctx))
+        }
+        e => emit_expr(e, ctx),
     }
 }
 
@@ -973,13 +1075,17 @@ fn emit_expr(expr: &Expr, ctx: &MslCtx) -> String {
             .map_or_else(|| s.clone(), |v| v.to_string()),
         Expr::FloatLit(s) => s.clone(),
         Expr::BoolLit(b) => if *b { "true" } else { "false" }.to_string(),
+        Expr::Unary { op, expr } if op == "&" => format!("(&{})", emit_place(expr, ctx)),
         Expr::Unary { op, expr } => format!("({}{})", op, emit_expr(expr, ctx)),
         Expr::Binary { op, lhs, rhs } => {
             format!("({} {} {})", emit_expr(lhs, ctx), op, emit_expr(rhs, ctx))
         }
+        Expr::Field { .. } if is_packed(expr, ctx) => {
+            format!("__fero_unpack({})", emit_place(expr, ctx))
+        }
         Expr::Field { base, field } => format!("{}.{}", emit_expr(base, ctx), field),
         Expr::Index { base, index } => {
-            format!("{}[{}]", emit_expr(base, ctx), emit_expr(index, ctx))
+            format!("{}[{}]", emit_place(base, ctx), emit_expr(index, ctx))
         }
         Expr::Call { callee, args } => {
             let mut rendered_args: Vec<String> = args.iter().map(|a| emit_expr(a, ctx)).collect();

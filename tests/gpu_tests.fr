@@ -5192,3 +5192,35 @@ fn read(@builtin(local_invocation_index) index: u32, @builtin(workgroup_id) grou
         assert_eq!(got, [0.0, 33.0]);
     }
 }
+
+/// A scalar behind a `vec3` shares its 16 bytes; the vector must still work like any other.
+#[test]
+fn cross_platform_vec3_in_front_of_a_scalar() {
+    let wgsl = r#"
+struct Light { gain: f32, dir: vec3<f32>, power: f32, count: vec3<u32>, id: u32 };
+@group(0) @binding(0) var<storage, read_write> out: array<f32>;
+fn total(l: Light) -> f32 {
+    return dot(l.dir, vec3<f32>(1.0, 10.0, 100.0)) + l.power;
+}
+@compute @workgroup_size(1, 1, 1)
+fn fill(@builtin(global_invocation_id) id: vec3<u32>) {
+    let k = f32(id.x) + 1.0;
+    var a = Light(k, vec3<f32>(k, 2.0, 3.0), 4000.0, vec3<u32>(1u, 2u, 3u), 9u);
+    var b = Light(k, vec3<f32>(0.0), 0.0, vec3<u32>(0u), 0u);
+    b.dir = a.dir * 2.0;
+    b.dir.y = 7.0;
+    b.dir += a.dir;
+    b.dir *= 2.0;
+    b.dir.z -= 1.0;
+    let m = mat3x3<f32>(vec3<f32>(1.0, 0.0, 0.0), vec3<f32>(0.0, 2.0, 0.0), vec3<f32>(0.0, 0.0, 3.0));
+    out[0] = total(a) + total(b);
+    a.count = a.count + vec3<u32>(a.id);
+    out[1] = (m * a.dir).z + a.dir[1] + f32(a.count.x + a.count.y + a.count.z);
+}
+"#;
+    let Some(got) = run_compute(wgsl, &[("fill", [1, 1, 1])]) else {
+        return;
+    };
+    // b.dir = ((2, 7, 6) + (1, 2, 3)) * 2 - (0, 0, 1) = (6, 18, 17)
+    assert_eq!(got[..2].to_vec(), vec![4321.0f32 + 1886.0, 11.0 + 33.0]);
+}

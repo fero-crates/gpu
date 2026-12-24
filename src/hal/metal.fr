@@ -1474,6 +1474,11 @@ impl HalDevice {
                 sel(b"setRasterSampleCount:\0"),
                 desc.multisample.count.max(1) as usize,
             );
+            msg1_void_bool(
+                rpd,
+                sel(b"setAlphaToCoverageEnabled:\0"),
+                desc.multisample.alpha_to_coverage_enabled,
+            );
 
             // Optional depth-stencil state
             let depth_stencil = if let Some(ds) = desc.depth_stencil {
