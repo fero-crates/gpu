@@ -12,6 +12,7 @@ mod parser;
 mod spirv;
 #[cfg(all(test, feature = "wgsl"))]
 mod tests;
+#[cfg(feature = "wgsl")]
 mod zero;
 
 #[cfg(not(feature = "wgsl"))]
