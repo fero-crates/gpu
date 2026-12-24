@@ -189,7 +189,7 @@ fn is_forwardable_global(g: &GlobalVar) -> bool {
     g.space == AddressSpace::Workgroup || emit_global_param_inner(g, false).is_some()
 }
 
-fn compute_helper_globals(module: &Module) -> HashMap<String, Vec<String>> {
+pub(crate) fn compute_helper_globals(module: &Module) -> HashMap<String, Vec<String>> {
     let forwardable: Vec<&GlobalVar> = module
         .globals
         .iter()
@@ -266,7 +266,7 @@ fn compute_helper_globals(module: &Module) -> HashMap<String, Vec<String>> {
     ordered
 }
 
-fn collect_stmt_refs(
+pub(crate) fn collect_stmt_refs(
     stmts: &[Stmt],
     globals: &[&GlobalVar],
     helpers: &[String],
@@ -1178,6 +1178,7 @@ fn map_builtin_attr(name: &str) -> &str {
         "frag_depth" => "depth(any)",
         "global_invocation_id" => "thread_position_in_grid",
         "local_invocation_id" => "thread_position_in_threadgroup",
+        "local_invocation_index" => "thread_index_in_threadgroup",
         "workgroup_id" => "threadgroup_position_in_grid",
         "num_workgroups" => "threadgroups_per_grid",
         "subgroup_invocation_id" => "thread_index_in_simdgroup",

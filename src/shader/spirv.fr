@@ -224,8 +224,11 @@ const BUILTIN_POSITION: u32 = 0;
 const BUILTIN_FRAG_COORD: u32 = 15;
 const BUILTIN_FRONT_FACING: u32 = 17;
 const BUILTIN_FRAG_DEPTH: u32 = 22;
+const BUILTIN_NUM_WORKGROUPS: u32 = 24;
+const BUILTIN_WORKGROUP_ID: u32 = 26;
 const BUILTIN_LOCAL_INVOCATION_ID: u32 = 27;
 const BUILTIN_GLOBAL_INVOCATION_ID: u32 = 28;
+const BUILTIN_LOCAL_INVOCATION_INDEX: u32 = 29;
 const BUILTIN_SUBGROUP_SIZE: u32 = 36;
 const BUILTIN_SUBGROUP_LOCAL_INVOCATION_ID: u32 = 41;
 const BUILTIN_VERTEX_INDEX: u32 = 42;
@@ -1287,6 +1290,9 @@ impl SpirvBuilder {
             }
             "global_invocation_id" => Some((self.ty_vec("u32", 3), BUILTIN_GLOBAL_INVOCATION_ID)),
             "local_invocation_id" => Some((self.ty_vec("u32", 3), BUILTIN_LOCAL_INVOCATION_ID)),
+            "local_invocation_index" => Some((self.ty_u32(), BUILTIN_LOCAL_INVOCATION_INDEX)),
+            "workgroup_id" => Some((self.ty_vec("u32", 3), BUILTIN_WORKGROUP_ID)),
+            "num_workgroups" => Some((self.ty_vec("u32", 3), BUILTIN_NUM_WORKGROUPS)),
             "vertex_index" => Some((self.ty_u32(), BUILTIN_VERTEX_INDEX)),
             "instance_index" => Some((self.ty_u32(), BUILTIN_INSTANCE_INDEX)),
             "position" => Some((self.ty_vec("f32", 4), BUILTIN_POSITION)),

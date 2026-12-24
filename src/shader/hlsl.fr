@@ -2350,6 +2350,7 @@ fn map_builtin_semantic(name: &str) -> &str {
         "frag_depth" => "SV_Depth",
         "global_invocation_id" => "SV_DispatchThreadID",
         "local_invocation_id" => "SV_GroupThreadID",
+        "local_invocation_index" => "SV_GroupIndex",
         "workgroup_id" => "SV_GroupID",
         other => other,
     }

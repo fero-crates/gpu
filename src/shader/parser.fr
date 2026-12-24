@@ -2,7 +2,10 @@
 
 use crate::{
     error::{GpuError, GpuResult},
-    shader::lexer::{Token, TokenKind, tokenize},
+    shader::{
+        lexer::{Token, TokenKind, tokenize},
+        zero::clear_workgroup_memory,
+    },
 };
 
 #[derive(Clone, Debug)]
@@ -195,7 +198,9 @@ pub(crate) fn parse_wgsl_for(src: &str, reserved: &[&str]) -> GpuResult<Module> 
         rename_reserved(&mut tokens, reserved);
     }
     let mut p = Parser { tokens, pos: 0 };
-    p.parse_module()
+    let mut module = p.parse_module()?;
+    clear_workgroup_memory(&mut module);
+    Ok(module)
 }
 
 fn rename_reserved(tokens: &mut [Token], reserved: &[&str]) {
