@@ -1750,6 +1750,7 @@ struct VkImageInner {
     format: TextureFormat,
     width: u32,
     height: u32,
+    mip_level_count: u32,
     sample_count: u32,
     layout: Mutex<u32>,
     /// Created with VK_IMAGE_USAGE_SAMPLED_BIT (TEXTURE_BINDING).
@@ -3102,6 +3103,7 @@ impl HalDevice {
                 format: desc.format,
                 width: desc.size.width,
                 height: desc.size.height,
+                mip_level_count: desc.mip_level_count.max(1),
                 sample_count: desc.sample_count.max(1),
                 layout: Mutex::new(0),
                 sampled: desc.usage.contains(TextureUsages::TEXTURE_BINDING),
@@ -4686,9 +4688,15 @@ impl HalDevice {
                             self.inner.fns.cmd_begin_render_pass,
                             self.inner.fns.cmd_end_render_pass,
                         ) {
-                            if let Some(first_att) = color_attachments.first() {
-                                if let Some(ref view_inner) =
-                                    vk_view(&first_att.view).and_then(|v| v.inner.as_ref())
+                            let primary_view = color_attachments
+                                .first()
+                                .and_then(|a| vk_view(&a.view).and_then(|v| v.inner.as_ref()))
+                                .or_else(|| {
+                                    depth_stencil_attachment.as_ref().and_then(|ds| {
+                                        vk_view(&ds.view).and_then(|v| v.inner.as_ref())
+                                    })
+                                });
+                            if let Some(view_inner) = primary_view {
                                 {
                                     let mut att_descs: Vec<VkAttachmentDescription> = Vec::new();
                                     let mut color_refs: Vec<VkAttachmentReference> = Vec::new();
@@ -4843,6 +4851,15 @@ impl HalDevice {
                                                 Some(StoreOp::Store) => 0u32,
                                                 _ => 1u32,
                                             };
+                                            let ds_sampled = ds_vi
+                                                ._image
+                                                .as_ref()
+                                                .map_or(false, |im| im.sampled);
+                                            let ds_final_layout = if ds_sampled {
+                                                5u32 // SHADER_READ_ONLY_OPTIMAL
+                                            } else {
+                                                3u32 // DEPTH_STENCIL_ATTACHMENT_OPTIMAL
+                                            };
                                             let ds_tracked = ds_vi
                                                 ._image
                                                 .as_ref()
@@ -4850,7 +4867,7 @@ impl HalDevice {
                                             let ds_initial =
                                                 if dload == 0 { ds_tracked } else { 0 };
                                             if let Some(ref im) = ds_vi._image {
-                                                post_layouts.push((im.clone(), 3));
+                                                post_layouts.push((im.clone(), ds_final_layout));
                                             }
                                             att_descs.push(VkAttachmentDescription {
                                                 flags: 0,
@@ -4861,7 +4878,7 @@ impl HalDevice {
                                                 stencil_load_op: sload,
                                                 stencil_store_op: sstore,
                                                 initial_layout: ds_initial,
-                                                final_layout: 3, // DEPTH_STENCIL_ATTACHMENT_OPTIMAL
+                                                final_layout: ds_final_layout,
                                             });
                                             fb_views.push(ds_vi.view);
                                             let dclear = match ds.depth_load_op {
@@ -4890,7 +4907,11 @@ impl HalDevice {
                                         input_attachment_count: 0,
                                         p_input_attachments: ptr::null(),
                                         color_attachment_count: color_refs.len() as u32,
-                                        p_color_attachments: color_refs.as_ptr(),
+                                        p_color_attachments: if color_refs.is_empty() {
+                                            ptr::null()
+                                        } else {
+                                            color_refs.as_ptr()
+                                        },
                                         p_resolve_attachments: if has_resolve {
                                             resolve_refs.as_ptr()
                                         } else {
@@ -5519,7 +5540,12 @@ impl HalTexture {
             subresource_range: VkImageSubresourceRange {
                 aspect_mask,
                 base_mip_level: desc.base_mip_level,
-                level_count: desc.mip_level_count.unwrap_or(1),
+                level_count: desc.mip_level_count.unwrap_or_else(|| {
+                    self.inner
+                        .mip_level_count
+                        .saturating_sub(desc.base_mip_level)
+                        .max(1)
+                }),
                 base_array_layer: desc.base_array_layer,
                 layer_count: desc.array_layer_count.unwrap_or(1),
             },

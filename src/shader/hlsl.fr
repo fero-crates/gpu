@@ -880,8 +880,19 @@ fn infer_hlsl_type(expr: Option<&Expr>, module: &Module, env: &HashMap<String, S
             if matches!(
                 callee.name.as_str(),
                 "textureSample" | "textureLoad" | "textureSampleLevel" | "textureSampleBias"
-                    | "textureSampleGrad" | "unpack4x8snorm" | "unpack4x8unorm"
+                    | "textureSampleGrad"
             ) {
+                if let Some(Expr::Ident(tex_name)) = args.first() {
+                    if module
+                        .globals
+                        .iter()
+                        .any(|g| &g.name == tex_name && g.ty.name == "texture_depth_2d")
+                    {
+                        return "float".to_string();
+                    }
+                }
+                "float4".to_string()
+            } else if matches!(callee.name.as_str(), "unpack4x8snorm" | "unpack4x8unorm") {
                 "float4".to_string()
             } else if matches!(
                 callee.name.as_str(),

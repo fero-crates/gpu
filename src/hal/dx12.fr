@@ -20,9 +20,9 @@ use crate::{
         Origin3d, PresentMode, PrimitiveTopology, QuerySetDescriptor, QueryType,
         RenderPipelineDescriptor, RequestAdapterOptions, SamplerDescriptor, ShaderSource,
         StencilFaceState, StencilOperation, SurfaceCapabilities, SurfaceConfiguration,
-        SurfaceTarget, TexelCopyBufferLayout, TextureDescriptor, TextureDimension, TextureFormat,
-        TextureUsages, TextureViewDescriptor, TextureViewDimension, TlasDescriptor, VertexFormat,
-        VertexStepMode,
+        SurfaceTarget, TexelCopyBufferLayout, TextureAspect, TextureDescriptor, TextureDimension,
+        TextureFormat, TextureUsages, TextureViewDescriptor, TextureViewDimension, TlasDescriptor,
+        VertexFormat, VertexStepMode,
     },
 };
 
@@ -543,6 +543,15 @@ struct D3d12RenderTargetViewDesc {
     _pad: [u32; 2],
 }
 
+/// `D3D12_DEPTH_STENCIL_VIEW_DESC` (x86_64 C ABI, 24 bytes).
+#[repr(C)]
+struct D3d12DepthStencilViewDesc {
+    format: u32,
+    view_dimension: u32,
+    flags: u32,
+    u: [u32; 3],
+}
+
 #[repr(C)]
 struct D3d12BufferSrv {
     first_element: u64,
@@ -681,6 +690,48 @@ fn to_dxgi_format(fmt: TextureFormat) -> u32 {
         | TextureFormat::Etc2Rgba8Unorm
         | TextureFormat::Astc4x4Unorm
         | TextureFormat::Astc4x4UnormSrgb => 28,
+    }
+}
+
+/// Returns the DXGI resource format used when creating a texture.
+///
+/// Depth-stencil textures that are also bound as shader SRVs (`TEXTURE_BINDING`, e.g. shadow
+/// maps) must be created with a typeless DXGI format so both DSV (`D32_FLOAT`) and SRV
+/// (`R32_FLOAT`) views can be created over the same resource.
+fn to_dxgi_resource_format(fmt: TextureFormat, usage: TextureUsages) -> u32 {
+    if fmt.is_depth_stencil() && usage.contains(TextureUsages::TEXTURE_BINDING) {
+        match fmt {
+            TextureFormat::Depth16Unorm => 53, // DXGI_FORMAT_R16_TYPELESS
+            TextureFormat::Depth32Float => 39, // DXGI_FORMAT_R32_TYPELESS
+            TextureFormat::Depth24PlusStencil8 => 44, // DXGI_FORMAT_R24G8_TYPELESS
+            TextureFormat::Depth32FloatStencil8 => 19, // DXGI_FORMAT_R32G8X24_TYPELESS
+            _ => to_dxgi_format(fmt),
+        }
+    } else {
+        to_dxgi_format(fmt)
+    }
+}
+
+/// Returns the shader-readable DXGI SRV format for `fmt` and `aspect`.
+fn to_dxgi_srv_format(fmt: TextureFormat, aspect: TextureAspect) -> u32 {
+    match fmt {
+        TextureFormat::Depth16Unorm => 56, // DXGI_FORMAT_R16_UNORM
+        TextureFormat::Depth32Float => 41, // DXGI_FORMAT_R32_FLOAT
+        TextureFormat::Depth24PlusStencil8 => {
+            if aspect == TextureAspect::StencilOnly {
+                47 // DXGI_FORMAT_X24_TYPELESS_G8_UINT
+            } else {
+                46 // DXGI_FORMAT_R24_UNORM_X8_TYPELESS
+            }
+        }
+        TextureFormat::Depth32FloatStencil8 => {
+            if aspect == TextureAspect::StencilOnly {
+                22 // DXGI_FORMAT_X32_TYPELESS_G8X24_UINT
+            } else {
+                21 // DXGI_FORMAT_R32_FLOAT_X8X24_TYPELESS
+            }
+        }
+        other => to_dxgi_format(other),
     }
 }
 
@@ -1252,6 +1303,7 @@ struct Dx12TextureInner {
     height: u32,
     mip_level_count: u32,
     array_layers: u32,
+    sample_count: u32,
     usage: TextureUsages,
     dev: Arc<Dx12DeviceInner>,
 }
@@ -1709,10 +1761,10 @@ impl HalAdapter {
                 }
                 Ok(ComPtr::from_owned(h))
             };
-            let rtv_heap = make_heap(2, 256, 0)?;
-            let dsv_heap = make_heap(3, 64, 0)?;
-            let cbv_srv_uav_heap = make_heap(0, 2048, 1)?;
-            let sampler_heap = make_heap(1, 256, 1)?;
+            let rtv_heap = make_heap(2, DX12_RTV_HEAP_SIZE, 0)?;
+            let dsv_heap = make_heap(3, DX12_DSV_HEAP_SIZE, 0)?;
+            let cbv_srv_uav_heap = make_heap(0, DX12_CBV_SRV_UAV_HEAP_SIZE, 1)?;
+            let sampler_heap = make_heap(1, DX12_SAMPLER_HEAP_SIZE, 1)?;
 
             let rtv_inc = get_inc(device.raw(), 2);
             let dsv_inc = get_inc(device.raw(), 3);
@@ -1947,7 +1999,7 @@ impl HalDevice {
             height: desc.size.height,
             depth_or_array_size: desc.size.depth_or_array_layers.max(1) as u16,
             mip_levels: desc.mip_level_count.max(1) as u16,
-            format: to_dxgi_format(desc.format),
+            format: to_dxgi_resource_format(desc.format, desc.usage),
             sample_desc: DxgiSampleDesc {
                 count: desc.sample_count.max(1),
                 quality: 0,
@@ -1995,6 +2047,7 @@ impl HalDevice {
                 height: desc.size.height,
                 mip_level_count: desc.mip_level_count.max(1),
                 array_layers: desc.size.depth_or_array_layers.max(1),
+                sample_count: desc.sample_count.max(1),
                 usage: desc.usage,
             }),
         })
@@ -2553,11 +2606,55 @@ impl HalDevice {
         dynamic_offsets: &[u32],
         cursors: &mut (u32, u32),
         states: &mut BufferStates,
-    ) {
+        tex_states: &mut TextureStates,
+        active_targets: &[usize],
+    ) -> GpuResult<()> {
         let cmd_list = target.cmd_list;
         let is_compute = target.is_compute;
         let use_default_layout = target.use_default_layout;
         let root_slots = target.root_slots;
+
+        let (needed_cbv, needed_smp): (u32, u32) = if use_default_layout {
+            (24, 8)
+        } else {
+            let mut cbv = 0u32;
+            let mut smp = 0u32;
+            for e in entries.iter() {
+                match &e.resource {
+                    BoundResource::Buffer { .. } | BoundResource::TextureView(_) => {
+                        cbv = cbv.saturating_add(1);
+                    }
+                    BoundResource::Sampler(_) => {
+                        smp = smp.saturating_add(1);
+                    }
+                    BoundResource::TextureViewArray(views) => {
+                        cbv = cbv.saturating_add(views.len() as u32);
+                    }
+                    BoundResource::BufferArray(bufs) => {
+                        cbv = cbv.saturating_add(bufs.len() as u32);
+                    }
+                    BoundResource::AccelerationStructure(_) => {}
+                }
+            }
+            (cbv, smp)
+        };
+        if cursors.0.saturating_add(needed_cbv) > DX12_CBV_SRV_UAV_HEAP_SIZE {
+            return Err(GpuError::DeviceError(
+                format!(
+                "DX12 CBV/SRV/UAV descriptor heap exhausted (used {}, need {}, capacity {})",
+                cursors.0, needed_cbv, DX12_CBV_SRV_UAV_HEAP_SIZE
+            ),
+            ));
+        }
+        if cursors.1.saturating_add(needed_smp) > DX12_SAMPLER_HEAP_SIZE {
+            return Err(GpuError::DeviceError(
+                format!(
+                "DX12 sampler descriptor heap exhausted (used {}, need {}, capacity {})",
+                cursors.1, needed_smp, DX12_SAMPLER_HEAP_SIZE
+            ),
+            ));
+        }
+
         let cbv_cursor = &mut cursors.0;
         let smp_cursor = &mut cursors.1;
         let cbv_cpu_base = cpu_heap_start(self.inner.cbv_srv_uav_heap.raw());
@@ -2708,6 +2805,20 @@ impl HalDevice {
                     let Some(v) = dx12_view(tv) else {
                         continue;
                     };
+                    let tex_raw = v.inner.resource.resource.raw();
+                    if !active_targets.contains(&(tex_raw as usize)) {
+                        let wanted = match e.ty {
+                            BindingType::StorageTexture { .. } => RS_UNORDERED_ACCESS,
+                            _ => {
+                                if is_compute {
+                                    RS_NON_PIXEL_SHADER_RESOURCE
+                                } else {
+                                    RS_NON_PIXEL_SHADER_RESOURCE | RS_PIXEL_SHADER_RESOURCE
+                                }
+                            }
+                        };
+                        ensure_texture_state(cmd_list, tex_states, tex_raw, wanted);
+                    }
                     let slot = if use_default_layout {
                         let base_off = match e.ty {
                             BindingType::StorageTexture { .. } => 16u32,
@@ -2725,7 +2836,7 @@ impl HalDevice {
                         BindingType::StorageTexture { .. } => {
                             create_uav(
                                 self.inner.device.raw(),
-                                v.inner.resource.resource.raw(),
+                                tex_raw,
                                 ptr::null_mut(),
                                 ptr::null(),
                                 cpu_h,
@@ -2734,7 +2845,7 @@ impl HalDevice {
                         _ => {
                             create_srv(
                                 self.inner.device.raw(),
-                                v.inner.resource.resource.raw(),
+                                tex_raw,
                                 tex_srv_desc_ptr(&v.inner),
                                 cpu_h,
                             );
@@ -2754,14 +2865,25 @@ impl HalDevice {
                     };
                     let cpu_h = smp_cpu_base + (slot as u64) * (self.inner.smp_inc as u64);
                     wrote_smp = true;
-                    let linear = smp.desc.min_filter == FilterMode::Linear
-                        || smp.desc.mag_filter == FilterMode::Linear;
-                    let filter: u32 = if smp.desc.compare.is_some() {
-                        if linear { 0x95 } else { 0x80 }
-                    } else if linear {
-                        0x15 // MIN_MAG_MIP_LINEAR
+                    let base_filter: u32 = if smp.desc.anisotropy_clamp > 1 {
+                        0x55 // D3D12_FILTER_ANISOTROPIC
                     } else {
-                        0x00 // MIN_MAG_MIP_POINT
+                        let mut f = 0u32;
+                        if smp.desc.min_filter == FilterMode::Linear {
+                            f |= 0x10;
+                        }
+                        if smp.desc.mag_filter == FilterMode::Linear {
+                            f |= 0x04;
+                        }
+                        if smp.desc.mipmap_filter == FilterMode::Linear {
+                            f |= 0x01;
+                        }
+                        f
+                    };
+                    let filter: u32 = if smp.desc.compare.is_some() {
+                        base_filter | 0x80 // D3D12_FILTER_REDUCTION_TYPE_COMPARISON
+                    } else {
+                        base_filter
                     };
                     let sd = D3d12SamplerDesc {
                         filter,
@@ -2769,7 +2891,7 @@ impl HalDevice {
                         address_v: to_d3d12_address(smp.desc.address_mode_v),
                         address_w: to_d3d12_address(smp.desc.address_mode_w),
                         mip_lod_bias: 0.0,
-                        max_anisotropy: smp.desc.anisotropy_clamp.max(1) as u32,
+                        max_anisotropy: (smp.desc.anisotropy_clamp as u32).clamp(1, 16),
                         // Non-comparison samplers must use D3D12_COMPARISON_FUNC_NEVER (1); any
                         // other value is ignored by the hardware but
                         // flagged by the debug layer.
@@ -2789,13 +2911,22 @@ impl HalDevice {
                         let Some(v) = dx12_view(tv) else {
                             continue;
                         };
+                        let tex_raw = v.inner.resource.resource.raw();
+                        if !active_targets.contains(&(tex_raw as usize)) {
+                            let wanted = if is_compute {
+                                RS_NON_PIXEL_SHADER_RESOURCE
+                            } else {
+                                RS_NON_PIXEL_SHADER_RESOURCE | RS_PIXEL_SHADER_RESOURCE
+                            };
+                            ensure_texture_state(cmd_list, tex_states, tex_raw, wanted);
+                        }
                         let cpu_h =
                             cbv_cpu_base + (*cbv_cursor as u64) * (self.inner.cbv_inc as u64);
                         *cbv_cursor += 1;
                         wrote_cbv = true;
                         create_srv(
                             self.inner.device.raw(),
-                            v.inner.resource.resource.raw(),
+                            tex_raw,
                             tex_srv_desc_ptr(&v.inner),
                             cpu_h,
                         );
@@ -2855,6 +2986,7 @@ impl HalDevice {
                 set_table(cmd_list, smp_idx, gpu_h);
             }
         }
+        Ok(())
     }
 
     pub(crate) fn submit(&self, command_buffers: &[Vec<RecordedCommand>]) -> GpuResult<()> {
@@ -3326,6 +3458,7 @@ impl HalDevice {
                             let mut cur_roots: Vec<(Option<u32>, Option<u32>)> = Vec::new();
                             let mut cur_default_layout = false;
                             let mut uav_written = false;
+                            let mut tex_states: TextureStates = TextureStates::new();
                             // Bind groups are WebGPU pass state: they may be set before the
                             // pipeline and must survive pipeline changes. Every pipeline owns
                             // its root signature (setting one clears all root arguments), so
@@ -3361,7 +3494,9 @@ impl HalDevice {
                                                     d,
                                                     &mut cursors,
                                                     &mut buf_states,
-                                                );
+                                                    &mut tex_states,
+                                                    &[],
+                                                )?;
                                                 uav_written = true;
                                             }
                                         }
@@ -3397,7 +3532,9 @@ impl HalDevice {
                                             dynamic_offsets,
                                             &mut cursors,
                                             &mut buf_states,
-                                        );
+                                            &mut tex_states,
+                                            &[],
+                                        )?;
                                         uav_written = true;
                                     }
                                     ComputeCmd::DispatchWorkgroups { x, y, z } => {
@@ -3453,6 +3590,7 @@ impl HalDevice {
                                 };
                                 barrier_fn(cl, 1, &uav_b as *const D3d12ResourceBarrier);
                             }
+                            restore_textures_to_common(cl, &mut tex_states);
                         }
                         RecordedCommand::RenderPass {
                             color_attachments,
@@ -3465,6 +3603,9 @@ impl HalDevice {
                                 *const D3d12ResourceBarrier,
                             ) = transmute(vtbl(cl, 26));
                             let mut rtv_handles = Vec::with_capacity(color_attachments.len());
+                            let mut active_targets: Vec<usize> =
+                                Vec::with_capacity(color_attachments.len() + 1);
+                            let mut tex_states: TextureStates = TextureStates::new();
                             let mut rt_width = 1u32;
                             let mut rt_height = 1u32;
 
@@ -3472,6 +3613,7 @@ impl HalDevice {
                                 if let Some(v) = dx12_view(&att.view) {
                                     rt_width = v.inner.resource.width.max(1);
                                     rt_height = v.inner.resource.height.max(1);
+                                    active_targets.push(v.inner.resource.resource.raw() as usize);
                                     let b = D3d12ResourceBarrier {
                                         ty: 0,
                                         flags: 0,
@@ -3505,6 +3647,11 @@ impl HalDevice {
                             }
                             let dsv_handle = if let Some(ref ds) = *depth_stencil_attachment {
                                 if let Some(v) = dx12_view(&ds.view) {
+                                    if color_attachments.is_empty() {
+                                        rt_width = v.inner.resource.width.max(1);
+                                        rt_height = v.inner.resource.height.max(1);
+                                    }
+                                    active_targets.push(v.inner.resource.resource.raw() as usize);
                                     let b_ds = D3d12ResourceBarrier {
                                         ty: 0,
                                         flags: 0,
@@ -3646,7 +3793,9 @@ impl HalDevice {
                                                     d,
                                                     &mut cursors,
                                                     &mut buf_states,
-                                                );
+                                                    &mut tex_states,
+                                                    &active_targets,
+                                                )?;
                                             }
                                             for (slot, entry) in bound_vbs.iter().enumerate() {
                                                 if let Some((res, sz, off)) = *entry {
@@ -3699,7 +3848,9 @@ impl HalDevice {
                                             dynamic_offsets,
                                             &mut cursors,
                                             &mut buf_states,
-                                        );
+                                            &mut tex_states,
+                                            &active_targets,
+                                        )?;
                                     }
                                     RenderCmd::SetVertexBuffer {
                                         slot,
@@ -4009,6 +4160,9 @@ impl HalDevice {
                                 }
                             }
 
+                            // Transition bound sampled/storage textures back to COMMON
+                            restore_textures_to_common(cl, &mut tex_states);
+
                             // Transition color & depth targets back to PRESENT/COMMON
                             for att in color_attachments.iter() {
                                 if let Some(v) = dx12_view(&att.view) {
@@ -4129,6 +4283,13 @@ impl HalDevice {
     }
 }
 
+/// Descriptor heap capacities for Direct3D 12 devices.
+const DX12_RTV_HEAP_SIZE: u32 = 256;
+const DX12_DSV_HEAP_SIZE: u32 = 64;
+const DX12_CBV_SRV_UAV_HEAP_SIZE: u32 = 32768;
+/// Direct3D 12 hardware maximum for a shader-visible sampler descriptor heap.
+const DX12_SAMPLER_HEAP_SIZE: u32 = 2048;
+
 /// `DXGI_FORMAT_R32_TYPELESS`, required for raw buffer views.
 const DXGI_FORMAT_R32_TYPELESS: u32 = 39;
 /// `D3D12_BUFFER_SRV_FLAG_RAW` / `D3D12_BUFFER_UAV_FLAG_RAW`.
@@ -4161,6 +4322,58 @@ fn tex_srv_desc_ptr(view: &Dx12TextureViewInner) -> *const D3d12ShaderResourceVi
 /// needed); any later change of usage records an explicit transition barrier. UPLOAD/READBACK
 /// heap buffers have a fixed state and are skipped.
 type BufferStates = HashMap<usize, u32>;
+
+/// Per-pass state tracker for textures transitioned from `COMMON` to SRV/UAV while bound.
+type TextureStates = HashMap<usize, (ComRaw, u32)>;
+
+unsafe fn ensure_texture_state(cl: ComRaw, states: &mut TextureStates, res: ComRaw, wanted: u32) {
+    let key = res as usize;
+    let cur = states.get(&key).map_or(RS_COMMON, |&(_, s)| s);
+    if cur == wanted {
+        return;
+    }
+    let barrier_fn: extern "C" fn(ComRaw, u32, *const D3d12ResourceBarrier) =
+        transmute(vtbl(cl, 26));
+    let b = D3d12ResourceBarrier {
+        ty: 0, // TRANSITION
+        flags: 0,
+        transition: D3d12ResourceTransitionBarrier {
+            p_resource: res,
+            subresource: 0xffff_ffff,
+            state_before: cur,
+            state_after: wanted,
+        },
+    };
+    barrier_fn(cl, 1, &b as *const D3d12ResourceBarrier);
+    states.insert(key, (res, wanted));
+}
+
+unsafe fn restore_textures_to_common(cl: ComRaw, states: &mut TextureStates) {
+    if states.is_empty() {
+        return;
+    }
+    let barrier_fn: extern "C" fn(ComRaw, u32, *const D3d12ResourceBarrier) =
+        transmute(vtbl(cl, 26));
+    let mut barriers = Vec::with_capacity(states.len());
+    for (_, &(res, cur)) in states.iter() {
+        if cur != RS_COMMON {
+            barriers.push(D3d12ResourceBarrier {
+                ty: 0,
+                flags: 0,
+                transition: D3d12ResourceTransitionBarrier {
+                    p_resource: res,
+                    subresource: 0xffff_ffff,
+                    state_before: cur,
+                    state_after: RS_COMMON,
+                },
+            });
+        }
+    }
+    if !barriers.is_empty() {
+        barrier_fn(cl, barriers.len() as u32, barriers.as_ptr());
+    }
+    states.clear();
+}
 
 unsafe fn ensure_buffer_state(cl: ComRaw, states: &mut BufferStates, buf: &HalBuffer, wanted: u32) {
     if buf.inner.cpu_accessible {
@@ -4324,7 +4537,7 @@ impl HalTexture {
                             Some(s) => s,
                             None => {
                                 let mut cur = self.inner.dev.dsv_cursor.lock().unwrap();
-                                let s = *cur % 64;
+                                let s = *cur % DX12_DSV_HEAP_SIZE;
                                 *cur = cur.wrapping_add(1);
                                 s
                             }
@@ -4335,10 +4548,39 @@ impl HalTexture {
                         + (slot as u64) * (self.inner.dev.dsv_inc as u64);
                     let create_dsv: extern "C" fn(ComRaw, ComRaw, *const u8, u64) =
                         transmute(vtbl(self.inner.dev.device.raw(), 21));
+                    let mip0 = desc
+                        .base_mip_level
+                        .min(self.inner.mip_level_count.saturating_sub(1));
+                    let layer0 = desc
+                        .base_array_layer
+                        .min(self.inner.array_layers.saturating_sub(1));
+                    let layers = desc
+                        .array_layer_count
+                        .unwrap_or(self.inner.array_layers - layer0)
+                        .max(1);
+                    let is_array = self.inner.array_layers > 1
+                        || desc.dimension == Some(TextureViewDimension::D2Array);
+                    let (dsv_dim, dsv_u) = if self.inner.sample_count > 1 {
+                        if is_array {
+                            (6u32, [layer0, layers, 0]) // D3D12_DSV_DIMENSION_TEXTURE2DMSARRAY
+                        } else {
+                            (5u32, [0, 0, 0]) // D3D12_DSV_DIMENSION_TEXTURE2DMS
+                        }
+                    } else if is_array {
+                        (4u32, [mip0, layer0, layers]) // D3D12_DSV_DIMENSION_TEXTURE2DARRAY
+                    } else {
+                        (3u32, [mip0, 0, 0]) // D3D12_DSV_DIMENSION_TEXTURE2D
+                    };
+                    let dsv_desc = D3d12DepthStencilViewDesc {
+                        format: to_dxgi_format(fmt),
+                        view_dimension: dsv_dim,
+                        flags: 0,
+                        u: dsv_u,
+                    };
                     create_dsv(
                         self.inner.dev.device.raw(),
                         self.inner.resource.raw(),
-                        ptr::null(),
+                        &dsv_desc as *const D3d12DepthStencilViewDesc as *const u8,
                         dsv_cpu,
                     );
                 } else {
@@ -4348,7 +4590,7 @@ impl HalTexture {
                             Some(s) => s,
                             None => {
                                 let mut cur = self.inner.dev.rtv_cursor.lock().unwrap();
-                                let s = *cur % 256;
+                                let s = *cur % DX12_RTV_HEAP_SIZE;
                                 *cur = cur.wrapping_add(1);
                                 s
                             }
@@ -4386,7 +4628,15 @@ impl HalTexture {
                 }
             }
         }
-        let srv_desc = if fmt != self.inner.format || desc.dimension.is_some() {
+        let needs_explicit_srv = fmt.is_depth_stencil()
+            || self.inner.format.is_depth_stencil()
+            || fmt != self.inner.format
+            || desc.dimension.is_some()
+            || desc.base_mip_level != 0
+            || desc.mip_level_count.is_some()
+            || desc.base_array_layer != 0
+            || desc.array_layer_count.is_some();
+        let srv_desc = if needs_explicit_srv {
             Some(self.srv_desc_for(desc, fmt))
         } else {
             None
@@ -4427,10 +4677,15 @@ impl HalTexture {
         } else {
             TextureViewDimension::D2
         });
+        let plane_slice = if desc.aspect == TextureAspect::StencilOnly && fmt.has_stencil() {
+            1u32
+        } else {
+            0u32
+        };
         let (view_dimension, u): (u32, [u32; 6]) = match dim {
             TextureViewDimension::D1 => (2, [mip0, mips, 0, 0, 0, 0]),
-            TextureViewDimension::D2 => (4, [mip0, mips, 0, 0, 0, 0]),
-            TextureViewDimension::D2Array => (5, [mip0, mips, layer0, layers, 0, 0]),
+            TextureViewDimension::D2 => (4, [mip0, mips, plane_slice, 0, 0, 0]),
+            TextureViewDimension::D2Array => (5, [mip0, mips, layer0, layers, plane_slice, 0]),
             TextureViewDimension::Cube => (9, [mip0, mips, 0, 0, 0, 0]),
             TextureViewDimension::CubeArray => {
                 (10, [mip0, mips, layer0, (layers / 6).max(1), 0, 0])
@@ -4438,7 +4693,7 @@ impl HalTexture {
             TextureViewDimension::D3 => (8, [mip0, mips, 0, 0, 0, 0]),
         };
         D3d12TexSrvDesc {
-            format: to_dxgi_format(fmt),
+            format: to_dxgi_srv_format(fmt, desc.aspect),
             view_dimension,
             shader_4_component_mapping: 5768, // D3D12_DEFAULT_SHADER_4_COMPONENT_MAPPING
             _pad0: 0,
@@ -4606,6 +4861,7 @@ impl HalSurface {
                         height: config.height,
                         mip_level_count: 1,
                         array_layers: 1,
+                        sample_count: 1,
                         usage: TextureUsages::RENDER_ATTACHMENT,
                     }));
                 }

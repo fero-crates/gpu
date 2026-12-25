@@ -5262,3 +5262,578 @@ fn fill(@builtin(global_invocation_id) id: vec3<u32>) {
     // b.dir = ((2, 7, 6) + (1, 2, 3)) * 2 - (0, 0, 1) = (6, 18, 17)
     assert_eq!(got[..2].to_vec(), vec![4321.0f32 + 1886.0, 11.0 + 33.0]);
 }
+
+#[test]
+fn mipmap_chain_generation_rgba8() {
+    // 4x4 image split into 4 quadrants:
+    // top-left: (200, 0, 0, 255), top-right: (0, 200, 0, 255),
+    // bottom-left: (0, 0, 200, 255), bottom-right: (200, 200, 200, 255)
+    let mut img = vec![0u8; 4 * 4 * 4];
+    for y in 0..4usize {
+        for x in 0..4usize {
+            let px = match (x < 2, y < 2) {
+                (true, true) => [200u8, 0, 0, 255],
+                (false, true) => [0, 200, 0, 255],
+                (true, false) => [0, 0, 200, 255],
+                (false, false) => [200, 200, 200, 255],
+            };
+            let off = (y * 4 + x) * 4;
+            img[off..off + 4].copy_from_slice(&px);
+        }
+    }
+
+    let chain = gpu::generate_mip_chain_rgba8(4, 4, &img);
+    assert_eq!(chain, gpu::Texture::generate_mip_chain_rgba8(4, 4, &img));
+    assert_eq!(chain.len(), 3);
+    assert_eq!((chain[0].0, chain[0].1, chain[0].2.len()), (4, 4, 64));
+    assert_eq!((chain[1].0, chain[1].1, chain[1].2.len()), (2, 2, 16));
+    assert_eq!((chain[2].0, chain[2].1, chain[2].2.len()), (1, 1, 4));
+
+    // Level 1 preserves each uniform 2x2 quadrant
+    assert_eq!(&chain[1].2[0..4], &[200, 0, 0, 255]);
+    assert_eq!(&chain[1].2[4..8], &[0, 200, 0, 255]);
+    assert_eq!(&chain[1].2[8..12], &[0, 0, 200, 255]);
+    assert_eq!(&chain[1].2[12..16], &[200, 200, 200, 255]);
+
+    // Level 2 averages all 4 quadrants: (200+0+0+200)/4 = 100 for R, G, B; A = 255
+    assert_eq!(&chain[2].2[0..4], &[100, 100, 100, 255]);
+
+    // Non-square 8x2 -> (8,2), (4,1), (2,1), (1,1)
+    let mut rect = vec![0u8; 8 * 2 * 4];
+    for i in 0..16usize {
+        rect[i * 4] = 80;
+        rect[i * 4 + 1] = 160;
+        rect[i * 4 + 2] = 240;
+        rect[i * 4 + 3] = 255;
+    }
+    let rect_chain = gpu::generate_mip_chain_rgba8(8, 2, &rect);
+    assert_eq!(rect_chain.len(), 4);
+    assert_eq!((rect_chain[0].0, rect_chain[0].1), (8, 2));
+    assert_eq!((rect_chain[1].0, rect_chain[1].1), (4, 1));
+    assert_eq!((rect_chain[2].0, rect_chain[2].1), (2, 1));
+    assert_eq!((rect_chain[3].0, rect_chain[3].1), (1, 1));
+    assert_eq!(&rect_chain[3].2[0..4], &[80, 160, 240, 255]);
+
+    // Edge cases
+    assert_eq!(gpu::generate_mip_chain_rgba8(1, 1, &[10, 20, 30, 40]).len(), 1);
+    assert!(gpu::generate_mip_chain_rgba8(0, 4, &[]).is_empty());
+    assert!(gpu::generate_mip_chain_rgba8(4, 4, &[0u8; 8]).is_empty());
+}
+
+/// Uploads a full RGBA8 mipmap chain via `Queue::write_texture_with_mips`, binds an anisotropic
+/// sampler, and samples mip level 2 (`1x1`) on the GPU to confirm mip upload and sampling.
+#[test]
+fn gpu_write_texture_with_mips_and_anisotropic_sample() {
+    let Some((device, queue)) = try_request_gpu() else {
+        return;
+    };
+
+    let mut img = vec![0u8; 4 * 4 * 4];
+    for y in 0..4usize {
+        for x in 0..4usize {
+            let px = match (x < 2, y < 2) {
+                (true, true) => [200u8, 0, 0, 255],
+                (false, true) => [0, 200, 0, 255],
+                (true, false) => [0, 0, 200, 255],
+                (false, false) => [200, 200, 200, 255],
+            };
+            let off = (y * 4 + x) * 4;
+            img[off..off + 4].copy_from_slice(&px);
+        }
+    }
+
+    let tex = device
+        .create_texture(&TextureDescriptor {
+            label: Some("mip_tex"),
+            size: Extent3d::d2(4, 4),
+            mip_level_count: 3,
+            sample_count: 1,
+            dimension: TextureDimension::D2,
+            format: TextureFormat::Rgba8Unorm,
+            usage: TextureUsages::COPY_DST | TextureUsages::TEXTURE_BINDING,
+        })
+        .unwrap();
+    let uploaded = queue.write_texture_with_mips(&tex, 4, 4, &img).unwrap();
+    assert_eq!(uploaded, 3);
+
+    let tex_view = tex.create_view(&TextureViewDescriptor::default()).unwrap();
+    let sampler = device
+        .create_sampler(&SamplerDescriptor {
+            label: Some("aniso_smp"),
+            address_mode_u: gpu::AddressMode::ClampToEdge,
+            address_mode_v: gpu::AddressMode::ClampToEdge,
+            address_mode_w: gpu::AddressMode::ClampToEdge,
+            mag_filter: gpu::FilterMode::Linear,
+            min_filter: gpu::FilterMode::Linear,
+            mipmap_filter: gpu::FilterMode::Linear,
+            anisotropy_clamp: 8,
+            ..SamplerDescriptor::default()
+        })
+        .unwrap();
+
+    let wgsl = r#"
+@group(0) @binding(0) var mip_tex: texture_2d<f32>;
+@group(0) @binding(1) var mip_smp: sampler;
+
+@vertex
+fn vs(@builtin(vertex_index) vid: u32) -> @builtin(position) vec4<f32> {
+    var pts = array<vec2<f32>, 3>(vec2<f32>(-1.0, -1.0), vec2<f32>(3.0, -1.0), vec2<f32>(-1.0, 3.0));
+    return vec4<f32>(pts[vid], 0.0, 1.0);
+}
+
+@fragment
+fn fs() -> @location(0) vec4<f32> {
+    return textureSampleLevel(mip_tex, mip_smp, vec2<f32>(0.5, 0.5), 2.0);
+}
+"#;
+    let shader = device
+        .create_shader_module(&ShaderModuleDescriptor {
+            label: Some("mip_sample_shader"),
+            source: ShaderSource::Wgsl(wgsl),
+        })
+        .unwrap();
+
+    let bgl = device.create_bind_group_layout(&BindGroupLayoutDescriptor {
+        label: Some("mip_bgl"),
+        entries: &[
+            BindGroupLayoutEntry {
+                binding: 0,
+                visibility: ShaderStages::FRAGMENT,
+                ty: BindingType::Texture {
+                    sample_type: TextureSampleType::Float { filterable: true },
+                    view_dimension: TextureViewDimension::D2,
+                },
+            },
+            BindGroupLayoutEntry {
+                binding: 1,
+                visibility: ShaderStages::FRAGMENT,
+                ty: BindingType::Sampler(SamplerBindingType::Filtering),
+            },
+        ],
+    });
+    let pl = device.create_pipeline_layout(&PipelineLayoutDescriptor {
+        label: Some("mip_pl"),
+        bind_group_layouts: &[&bgl],
+    });
+    let bg = device
+        .create_bind_group(&BindGroupDescriptor {
+            label: Some("mip_bg"),
+            layout: &bgl,
+            entries: &[
+                BindGroupEntry {
+                    binding: 0,
+                    resource: BindingResource::TextureView(&tex_view),
+                },
+                BindGroupEntry {
+                    binding: 1,
+                    resource: BindingResource::Sampler(&sampler),
+                },
+            ],
+        })
+        .unwrap();
+
+    let targets = [ColorTargetState::opaque(TextureFormat::Rgba8Unorm)];
+    let pipe = device
+        .create_render_pipeline(&RenderPipelineDescriptor {
+            label: Some("mip_pipe"),
+            layout: Some(&pl),
+            vertex: VertexState {
+                module: &shader,
+                entry_point: "vs",
+                buffers: &[],
+            },
+            primitive: PrimitiveState::default(),
+            depth_stencil: None,
+            multisample: MultisampleState::default(),
+            fragment: Some(FragmentState {
+                module: &shader,
+                entry_point: "fs",
+                targets: &targets,
+            }),
+        })
+        .unwrap();
+
+    let out_tex = device
+        .create_texture(&TextureDescriptor {
+            label: Some("mip_out"),
+            size: Extent3d::d2(4, 4),
+            mip_level_count: 1,
+            sample_count: 1,
+            dimension: TextureDimension::D2,
+            format: TextureFormat::Rgba8Unorm,
+            usage: TextureUsages::RENDER_ATTACHMENT | TextureUsages::COPY_SRC,
+        })
+        .unwrap();
+    let out_view = out_tex
+        .create_view(&TextureViewDescriptor::default())
+        .unwrap();
+    let rb = device
+        .create_buffer(&BufferDescriptor {
+            label: Some("mip_rb"),
+            size: 4 * 4 * 4,
+            usage: BufferUsages::COPY_DST | BufferUsages::MAP_READ,
+            mapped_at_creation: false,
+        })
+        .unwrap();
+
+    let mut enc = device.create_command_encoder(&CommandEncoderDescriptor::default());
+    {
+        let atts = [RenderPassColorAttachment {
+            view: &out_view,
+            resolve_target: None,
+            load_op: LoadOp::Clear(Color::BLACK),
+            store_op: StoreOp::Store,
+        }];
+        let mut pass = enc.begin_render_pass(&RenderPassDescriptor {
+            label: Some("mip_pass"),
+            color_attachments: &atts,
+            depth_stencil_attachment: None,
+        });
+        pass.set_pipeline(&pipe);
+        pass.set_bind_group(0, &bg);
+        pass.draw(3, 1, 0, 0);
+    }
+    enc.copy_texture_to_buffer(
+        TexelCopyTextureInfo {
+            texture: &out_tex,
+            mip_level: 0,
+            origin: Origin3d::ZERO,
+            aspect: TextureAspect::All,
+        },
+        TexelCopyBufferInfo {
+            buffer: &rb,
+            layout: TexelCopyBufferLayout {
+                offset: 0,
+                bytes_per_row: Some(16),
+                rows_per_image: Some(4),
+            },
+        },
+        Extent3d::d2(4, 4),
+    );
+    queue.submit(vec![enc.finish()]).unwrap();
+
+    let px = rb.read_blocking(&device, 0, 64).unwrap();
+    // Mip level 2 (1x1) is the average of the 4 quadrants: ~(100, 100, 100, 255)
+    assert!((px[0] as i32 - 100).abs() <= 2, "expected R~100, got {}", px[0]);
+    assert!((px[1] as i32 - 100).abs() <= 2, "expected G~100, got {}", px[1]);
+    assert!((px[2] as i32 - 100).abs() <= 2, "expected B~100, got {}", px[2]);
+    assert_eq!(px[3], 255);
+}
+
+/// Renders a triangle into a `Depth32Float` texture created with
+/// `RENDER_ATTACHMENT | TEXTURE_BINDING` (depth-only shadow map pass), then samples that
+/// depth texture in a second pass via both `textureSampleCompare` (`texture_depth_2d`) and
+/// raw float sampling (`texture_2d<f32>`).
+#[test]
+fn gpu_depth32float_shadow_map_render_and_sample() {
+    let Some((device, queue)) = try_request_gpu() else {
+        return;
+    };
+
+    let w = 64u32;
+    let h = 64u32;
+
+    let shadow_tex = device
+        .create_texture(&TextureDescriptor {
+            label: Some("shadow_map"),
+            size: Extent3d::d2(w, h),
+            mip_level_count: 1,
+            sample_count: 1,
+            dimension: TextureDimension::D2,
+            format: TextureFormat::Depth32Float,
+            usage: TextureUsages::RENDER_ATTACHMENT | TextureUsages::TEXTURE_BINDING,
+        })
+        .unwrap();
+    let shadow_view = shadow_tex
+        .create_view(&TextureViewDescriptor::default())
+        .unwrap();
+
+    // Pass 1: depth-only shadow caster triangle covering center at z = 0.25
+    let shadow_wgsl = r#"
+@vertex
+fn vs_shadow(@builtin(vertex_index) vid: u32) -> @builtin(position) vec4<f32> {
+    var pts = array<vec2<f32>, 3>(
+        vec2<f32>(0.0, 0.6),
+        vec2<f32>(-0.6, -0.6),
+        vec2<f32>(0.6, -0.6)
+    );
+    return vec4<f32>(pts[vid], 0.25, 1.0);
+}
+"#;
+    let shadow_shader = device
+        .create_shader_module(&ShaderModuleDescriptor {
+            label: Some("shadow_caster"),
+            source: ShaderSource::Wgsl(shadow_wgsl),
+        })
+        .unwrap();
+    let shadow_pipe = device
+        .create_render_pipeline(&RenderPipelineDescriptor {
+            label: Some("shadow_pipe"),
+            layout: None,
+            vertex: VertexState {
+                module: &shadow_shader,
+                entry_point: "vs_shadow",
+                buffers: &[],
+            },
+            primitive: PrimitiveState::default(),
+            depth_stencil: Some(DepthStencilState {
+                format: TextureFormat::Depth32Float,
+                depth_write_enabled: true,
+                depth_compare: CompareFunction::Less,
+                stencil: StencilState::default(),
+            }),
+            multisample: MultisampleState::default(),
+            fragment: None,
+        })
+        .unwrap();
+
+    // Pass 2: sample the shadow map using both comparison sampling and raw depth sampling
+    let sample_wgsl = r#"
+@group(0) @binding(0) var shadow_depth: texture_depth_2d;
+@group(0) @binding(1) var shadow_cmp: sampler_comparison;
+@group(0) @binding(2) var shadow_raw: texture_2d<f32>;
+@group(0) @binding(3) var raw_smp: sampler;
+
+struct VOut {
+    @builtin(position) pos: vec4<f32>,
+    @location(0) uv: vec2<f32>,
+};
+
+@vertex
+fn vs_quad(@builtin(vertex_index) vid: u32) -> VOut {
+    var pts = array<vec2<f32>, 3>(
+        vec2<f32>(-1.0, -1.0),
+        vec2<f32>(3.0, -1.0),
+        vec2<f32>(-1.0, 3.0)
+    );
+    var uvs = array<vec2<f32>, 3>(
+        vec2<f32>(0.0, 1.0),
+        vec2<f32>(2.0, 1.0),
+        vec2<f32>(0.0, -1.0)
+    );
+    var out: VOut;
+    out.pos = vec4<f32>(pts[vid], 0.0, 1.0);
+    out.uv = uvs[vid];
+    return out;
+}
+
+@fragment
+fn fs_quad(in: VOut) -> @location(0) vec4<f32> {
+    let lit = textureSampleCompare(shadow_depth, shadow_cmp, in.uv, 0.5);
+    let raw_d = textureSample(shadow_raw, raw_smp, in.uv).x;
+    return vec4<f32>(lit, raw_d, 0.0, 1.0);
+}
+"#;
+    let sample_shader = device
+        .create_shader_module(&ShaderModuleDescriptor {
+            label: Some("shadow_sample"),
+            source: ShaderSource::Wgsl(sample_wgsl),
+        })
+        .unwrap();
+
+    let cmp_sampler = device
+        .create_sampler(&SamplerDescriptor {
+            label: Some("shadow_cmp_smp"),
+            address_mode_u: gpu::AddressMode::ClampToEdge,
+            address_mode_v: gpu::AddressMode::ClampToEdge,
+            mag_filter: gpu::FilterMode::Linear,
+            min_filter: gpu::FilterMode::Linear,
+            compare: Some(CompareFunction::LessEqual),
+            ..SamplerDescriptor::default()
+        })
+        .unwrap();
+    let raw_sampler = device
+        .create_sampler(&SamplerDescriptor {
+            label: Some("shadow_raw_smp"),
+            address_mode_u: gpu::AddressMode::ClampToEdge,
+            address_mode_v: gpu::AddressMode::ClampToEdge,
+            mag_filter: gpu::FilterMode::Nearest,
+            min_filter: gpu::FilterMode::Nearest,
+            ..SamplerDescriptor::default()
+        })
+        .unwrap();
+
+    let bgl = device.create_bind_group_layout(&BindGroupLayoutDescriptor {
+        label: Some("shadow_bgl"),
+        entries: &[
+            BindGroupLayoutEntry {
+                binding: 0,
+                visibility: ShaderStages::FRAGMENT,
+                ty: BindingType::Texture {
+                    sample_type: TextureSampleType::Depth,
+                    view_dimension: TextureViewDimension::D2,
+                },
+            },
+            BindGroupLayoutEntry {
+                binding: 1,
+                visibility: ShaderStages::FRAGMENT,
+                ty: BindingType::Sampler(SamplerBindingType::Comparison),
+            },
+            BindGroupLayoutEntry {
+                binding: 2,
+                visibility: ShaderStages::FRAGMENT,
+                ty: BindingType::Texture {
+                    sample_type: TextureSampleType::Float { filterable: false },
+                    view_dimension: TextureViewDimension::D2,
+                },
+            },
+            BindGroupLayoutEntry {
+                binding: 3,
+                visibility: ShaderStages::FRAGMENT,
+                ty: BindingType::Sampler(SamplerBindingType::NonFiltering),
+            },
+        ],
+    });
+    let pl = device.create_pipeline_layout(&PipelineLayoutDescriptor {
+        label: Some("shadow_pl"),
+        bind_group_layouts: &[&bgl],
+    });
+    let bg = device
+        .create_bind_group(&BindGroupDescriptor {
+            label: Some("shadow_bg"),
+            layout: &bgl,
+            entries: &[
+                BindGroupEntry {
+                    binding: 0,
+                    resource: BindingResource::TextureView(&shadow_view),
+                },
+                BindGroupEntry {
+                    binding: 1,
+                    resource: BindingResource::Sampler(&cmp_sampler),
+                },
+                BindGroupEntry {
+                    binding: 2,
+                    resource: BindingResource::TextureView(&shadow_view),
+                },
+                BindGroupEntry {
+                    binding: 3,
+                    resource: BindingResource::Sampler(&raw_sampler),
+                },
+            ],
+        })
+        .unwrap();
+
+    let targets = [ColorTargetState::opaque(TextureFormat::Rgba8Unorm)];
+    let sample_pipe = device
+        .create_render_pipeline(&RenderPipelineDescriptor {
+            label: Some("shadow_sample_pipe"),
+            layout: Some(&pl),
+            vertex: VertexState {
+                module: &sample_shader,
+                entry_point: "vs_quad",
+                buffers: &[],
+            },
+            primitive: PrimitiveState::default(),
+            depth_stencil: None,
+            multisample: MultisampleState::default(),
+            fragment: Some(FragmentState {
+                module: &sample_shader,
+                entry_point: "fs_quad",
+                targets: &targets,
+            }),
+        })
+        .unwrap();
+
+    let color_tex = device
+        .create_texture(&TextureDescriptor {
+            label: Some("shadow_out"),
+            size: Extent3d::d2(w, h),
+            mip_level_count: 1,
+            sample_count: 1,
+            dimension: TextureDimension::D2,
+            format: TextureFormat::Rgba8Unorm,
+            usage: TextureUsages::RENDER_ATTACHMENT | TextureUsages::COPY_SRC,
+        })
+        .unwrap();
+    let color_view = color_tex
+        .create_view(&TextureViewDescriptor::default())
+        .unwrap();
+    let rb = device
+        .create_buffer(&BufferDescriptor {
+            label: Some("shadow_rb"),
+            size: (w * h * 4) as u64,
+            usage: BufferUsages::COPY_DST | BufferUsages::MAP_READ,
+            mapped_at_creation: false,
+        })
+        .unwrap();
+
+    let mut enc = device.create_command_encoder(&CommandEncoderDescriptor::default());
+    // Pass 1: render depth shadow map
+    {
+        let mut pass = enc.begin_render_pass(&RenderPassDescriptor {
+            label: Some("shadow_pass"),
+            color_attachments: &[],
+            depth_stencil_attachment: Some(RenderPassDepthStencilAttachment {
+                view: &shadow_view,
+                depth_load_op: Some(LoadOp::Clear(1.0)),
+                depth_store_op: Some(StoreOp::Store),
+                stencil_load_op: None,
+                stencil_store_op: None,
+            }),
+        });
+        pass.set_pipeline(&shadow_pipe);
+        pass.draw(3, 1, 0, 0);
+    }
+    // Pass 2: sample depth shadow map into color target
+    {
+        let atts = [RenderPassColorAttachment {
+            view: &color_view,
+            resolve_target: None,
+            load_op: LoadOp::Clear(Color::BLACK),
+            store_op: StoreOp::Store,
+        }];
+        let mut pass = enc.begin_render_pass(&RenderPassDescriptor {
+            label: Some("sample_pass"),
+            color_attachments: &atts,
+            depth_stencil_attachment: None,
+        });
+        pass.set_pipeline(&sample_pipe);
+        pass.set_bind_group(0, &bg);
+        pass.draw(3, 1, 0, 0);
+    }
+    enc.copy_texture_to_buffer(
+        TexelCopyTextureInfo {
+            texture: &color_tex,
+            mip_level: 0,
+            origin: Origin3d::ZERO,
+            aspect: TextureAspect::All,
+        },
+        TexelCopyBufferInfo {
+            buffer: &rb,
+            layout: TexelCopyBufferLayout {
+                offset: 0,
+                bytes_per_row: Some(w * 4),
+                rows_per_image: Some(h),
+            },
+        },
+        Extent3d::d2(w, h),
+    );
+    queue.submit(vec![enc.finish()]).unwrap();
+
+    let px = rb.read_blocking(&device, 0, (w * h * 4) as u64).unwrap();
+    // Center pixel (32, 32): inside triangle (depth = 0.25 < ref 0.5 => shadowed R=0, raw G~=64)
+    let center = ((32 * w + 32) * 4) as usize;
+    assert!(
+        px[center] <= 5,
+        "center pixel must be shadowed (R~0), got rgba={:?}",
+        &px[center..center + 4]
+    );
+    assert!(
+        (px[center + 1] as i32 - 64).abs() <= 4,
+        "center pixel raw depth must be ~0.25 (G~64), got rgba={:?}",
+        &px[center..center + 4]
+    );
+    // Corner pixel (2, 2): outside triangle (cleared depth = 1.0 >= ref 0.5 => lit R=255, raw
+    // G=255)
+    let corner = ((2 * w + 2) * 4) as usize;
+    assert!(
+        px[corner] >= 250,
+        "corner pixel must be lit (R~255), got rgba={:?}",
+        &px[corner..corner + 4]
+    );
+    assert!(
+        px[corner + 1] >= 250,
+        "corner pixel raw depth must be 1.0 (G~255), got rgba={:?}",
+        &px[corner..corner + 4]
+    );
+}

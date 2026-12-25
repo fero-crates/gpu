@@ -386,6 +386,72 @@ impl Queue {
         )
     }
 
+    /// Generates a box-filtered RGBA8 mipmap chain from `(width, height, rgba)` via
+    /// [`Texture::generate_mip_chain_rgba8`] and uploads every mip level up to
+    /// `texture.mip_level_count()`.
+    ///
+    /// Returns the number of mip levels uploaded.
+    pub fn write_texture_with_mips(
+        &self,
+        texture: &Texture,
+        width: u32,
+        height: u32,
+        rgba: &[u8],
+    ) -> GpuResult<u32> {
+        if !texture.usage.contains(TextureUsages::COPY_DST) {
+            return Err(GpuError::Validation(
+                "write_texture_with_mips requires TextureUsages::COPY_DST".to_string(),
+            ));
+        }
+        if !matches!(
+            texture.format,
+            TextureFormat::Rgba8Unorm
+                | TextureFormat::Rgba8UnormSrgb
+                | TextureFormat::Bgra8Unorm
+                | TextureFormat::Bgra8UnormSrgb
+        ) {
+            return Err(GpuError::Validation(
+                "write_texture_with_mips requires an 8-bit 4-channel RGBA/BGRA texture format"
+                    .to_string(),
+            ));
+        }
+        if width == 0 || height == 0 || width > texture.size.width || height > texture.size.height {
+            return Err(GpuError::Validation(
+                "write_texture_with_mips dimensions must be non-zero and fit within the texture"
+                    .to_string(),
+            ));
+        }
+        let expected = (width as usize)
+            .saturating_mul(height as usize)
+            .saturating_mul(4);
+        if rgba.len() < expected {
+            return Err(GpuError::Validation(
+                "write_texture_with_mips input buffer is smaller than width * height * 4"
+                    .to_string(),
+            ));
+        }
+        let mips = Texture::generate_mip_chain_rgba8(width, height, &rgba[..expected]);
+        let count = (texture.mip_level_count.max(1) as usize).min(mips.len());
+        for (level, &(mw, mh, ref data)) in mips.iter().take(count).enumerate() {
+            self.write_texture(
+                TexelCopyTextureInfo {
+                    texture,
+                    mip_level: level as u32,
+                    origin: Origin3d::ZERO,
+                    aspect: TextureAspect::All,
+                },
+                data,
+                TexelCopyBufferLayout {
+                    offset: 0,
+                    bytes_per_row: Some(mw * 4),
+                    rows_per_image: Some(mh),
+                },
+                Extent3d::d2(mw, mh),
+            )?;
+        }
+        Ok(count as u32)
+    }
+
     /// Submits one or more finished [`CommandBuffer`]s to the GPU for execution.
     pub fn submit(&self, command_buffers: Vec<CommandBuffer>) -> GpuResult<()> {
         let mut batches = Vec::with_capacity(command_buffers.len());
@@ -734,6 +800,82 @@ impl Texture {
     pub fn create_view(&self, desc: &TextureViewDescriptor) -> GpuResult<TextureView> {
         let inner = self.inner.create_view(desc)?;
         Ok(TextureView { inner })
+    }
+
+    /// Generates a full box-filtered RGBA8 mipmap chain starting at `(width, height)` down to
+    /// `1x1`.
+    ///
+    /// Each element in the returned vector is `(mip_width, mip_height, rgba_bytes)` where level
+    /// `0` is a copy of the base image and each subsequent level halves each dimension (clamped
+    /// to at least `1`) by averaging the corresponding `2x2` texel block with round-to-nearest.
+    ///
+    /// Returns an empty `Vec` if `width == 0`, `height == 0`, or `rgba.len() < width * height * 4`.
+    ///
+    /// # Examples
+    ///
+    /// ```
+    /// use gpu::Texture;
+    ///
+    /// let rgba = vec![255u8; 4 * 4 * 4];
+    /// let mips = Texture::generate_mip_chain_rgba8(4, 4, &rgba);
+    /// assert_eq!(mips.len(), 3);
+    /// assert_eq!((mips[0].0, mips[0].1), (4, 4));
+    /// assert_eq!((mips[1].0, mips[1].1), (2, 2));
+    /// assert_eq!((mips[2].0, mips[2].1), (1, 1));
+    /// ```
+    pub fn generate_mip_chain_rgba8(
+        width: u32,
+        height: u32,
+        rgba: &[u8],
+    ) -> Vec<(u32, u32, Vec<u8>)> {
+        let expected = (width as usize)
+            .saturating_mul(height as usize)
+            .saturating_mul(4);
+        if width == 0 || height == 0 || rgba.len() < expected {
+            return Vec::new();
+        }
+
+        let mut chain: Vec<(u32, u32, Vec<u8>)> = Vec::new();
+        let mut cur_w = width;
+        let mut cur_h = height;
+        chain.push((cur_w, cur_h, rgba[..expected].to_vec()));
+
+        while cur_w > 1 || cur_h > 1 {
+            let next_w = (cur_w / 2).max(1);
+            let next_h = (cur_h / 2).max(1);
+            let mut next = vec![0u8; (next_w as usize) * (next_h as usize) * 4];
+            {
+                let prev = &chain[chain.len() - 1].2;
+                let cw = cur_w as usize;
+                let ch = cur_h as usize;
+                let nw = next_w as usize;
+                let nh = next_h as usize;
+                for y in 0..nh {
+                    let sy0 = (y * 2).min(ch - 1);
+                    let sy1 = (y * 2 + 1).min(ch - 1);
+                    let row0 = sy0 * cw * 4;
+                    let row1 = sy1 * cw * 4;
+                    let dst_row = y * nw * 4;
+                    for x in 0..nw {
+                        let sx0 = (x * 2).min(cw - 1) * 4;
+                        let sx1 = (x * 2 + 1).min(cw - 1) * 4;
+                        let dst = dst_row + x * 4;
+                        for c in 0..4 {
+                            let sum = prev[row0 + sx0 + c] as u32
+                                + prev[row0 + sx1 + c] as u32
+                                + prev[row1 + sx0 + c] as u32
+                                + prev[row1 + sx1 + c] as u32;
+                            next[dst + c] = ((sum + 2) / 4) as u8;
+                        }
+                    }
+                }
+            }
+            chain.push((next_w, next_h, next));
+            cur_w = next_w;
+            cur_h = next_h;
+        }
+
+        chain
     }
 }
 
@@ -1410,4 +1552,21 @@ impl SurfaceTexture {
     pub fn present(self) -> GpuResult<()> {
         self.inner.present()
     }
+}
+
+// ---------------------------------------------------------------------------
+// Texture Mipmap Utilities
+// ---------------------------------------------------------------------------
+
+/// Generates a full box-filtered RGBA8 mipmap chain starting at `(width, height)` down to
+/// `1x1`.
+///
+/// Alias for [`Texture::generate_mip_chain_rgba8`]. Each element in the returned vector is
+/// `(mip_width, mip_height, rgba_bytes)` where level `0` is a copy of the base image and each
+/// subsequent level halves each dimension (clamped to at least `1`) by averaging the
+/// corresponding `2x2` texel block with round-to-nearest.
+///
+/// Returns an empty `Vec` if `width == 0`, `height == 0`, or `rgba.len() < width * height * 4`.
+pub fn generate_mip_chain_rgba8(width: u32, height: u32, rgba: &[u8]) -> Vec<(u32, u32, Vec<u8>)> {
+    Texture::generate_mip_chain_rgba8(width, height, rgba)
 }
