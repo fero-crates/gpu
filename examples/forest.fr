@@ -497,7 +497,7 @@ fn leaf_point(inst: u32, vid: u32) -> LeafPoint {
     let tx = t0 * cos(ang) + cross(n0, t0) * sin(ang);
     let ty = cross(n0, tx);
 
-    let corners = array<vec2<f32>, 6>(
+    var corners = array<vec2<f32>, 6>(
         vec2<f32>(-1.0, -1.0), vec2<f32>(1.0, -1.0), vec2<f32>(1.0, 1.0),
         vec2<f32>(-1.0, -1.0), vec2<f32>(1.0, 1.0), vec2<f32>(-1.0, 1.0));
     let cuv = corners[vid % 6u];
@@ -1102,7 +1102,7 @@ struct ScreenOut {
 
 @vertex
 fn vs_screen(@builtin(vertex_index) vid: u32) -> ScreenOut {
-    let pts = array<vec2<f32>, 3>(vec2<f32>(-1.0, -1.0), vec2<f32>(3.0, -1.0), vec2<f32>(-1.0, 3.0));
+    var pts = array<vec2<f32>, 3>(vec2<f32>(-1.0, -1.0), vec2<f32>(3.0, -1.0), vec2<f32>(-1.0, 3.0));
     let p = pts[vid];
     var o: ScreenOut;
     o.clip = vec4<f32>(p, 1.0, 1.0);

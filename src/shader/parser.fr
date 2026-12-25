@@ -1,10 +1,18 @@
 //! Recursive-descent WGSL parser and AST for vertex, fragment, and compute shaders.
 
+#[cfg(any(not(target_arch = "wasm32"), test))]
+fn maybe_clear_workgroup_memory(module: &mut Module) {
+    crate::shader::zero::clear_workgroup_memory(module);
+}
+
+#[cfg(all(target_arch = "wasm32", not(test)))]
+fn maybe_clear_workgroup_memory(_module: &mut Module) {}
+
 use crate::{
     error::{GpuError, GpuResult},
     shader::{
         lexer::{Token, TokenKind, tokenize},
-        zero::clear_workgroup_memory,
+        validate::validate_module,
     },
 };
 
@@ -199,7 +207,8 @@ pub(crate) fn parse_wgsl_for(src: &str, reserved: &[&str]) -> GpuResult<Module> 
     }
     let mut p = Parser { tokens, pos: 0 };
     let mut module = p.parse_module()?;
-    clear_workgroup_memory(&mut module);
+    validate_module(&module)?;
+    maybe_clear_workgroup_memory(&mut module);
     Ok(module)
 }
 

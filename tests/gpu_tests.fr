@@ -1466,7 +1466,7 @@ fn metal_indirect_draw_dynamic_offset_and_msaa_resolve() {
 
 @vertex
 fn vs_main(@builtin(vertex_index) vid: u32) -> @builtin(position) vec4<f32> {
-    let positions = array<vec2<f32>, 3>(
+    var positions = array<vec2<f32>, 3>(
         vec2<f32>(-1.0, -1.0),
         vec2<f32>(3.0, -1.0),
         vec2<f32>(-1.0, 3.0)
@@ -2197,7 +2197,7 @@ fn double_vals(@builtin(global_invocation_id) gid: vec3<u32>) {{
     let r_wgsl = r#"
 @vertex
 fn vs_tri(@builtin(vertex_index) vid: u32) -> @builtin(position) vec4<f32> {
-    let pos = array<vec2<f32>, 3>(
+    var pos = array<vec2<f32>, 3>(
         vec2<f32>(-1.0, -1.0),
         vec2<f32>(3.0, -1.0),
         vec2<f32>(-1.0, 3.0)
@@ -2409,7 +2409,7 @@ fn metal_compressed_astc_and_bc7_texture_sampling() {
 
 @vertex
 fn vs_main(@builtin(vertex_index) vid: u32) -> @builtin(position) vec4<f32> {
-    let pos = array<vec2<f32>, 3>(
+    var pos = array<vec2<f32>, 3>(
         vec2<f32>(-1.0, -1.0),
         vec2<f32>(3.0, -1.0),
         vec2<f32>(-1.0, 3.0)
@@ -2560,7 +2560,7 @@ fn gpu_query_set_occlusion_and_timestamp() {
     let wgsl = r#"
 @vertex
 fn vs_main(@builtin(vertex_index) vid: u32) -> @builtin(position) vec4<f32> {
-    let pos = array<vec2<f32>, 3>(
+    var pos = array<vec2<f32>, 3>(
         vec2<f32>(-1.0, -1.0),
         vec2<f32>(3.0, -1.0),
         vec2<f32>(-1.0, 3.0)
@@ -2969,7 +2969,7 @@ fn metal_bindless_texture_array_sampling() {
 
 @vertex
 fn vs_main(@builtin(vertex_index) vid: u32) -> @builtin(position) vec4<f32> {
-    let pos = array<vec2<f32>, 3>(
+    var pos = array<vec2<f32>, 3>(
         vec2<f32>(-1.0, -1.0),
         vec2<f32>(3.0, -1.0),
         vec2<f32>(-1.0, 3.0)
@@ -3376,12 +3376,12 @@ struct VsOut {
 
 @vertex
 fn vs_main(@builtin(vertex_index) vid: u32) -> VsOut {
-    let pos = array<vec2<f32>, 3>(
+    var pos = array<vec2<f32>, 3>(
         vec2<f32>(-1.0, -1.0),
         vec2<f32>(3.0, -1.0),
         vec2<f32>(-1.0, 3.0)
     );
-    let uvs = array<vec2<f32>, 3>(
+    var uvs = array<vec2<f32>, 3>(
         vec2<f32>(0.0, 1.0),
         vec2<f32>(2.0, 1.0),
         vec2<f32>(0.0, -1.0)
@@ -4059,7 +4059,7 @@ struct VsOut {
 
 @vertex
 fn vs_main(@builtin(vertex_index) vid: u32) -> VsOut {
-    let pos = array<vec2<f32>, 3>(
+    var pos = array<vec2<f32>, 3>(
         vec2<f32>(-1.0, -1.0),
         vec2<f32>(3.0, -1.0),
         vec2<f32>(-1.0, 3.0)
@@ -4297,7 +4297,7 @@ fn cs(@builtin(global_invocation_id) gid: vec3<u32>, @builtin(local_invocation_i
 
 @vertex
 fn vs(@builtin(vertex_index) vid: u32) -> @builtin(position) vec4<f32> {
-    let pts = array<vec2<f32>, 3>(vec2<f32>(-1.0, -1.0), vec2<f32>(3.0, -1.0), vec2<f32>(-1.0, 3.0));
+    var pts = array<vec2<f32>, 3>(vec2<f32>(-1.0, -1.0), vec2<f32>(3.0, -1.0), vec2<f32>(-1.0, 3.0));
     return vec4<f32>(pts[vid], 0.0, 1.0);
 }
 
@@ -4701,13 +4701,13 @@ struct Out {
 @vertex
 fn vs_tri(@builtin(vertex_index) vid: u32) -> @builtin(position) vec4<f32> {
     // lower-left half of the target, split by the diagonal
-    let pts = array<vec2<f32>, 3>(vec2<f32>(-1.0, -1.0), vec2<f32>(1.0, -1.0), vec2<f32>(-1.0, 1.0));
+    var pts = array<vec2<f32>, 3>(vec2<f32>(-1.0, -1.0), vec2<f32>(1.0, -1.0), vec2<f32>(-1.0, 1.0));
     return vec4<f32>(pts[vid], 0.0, 1.0);
 }
 
 @vertex
 fn vs_full(@builtin(vertex_index) vid: u32) -> @builtin(position) vec4<f32> {
-    let pts = array<vec2<f32>, 3>(vec2<f32>(-1.0, -1.0), vec2<f32>(3.0, -1.0), vec2<f32>(-1.0, 3.0));
+    var pts = array<vec2<f32>, 3>(vec2<f32>(-1.0, -1.0), vec2<f32>(3.0, -1.0), vec2<f32>(-1.0, 3.0));
     return vec4<f32>(pts[vid], 0.0, 1.0);
 }
 

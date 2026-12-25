@@ -19,30 +19,34 @@ pub(crate) use noop::{
 
 #[cfg(all(target_os = "windows", feature = "dx12"))]
 mod dx12;
-#[cfg(all(target_os = "windows", not(feature = "dx12")))]
-mod dx12 {
-    pub(crate) use crate::hal::noop::*;
-}
 
 #[cfg(all(
     any(target_os = "linux", target_os = "windows", target_os = "android"),
     feature = "vulkan"
 ))]
 mod vulkan;
-#[cfg(all(target_os = "windows", not(feature = "vulkan")))]
-mod vulkan {
-    pub(crate) use crate::hal::noop::*;
-}
 
-#[cfg(target_os = "windows")]
+#[cfg(all(target_os = "windows", feature = "dx12", feature = "vulkan"))]
 mod windows;
 
 use std::sync::Arc;
 
+#[cfg(all(target_os = "windows", feature = "dx12", not(feature = "vulkan")))]
+pub(crate) use dx12::{
+    HalAdapter, HalBlas, HalBuffer, HalComputePipeline, HalDevice, HalInstance, HalQuerySet,
+    HalRenderPipeline, HalSampler, HalShaderModule, HalSurface, HalSurfaceTexture, HalTexture,
+    HalTextureView, HalTlas,
+};
 #[cfg(all(
     any(target_os = "linux", target_os = "android"),
     not(feature = "vulkan")
 ))]
+pub(crate) use noop::{
+    HalAdapter, HalBlas, HalBuffer, HalComputePipeline, HalDevice, HalInstance, HalQuerySet,
+    HalRenderPipeline, HalSampler, HalShaderModule, HalSurface, HalSurfaceTexture, HalTexture,
+    HalTextureView, HalTlas,
+};
+#[cfg(all(target_os = "windows", not(feature = "dx12"), not(feature = "vulkan")))]
 pub(crate) use noop::{
     HalAdapter, HalBlas, HalBuffer, HalComputePipeline, HalDevice, HalInstance, HalQuerySet,
     HalRenderPipeline, HalSampler, HalShaderModule, HalSurface, HalSurfaceTexture, HalTexture,
@@ -54,7 +58,13 @@ pub(crate) use vulkan::{
     HalRenderPipeline, HalSampler, HalShaderModule, HalSurface, HalSurfaceTexture, HalTexture,
     HalTextureView, HalTlas,
 };
-#[cfg(target_os = "windows")]
+#[cfg(all(target_os = "windows", feature = "vulkan", not(feature = "dx12")))]
+pub(crate) use vulkan::{
+    HalAdapter, HalBlas, HalBuffer, HalComputePipeline, HalDevice, HalInstance, HalQuerySet,
+    HalRenderPipeline, HalSampler, HalShaderModule, HalSurface, HalSurfaceTexture, HalTexture,
+    HalTextureView, HalTlas,
+};
+#[cfg(all(target_os = "windows", feature = "dx12", feature = "vulkan"))]
 pub(crate) use windows::{
     HalAdapter, HalBlas, HalBuffer, HalComputePipeline, HalDevice, HalInstance, HalQuerySet,
     HalRenderPipeline, HalSampler, HalShaderModule, HalSurface, HalSurfaceTexture, HalTexture,
@@ -62,15 +72,38 @@ pub(crate) use windows::{
 };
 
 #[cfg(all(target_arch = "wasm32", feature = "webgpu"))]
-mod web;
-#[cfg(all(target_arch = "wasm32", not(feature = "webgpu")))]
+mod webgpu;
+
+#[cfg(all(target_arch = "wasm32", feature = "webgl"))]
+mod webgl;
+
+#[cfg(all(target_arch = "wasm32", feature = "webgpu", feature = "webgl"))]
+mod wasm;
+
+#[cfg(all(
+    target_arch = "wasm32",
+    not(feature = "webgpu"),
+    not(feature = "webgl")
+))]
 pub(crate) use noop::{
     HalAdapter, HalBlas, HalBuffer, HalComputePipeline, HalDevice, HalInstance, HalQuerySet,
     HalRenderPipeline, HalSampler, HalShaderModule, HalSurface, HalSurfaceTexture, HalTexture,
     HalTextureView, HalTlas,
 };
-#[cfg(all(target_arch = "wasm32", feature = "webgpu"))]
-pub(crate) use web::{
+#[cfg(all(target_arch = "wasm32", feature = "webgpu", feature = "webgl"))]
+pub(crate) use wasm::{
+    HalAdapter, HalBlas, HalBuffer, HalComputePipeline, HalDevice, HalInstance, HalQuerySet,
+    HalRenderPipeline, HalSampler, HalShaderModule, HalSurface, HalSurfaceTexture, HalTexture,
+    HalTextureView, HalTlas,
+};
+#[cfg(all(target_arch = "wasm32", feature = "webgl", not(feature = "webgpu")))]
+pub(crate) use webgl::{
+    HalAdapter, HalBlas, HalBuffer, HalComputePipeline, HalDevice, HalInstance, HalQuerySet,
+    HalRenderPipeline, HalSampler, HalShaderModule, HalSurface, HalSurfaceTexture, HalTexture,
+    HalTextureView, HalTlas,
+};
+#[cfg(all(target_arch = "wasm32", feature = "webgpu", not(feature = "webgl")))]
+pub(crate) use webgpu::{
     HalAdapter, HalBlas, HalBuffer, HalComputePipeline, HalDevice, HalInstance, HalQuerySet,
     HalRenderPipeline, HalSampler, HalShaderModule, HalSurface, HalSurfaceTexture, HalTexture,
     HalTextureView, HalTlas,

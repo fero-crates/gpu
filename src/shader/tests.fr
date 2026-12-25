@@ -594,7 +594,7 @@ fn cs(@builtin(global_invocation_id) gid: vec3<u32>, @builtin(local_invocation_i
 
 @vertex
 fn vs(@builtin(vertex_index) vid: u32) -> @builtin(position) vec4<f32> {
-    let pts = array<vec2<f32>, 3>(vec2<f32>(-1.0, -1.0), vec2<f32>(3.0, -1.0), vec2<f32>(-1.0, 3.0));
+    var pts = array<vec2<f32>, 3>(vec2<f32>(-1.0, -1.0), vec2<f32>(3.0, -1.0), vec2<f32>(-1.0, 3.0));
     return vec4<f32>(pts[vid], 0.0, 1.0);
 }
 
@@ -923,4 +923,310 @@ fn main() {
     ] {
         assert!(msl.contains(needle), "{needle}\n{msl}");
     }
+}
+
+/// W3C WGSL 1.0 / WebGPU CTS (`src/webgpu/shader/validation/`) conformance checks.
+#[test]
+fn wgsl_1_0_cts_validation_suite() {
+    // --- Negative CTS cases (MUST fail validation) ---
+    let invalid_cases: [(&str, &str); 18] = [
+        (
+            "expr/dynamic_index_let_array",
+            r#"
+@vertex
+fn vs(@builtin(vertex_index) vid: u32) -> @builtin(position) vec4<f32> {
+    let corners = array<vec2<f32>, 3>(vec2<f32>(0.0, 0.0), vec2<f32>(1.0, 0.0), vec2<f32>(0.0, 1.0));
+    return vec4<f32>(corners[vid], 0.0, 1.0);
+}
+"#,
+        ),
+        (
+            "expr/dynamic_index_const_array",
+            r#"
+const PTS: array<vec2<f32>, 3> = array<vec2<f32>, 3>(vec2<f32>(0.0, 0.0), vec2<f32>(1.0, 0.0), vec2<f32>(0.0, 1.0));
+@vertex
+fn vs(@builtin(vertex_index) vid: u32) -> @builtin(position) vec4<f32> {
+    return vec4<f32>(PTS[vid], 0.0, 1.0);
+}
+"#,
+        ),
+        (
+            "expr/const_index_out_of_bounds",
+            r#"
+@vertex
+fn vs() -> @builtin(position) vec4<f32> {
+    var a = array<f32, 2>(1.0, 2.0);
+    return vec4<f32>(a[2], 0.0, 0.0, 1.0);
+}
+"#,
+        ),
+        (
+            "decl/assign_to_let",
+            r#"
+@compute @workgroup_size(1)
+fn main() {
+    let x = 1.0;
+    x = 2.0;
+}
+"#,
+        ),
+        (
+            "decl/assign_to_uniform",
+            r#"
+@group(0) @binding(0) var<uniform> u: vec4<f32>;
+@compute @workgroup_size(1)
+fn main() {
+    u = vec4<f32>(1.0);
+}
+"#,
+        ),
+        (
+            "decl/assign_to_readonly_storage",
+            r#"
+@group(0) @binding(0) var<storage, read> src: array<f32>;
+@compute @workgroup_size(1)
+fn main() {
+    src[0] = 1.0;
+}
+"#,
+        ),
+        (
+            "decl/duplicate_group_binding",
+            r#"
+@group(0) @binding(0) var<uniform> a: vec4<f32>;
+@group(0) @binding(0) var<uniform> b: vec4<f32>;
+@compute @workgroup_size(1) fn main() {}
+"#,
+        ),
+        (
+            "decl/missing_binding_on_uniform",
+            r#"
+@group(0) var<uniform> u: vec4<f32>;
+@compute @workgroup_size(1) fn main() {}
+"#,
+        ),
+        (
+            "decl/duplicate_struct_field",
+            r#"
+struct S { x: f32, x: f32 };
+@compute @workgroup_size(1) fn main() {}
+"#,
+        ),
+        (
+            "stmt/discard_in_vertex",
+            r#"
+@vertex
+fn vs() -> @builtin(position) vec4<f32> {
+    discard;
+    return vec4<f32>(0.0);
+}
+"#,
+        ),
+        (
+            "stmt/break_outside_loop",
+            r#"
+@compute @workgroup_size(1)
+fn main() {
+    break;
+}
+"#,
+        ),
+        (
+            "stmt/continue_outside_loop",
+            r#"
+@compute @workgroup_size(1)
+fn main() {
+    continue;
+}
+"#,
+        ),
+        (
+            "stmt/switch_missing_default",
+            r#"
+@compute @workgroup_size(1)
+fn main() {
+    var x: u32 = 1u;
+    switch x {
+        case 0u: { x = 2u; }
+    }
+}
+"#,
+        ),
+        (
+            "fn/recursion_forbidden",
+            r#"
+fn f(n: u32) -> u32 { return f(n); }
+@compute @workgroup_size(1) fn main() { let _x = f(1u); }
+"#,
+        ),
+        (
+            "io/vertex_missing_position",
+            r#"
+@vertex
+fn vs() -> @location(0) vec4<f32> {
+    return vec4<f32>(0.0);
+}
+"#,
+        ),
+        (
+            "io/duplicate_location",
+            r#"
+@fragment
+fn fs(@location(0) a: vec4<f32>, @location(0) b: vec4<f32>) -> @location(0) vec4<f32> {
+    return a + b;
+}
+"#,
+        ),
+        (
+            "io/compute_with_return_type",
+            r#"
+@compute @workgroup_size(1)
+fn main() -> u32 {
+    return 0u;
+}
+"#,
+        ),
+        (
+            "builtin/texture_sample_in_vertex",
+            r#"
+@group(0) @binding(0) var t: texture_2d<f32>;
+@group(0) @binding(1) var s: sampler;
+@vertex
+fn vs() -> @builtin(position) vec4<f32> {
+    return textureSample(t, s, vec2<f32>(0.5, 0.5));
+}
+"#,
+        ),
+    ];
+
+    for (name, src) in invalid_cases.iter() {
+        let res = crate::shader::parser::parse_wgsl(src);
+        assert!(
+            res.is_err(),
+            "WGSL CTS negative case `{}` should have been rejected",
+            name
+        );
+    }
+
+    // --- Positive CTS cases (MUST pass validation) ---
+    let valid_cases: [(&str, &str); 4] = [
+        (
+            "expr/const_index_let_array_ok",
+            r#"
+@vertex
+fn vs() -> @builtin(position) vec4<f32> {
+    let corners = array<vec2<f32>, 3>(vec2<f32>(0.0, 0.0), vec2<f32>(1.0, 0.0), vec2<f32>(0.0, 1.0));
+    return vec4<f32>(corners[1u], 0.0, 1.0);
+}
+"#,
+        ),
+        (
+            "expr/dynamic_index_var_array_ok",
+            r#"
+@vertex
+fn vs(@builtin(vertex_index) vid: u32) -> @builtin(position) vec4<f32> {
+    var corners = array<vec2<f32>, 3>(vec2<f32>(0.0, 0.0), vec2<f32>(1.0, 0.0), vec2<f32>(0.0, 1.0));
+    return vec4<f32>(corners[vid], 0.0, 1.0);
+}
+"#,
+        ),
+        (
+            "stmt/switch_with_default_ok",
+            r#"
+@compute @workgroup_size(1)
+fn main() {
+    var x: u32 = 1u;
+    switch x {
+        case 0u: { x = 2u; }
+        default: { x = 3u; }
+    }
+}
+"#,
+        ),
+        (
+            "builtin/texture_sample_level_in_vertex_ok",
+            r#"
+@group(0) @binding(0) var t: texture_2d<f32>;
+@group(0) @binding(1) var s: sampler;
+@vertex
+fn vs() -> @builtin(position) vec4<f32> {
+    return textureSampleLevel(t, s, vec2<f32>(0.5, 0.5), 0.0);
+}
+"#,
+        ),
+    ];
+
+    for (name, src) in valid_cases.iter() {
+        let res = crate::shader::parser::parse_wgsl(src);
+        assert!(
+            res.is_ok(),
+            "WGSL CTS positive case `{}` should pass: {:?}",
+            name,
+            res.err()
+        );
+    }
+}
+
+#[test]
+fn wgsl_to_glsl_es300_render_pipeline() {
+    let wgsl = r#"
+struct Viewport { size_inv: vec4<f32> };
+@group(0) @binding(0) var<uniform> vp: Viewport;
+@group(0) @binding(1) var atlas_tex: texture_2d<f32>;
+@group(0) @binding(2) var atlas_smp: sampler;
+
+struct VsOut {
+    @builtin(position) pos: vec4<f32>,
+    @location(0) uv: vec2<f32>,
+    @location(1) color: vec4<f32>,
+};
+
+@vertex
+fn vs_main(
+    @builtin(vertex_index) vid: u32,
+    @location(0) rect: vec4<f32>,
+    @location(1) color: vec4<f32>,
+) -> VsOut {
+    var c = vec2<f32>(0.0, 0.0);
+    if vid == 1u || vid == 3u || vid == 4u { c.x = 1.0; }
+    if vid == 2u || vid == 4u || vid == 5u { c.y = 1.0; }
+    let wx = rect.x + c.x * rect.z;
+    let wy = rect.y + c.y * rect.w;
+    var out_v: VsOut;
+    out_v.pos = vec4<f32>(wx * vp.size_inv.z * 2.0 - 1.0, 1.0 - wy * vp.size_inv.w * 2.0, 0.0, 1.0);
+    out_v.uv = c;
+    out_v.color = color;
+    return out_v;
+}
+
+@fragment
+fn fs_main(frag: VsOut) -> @location(0) vec4<f32> {
+    let cov = textureSample(atlas_tex, atlas_smp, frag.uv).x;
+    let col = frag.color;
+    let a = cov * col.w;
+    if a < 0.004 { discard; }
+    return vec4<f32>(col.x * a, col.y * a, col.z * a, a);
+}
+"#;
+
+    let vs = crate::shader::compile_wgsl_to_glsl_stage(wgsl, "vs_main", false).unwrap();
+    let fs = crate::shader::compile_wgsl_to_glsl_stage(wgsl, "fs_main", true).unwrap();
+    assert!(vs.source.starts_with("#version 300 es"), "{}", vs.source);
+    assert!(vs.source.contains("layout(std140) uniform _ub_0_0"), "{}", vs.source);
+    assert!(vs.source.contains("layout(location = 0) in vec4 _in_rect;"), "{}", vs.source);
+    assert!(vs.source.contains("uint(gl_VertexID)"), "{}", vs.source);
+    assert!(vs.source.contains("out vec2 _v_loc_0;"), "{}", vs.source);
+    assert!(vs.source.contains("gl_Position.y = gl_Position.y * _fero_y_flip;"), "{}", vs.source);
+    assert_eq!(vs.uniform_blocks.len(), 1);
+    assert_eq!(vs.uniform_blocks[0].group, 0);
+    assert_eq!(vs.uniform_blocks[0].binding, 0);
+
+    assert!(fs.source.contains("uniform sampler2D atlas_tex;"), "{}", fs.source);
+    assert!(fs.source.contains("vec4 col = frag.color;"), "{}", fs.source);
+    assert!(fs.source.contains("texture(atlas_tex, frag.uv)"), "{}", fs.source);
+    assert!(fs.source.contains("layout(location = 0) out vec4 _frag_out_0;"), "{}", fs.source);
+    assert_eq!(fs.samplers.len(), 1);
+    assert_eq!(fs.samplers[0].tex_group, 0);
+    assert_eq!(fs.samplers[0].tex_binding, 1);
+    assert_eq!(fs.samplers[0].smp_binding, Some(2));
 }

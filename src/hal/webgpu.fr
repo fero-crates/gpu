@@ -353,8 +353,11 @@ impl HalInstance {
     pub(crate) fn create_surface(&self, target: SurfaceTarget) -> GpuResult<HalSurface> {
         match target {
             SurfaceTarget::WebCanvas(_) => {
-                let doc = global().get("document");
-                let canvas = doc.call("querySelector", &[Value::from("canvas")]);
+                let mut canvas = global().get("__fero_webgpu_canvas");
+                if canvas.type_of() != Type::Object {
+                    let doc = global().get("document");
+                    canvas = doc.call("querySelector", &[Value::from("canvas")]);
+                }
                 if canvas.type_of() != Type::Object {
                     return Err(GpuError::SurfaceError(
                         "no <canvas> element found in document".to_string(),
@@ -533,7 +536,10 @@ impl HalDevice {
 
         // Vertex state
         let vs = js_obj();
-        vs.set("module", desc.vertex.module.inner.module.clone());
+        vs.set(
+            "module",
+            desc.vertex.module.inner.as_webgpu()?.module.clone(),
+        );
         vs.set("entryPoint", desc.vertex.entry_point);
         let bufs = js_arr();
         for vb in desc.vertex.buffers.iter() {
@@ -611,7 +617,7 @@ impl HalDevice {
         // Fragment state
         if let Some(ref frag) = desc.fragment {
             let fs = js_obj();
-            fs.set("module", frag.module.inner.module.clone());
+            fs.set("module", frag.module.inner.as_webgpu()?.module.clone());
             fs.set("entryPoint", frag.entry_point);
             let targets = js_arr();
             for t in frag.targets.iter() {
@@ -649,7 +655,7 @@ impl HalDevice {
         let cpd = js_obj();
         cpd.set("layout", "auto");
         let comp = js_obj();
-        comp.set("module", desc.module.inner.module.clone());
+        comp.set("module", desc.module.inner.as_webgpu()?.module.clone());
         comp.set("entryPoint", desc.entry_point);
         cpd.set("compute", comp);
         let pipeline = self.device.call("createComputePipeline", &[cpd]);
@@ -777,31 +783,41 @@ impl HalDevice {
                     offset,
                     size,
                 } => {
-                    let res = js_obj();
-                    res.set("buffer", buffer.buffer.clone());
-                    res.set("offset", *offset as f64);
-                    if let Some(sz) = size {
-                        res.set("size", *sz as f64);
+                    if let Ok(wb) = buffer.as_webgpu() {
+                        let res = js_obj();
+                        res.set("buffer", wb.buffer.clone());
+                        res.set("offset", *offset as f64);
+                        if let Some(sz) = size {
+                            res.set("size", *sz as f64);
+                        }
+                        eo.set("resource", res);
                     }
-                    eo.set("resource", res);
                 }
                 BoundResource::TextureView(tv) => {
-                    eo.set("resource", tv.view.clone());
+                    if let Ok(wtv) = tv.as_webgpu() {
+                        eo.set("resource", wtv.view.clone());
+                    }
                 }
                 BoundResource::Sampler(s) => {
-                    eo.set("resource", s.sampler.clone());
+                    if let Ok(ws) = s.as_webgpu() {
+                        eo.set("resource", ws.sampler.clone());
+                    }
                 }
                 BoundResource::TextureViewArray(views) => {
                     if let Some(first) = views.first() {
-                        eo.set("resource", first.view.clone());
+                        if let Ok(wtv) = first.as_webgpu() {
+                            eo.set("resource", wtv.view.clone());
+                        }
                     }
                 }
                 BoundResource::BufferArray(bufs) => {
                     if let Some(first) = bufs.first() {
-                        let res = js_obj();
-                        res.set("buffer", first.buffer.clone());
-                        res.set("offset", 0.0);
-                        eo.set("resource", res);
+                        if let Ok(wb) = first.as_webgpu() {
+                            let res = js_obj();
+                            res.set("buffer", wb.buffer.clone());
+                            res.set("offset", 0.0);
+                            eo.set("resource", res);
+                        }
                     }
                 }
                 BoundResource::AccelerationStructure(_) => {}
@@ -838,9 +854,9 @@ impl HalDevice {
                         let _ = enc.call(
                             "copyBufferToBuffer",
                             &[
-                                src.buffer.clone(),
+                                src.as_webgpu()?.buffer.clone(),
                                 Value::from(*src_offset as f64),
-                                dst.buffer.clone(),
+                                dst.as_webgpu()?.buffer.clone(),
                                 Value::from(*dst_offset as f64),
                                 Value::from(*size as f64),
                             ],
@@ -855,7 +871,7 @@ impl HalDevice {
                         size,
                     } => {
                         let s = js_obj();
-                        s.set("buffer", src.buffer.clone());
+                        s.set("buffer", src.as_webgpu()?.buffer.clone());
                         s.set("offset", src_layout.offset as f64);
                         if let Some(bpr) = src_layout.bytes_per_row {
                             s.set("bytesPerRow", bpr as f64);
@@ -864,7 +880,7 @@ impl HalDevice {
                             s.set("rowsPerImage", rpi as f64);
                         }
                         let d = js_obj();
-                        d.set("texture", dst.texture.clone());
+                        d.set("texture", dst.as_webgpu()?.texture.clone());
                         d.set("mipLevel", *dst_mip as f64);
                         let orig = js_obj();
                         orig.set("x", dst_origin.x as f64);
@@ -886,7 +902,7 @@ impl HalDevice {
                         size,
                     } => {
                         let s = js_obj();
-                        s.set("texture", src.texture.clone());
+                        s.set("texture", src.as_webgpu()?.texture.clone());
                         s.set("mipLevel", *src_mip as f64);
                         let orig = js_obj();
                         orig.set("x", src_origin.x as f64);
@@ -894,7 +910,7 @@ impl HalDevice {
                         orig.set("z", src_origin.z as f64);
                         s.set("origin", orig);
                         let d = js_obj();
-                        d.set("buffer", dst.buffer.clone());
+                        d.set("buffer", dst.as_webgpu()?.buffer.clone());
                         d.set("offset", dst_layout.offset as f64);
                         if let Some(bpr) = dst_layout.bytes_per_row {
                             d.set("bytesPerRow", bpr as f64);
@@ -918,7 +934,7 @@ impl HalDevice {
                         size,
                     } => {
                         let s = js_obj();
-                        s.set("texture", src.texture.clone());
+                        s.set("texture", src.as_webgpu()?.texture.clone());
                         s.set("mipLevel", *src_mip as f64);
                         let so = js_obj();
                         so.set("x", src_origin.x as f64);
@@ -926,7 +942,7 @@ impl HalDevice {
                         so.set("z", src_origin.z as f64);
                         s.set("origin", so);
                         let d = js_obj();
-                        d.set("texture", dst.texture.clone());
+                        d.set("texture", dst.as_webgpu()?.texture.clone());
                         d.set("mipLevel", *dst_mip as f64);
                         let do_ = js_obj();
                         do_.set("x", dst_origin.x as f64);
@@ -945,8 +961,9 @@ impl HalDevice {
                         for c in commands.iter() {
                             match c {
                                 ComputeCmd::SetPipeline(p) => {
-                                    let _ = pass.call("setPipeline", &[p.pipeline.clone()]);
-                                    cur_pipe = Some(p.pipeline.clone());
+                                    let wp = p.as_webgpu()?;
+                                    let _ = pass.call("setPipeline", &[wp.pipeline.clone()]);
+                                    cur_pipe = Some(wp.pipeline.clone());
                                 }
                                 ComputeCmd::SetBindGroup {
                                     group,
@@ -980,7 +997,7 @@ impl HalDevice {
                                     let _ = pass.call(
                                         "dispatchWorkgroupsIndirect",
                                         &[
-                                            indirect_buffer.buffer.clone(),
+                                            indirect_buffer.as_webgpu()?.buffer.clone(),
                                             Value::from(*indirect_offset as f64),
                                         ],
                                     );
@@ -997,16 +1014,19 @@ impl HalDevice {
                         let rpd = js_obj();
                         for rc in commands.iter() {
                             if let RenderCmd::BeginOcclusionQuery { query_set, .. } = rc {
-                                rpd.set("occlusionQuerySet", query_set.query_set.clone());
+                                rpd.set(
+                                    "occlusionQuerySet",
+                                    query_set.as_webgpu()?.query_set.clone(),
+                                );
                                 break;
                             }
                         }
                         let atts = js_arr();
                         for a in color_attachments.iter() {
                             let ca = js_obj();
-                            ca.set("view", a.view.view.clone());
+                            ca.set("view", a.view.as_webgpu()?.view.clone());
                             if let Some(ref rt) = a.resolve_target {
-                                ca.set("resolveTarget", rt.view.clone());
+                                ca.set("resolveTarget", rt.as_webgpu()?.view.clone());
                             }
                             match a.load_op {
                                 LoadOp::Clear(Color { r, g, b, a }) => {
@@ -1032,7 +1052,7 @@ impl HalDevice {
                         rpd.set("colorAttachments", atts);
                         if let Some(ref ds) = *depth_stencil_attachment {
                             let dso = js_obj();
-                            dso.set("view", ds.view.view.clone());
+                            dso.set("view", ds.view.as_webgpu()?.view.clone());
                             if let Some(op) = ds.depth_load_op {
                                 match op {
                                     LoadOp::Clear(v) => {
@@ -1077,8 +1097,9 @@ impl HalDevice {
                         for rc in commands.iter() {
                             match rc {
                                 RenderCmd::SetPipeline(p) => {
-                                    let _ = pass.call("setPipeline", &[p.pipeline.clone()]);
-                                    cur_pipe = Some(p.pipeline.clone());
+                                    let wp = p.as_webgpu()?;
+                                    let _ = pass.call("setPipeline", &[wp.pipeline.clone()]);
+                                    cur_pipe = Some(wp.pipeline.clone());
                                 }
                                 RenderCmd::SetBindGroup {
                                     group,
@@ -1104,7 +1125,7 @@ impl HalDevice {
                                         "setVertexBuffer",
                                         &[
                                             Value::from(*slot as f64),
-                                            buffer.buffer.clone(),
+                                            buffer.as_webgpu()?.buffer.clone(),
                                             Value::from(*offset as f64),
                                         ],
                                     );
@@ -1121,7 +1142,7 @@ impl HalDevice {
                                     let _ = pass.call(
                                         "setIndexBuffer",
                                         &[
-                                            buffer.buffer.clone(),
+                                            buffer.as_webgpu()?.buffer.clone(),
                                             Value::from(fmt_str),
                                             Value::from(*offset as f64),
                                         ],
@@ -1227,7 +1248,7 @@ impl HalDevice {
                                     let _ = pass.call(
                                         "drawIndirect",
                                         &[
-                                            indirect_buffer.buffer.clone(),
+                                            indirect_buffer.as_webgpu()?.buffer.clone(),
                                             Value::from(*indirect_offset as f64),
                                         ],
                                     );
@@ -1239,7 +1260,7 @@ impl HalDevice {
                                     let _ = pass.call(
                                         "drawIndexedIndirect",
                                         &[
-                                            indirect_buffer.buffer.clone(),
+                                            indirect_buffer.as_webgpu()?.buffer.clone(),
                                             Value::from(*indirect_offset as f64),
                                         ],
                                     );
@@ -1255,7 +1276,7 @@ impl HalDevice {
                         let _ = enc.call(
                             "writeTimestamp",
                             &[
-                                query_set.query_set.clone(),
+                                query_set.as_webgpu()?.query_set.clone(),
                                 Value::from(*query_index as f64),
                             ],
                         );
@@ -1270,10 +1291,10 @@ impl HalDevice {
                         let _ = enc.call(
                             "resolveQuerySet",
                             &[
-                                query_set.query_set.clone(),
+                                query_set.as_webgpu()?.query_set.clone(),
                                 Value::from(*first_query as f64),
                                 Value::from(*query_count as f64),
-                                destination.buffer.clone(),
+                                destination.as_webgpu()?.buffer.clone(),
                                 Value::from(*destination_offset as f64),
                             ],
                         );
@@ -1368,5 +1389,69 @@ impl HalSurfaceTexture {
 
     pub(crate) fn present(self) -> GpuResult<()> {
         Ok(())
+    }
+}
+
+#[cfg(not(feature = "webgl"))]
+impl HalBuffer {
+    #[inline]
+    pub(crate) fn as_webgpu(&self) -> GpuResult<&HalBuffer> {
+        Ok(self)
+    }
+}
+
+#[cfg(not(feature = "webgl"))]
+impl HalTexture {
+    #[inline]
+    pub(crate) fn as_webgpu(&self) -> GpuResult<&HalTexture> {
+        Ok(self)
+    }
+}
+
+#[cfg(not(feature = "webgl"))]
+impl HalTextureView {
+    #[inline]
+    pub(crate) fn as_webgpu(&self) -> GpuResult<&HalTextureView> {
+        Ok(self)
+    }
+}
+
+#[cfg(not(feature = "webgl"))]
+impl HalSampler {
+    #[inline]
+    pub(crate) fn as_webgpu(&self) -> GpuResult<&HalSampler> {
+        Ok(self)
+    }
+}
+
+#[cfg(not(feature = "webgl"))]
+impl HalQuerySet {
+    #[inline]
+    pub(crate) fn as_webgpu(&self) -> GpuResult<&HalQuerySet> {
+        Ok(self)
+    }
+}
+
+#[cfg(not(feature = "webgl"))]
+impl HalShaderModule {
+    #[inline]
+    pub(crate) fn as_webgpu(&self) -> GpuResult<&HalShaderModule> {
+        Ok(self)
+    }
+}
+
+#[cfg(not(feature = "webgl"))]
+impl HalRenderPipeline {
+    #[inline]
+    pub(crate) fn as_webgpu(&self) -> GpuResult<&HalRenderPipeline> {
+        Ok(self)
+    }
+}
+
+#[cfg(not(feature = "webgl"))]
+impl HalComputePipeline {
+    #[inline]
+    pub(crate) fn as_webgpu(&self) -> GpuResult<&HalComputePipeline> {
+        Ok(self)
     }
 }

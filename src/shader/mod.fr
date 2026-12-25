@@ -1,28 +1,50 @@
 //! Pure-Fero WGSL shader compiler targeting Apple MSL, Khronos SPIR-V, and Direct3D HLSL.
 
-#[cfg(feature = "wgsl")]
+#[cfg(all(
+    feature = "wgsl",
+    any(all(target_arch = "wasm32", feature = "webgl"), test)
+))]
+mod glsl;
+#[cfg(all(feature = "wgsl", any(target_os = "windows", test)))]
 mod hlsl;
 #[cfg(feature = "wgsl")]
 mod lexer;
-#[cfg(feature = "wgsl")]
+#[cfg(all(feature = "wgsl", any(target_os = "macos", test)))]
 mod msl;
 #[cfg(feature = "wgsl")]
 mod parser;
-#[cfg(feature = "wgsl")]
+#[cfg(all(
+    feature = "wgsl",
+    any(
+        target_os = "linux",
+        target_os = "windows",
+        target_os = "android",
+        test
+    )
+))]
 mod spirv;
 #[cfg(all(test, feature = "wgsl"))]
 mod tests;
 #[cfg(feature = "wgsl")]
+mod validate;
+#[cfg(all(feature = "wgsl", any(not(target_arch = "wasm32"), test)))]
 mod zero;
 
-#[cfg(not(feature = "wgsl"))]
+#[cfg(not(all(feature = "wgsl", any(target_os = "macos", test))))]
 use std::collections::HashMap;
 
-#[cfg(feature = "wgsl")]
+#[cfg(all(
+    feature = "wgsl",
+    any(all(target_arch = "wasm32", feature = "webgl"), test)
+))]
+pub(crate) use glsl::GlslStageTranslation;
+#[cfg(all(feature = "wgsl", all(target_arch = "wasm32", feature = "webgl")))]
+pub(crate) use glsl::{GlslSamplerBinding, GlslUniformBlock};
+#[cfg(all(feature = "wgsl", any(target_os = "macos", test)))]
 pub(crate) use msl::MslTranslation;
 
 // Used by the macOS Metal backend when `wgsl` is disabled.
-#[cfg(not(feature = "wgsl"))]
+#[cfg(not(all(feature = "wgsl", any(target_os = "macos", test))))]
 #[allow(dead_code)]
 pub(crate) struct MslTranslation {
     pub(crate) source: String,
@@ -30,10 +52,17 @@ pub(crate) struct MslTranslation {
     pub(crate) uses_sizes: bool,
 }
 
-#[cfg(not(feature = "wgsl"))]
-use crate::error::GpuError;
-use crate::error::GpuResult;
-#[cfg(feature = "wgsl")]
+#[allow(unused_imports)]
+use crate::error::{GpuError, GpuResult};
+#[cfg(all(
+    feature = "wgsl",
+    any(
+        target_os = "linux",
+        target_os = "windows",
+        target_os = "android",
+        test
+    )
+))]
 use crate::shader::parser::{AddressSpace, parse_u32_lit};
 
 /// Reflected resource binding extracted from WGSL `@group/@binding` declarations.
@@ -56,15 +85,15 @@ pub(crate) fn wgsl_to_msl(wgsl: &str) -> GpuResult<String> {
 }
 
 // Used by the macOS Metal backend; unused on other platforms.
-#[cfg(feature = "wgsl")]
+#[cfg(all(feature = "wgsl", any(target_os = "macos", test)))]
 #[allow(unused_imports)]
 pub(crate) use msl::{SIZES_SLOT, entry_name};
 
-#[cfg(not(feature = "wgsl"))]
+#[cfg(not(all(feature = "wgsl", any(target_os = "macos", test))))]
 #[allow(dead_code)]
 pub(crate) const SIZES_SLOT: u32 = 30;
 
-#[cfg(not(feature = "wgsl"))]
+#[cfg(not(all(feature = "wgsl", any(target_os = "macos", test))))]
 #[allow(dead_code)]
 pub(crate) fn entry_name(name: &str) -> &str {
     name
@@ -72,7 +101,7 @@ pub(crate) fn entry_name(name: &str) -> &str {
 
 /// Parses WGSL source code and returns both MSL source and `@workgroup_size` metadata.
 // Used by the macOS Metal backend; unused on other platforms.
-#[cfg(feature = "wgsl")]
+#[cfg(all(feature = "wgsl", any(target_os = "macos", test)))]
 #[allow(dead_code)]
 pub(crate) fn compile_wgsl_to_msl(wgsl: &str) -> GpuResult<MslTranslation> {
     let module = parser::parse_wgsl_for(wgsl, msl::MSL_RESERVED)?;
@@ -80,7 +109,7 @@ pub(crate) fn compile_wgsl_to_msl(wgsl: &str) -> GpuResult<MslTranslation> {
 }
 
 // Used by the macOS Metal backend when `wgsl` is disabled.
-#[cfg(not(feature = "wgsl"))]
+#[cfg(not(all(feature = "wgsl", any(target_os = "macos", test))))]
 #[allow(dead_code)]
 pub(crate) fn compile_wgsl_to_msl(_wgsl: &str) -> GpuResult<MslTranslation> {
     Err(GpuError::Unsupported(
@@ -98,7 +127,15 @@ pub(crate) fn wgsl_to_spirv(wgsl: &str) -> GpuResult<Vec<u32>> {
 /// Parses WGSL source code and returns both SPIR-V 1.3 words and reflected `@group/@binding`
 /// layout metadata for automatic Vulkan pipeline layout synthesis.
 // Used by the Vulkan backend; unused on macOS/WebGPU.
-#[cfg(feature = "wgsl")]
+#[cfg(all(
+    feature = "wgsl",
+    any(
+        target_os = "linux",
+        target_os = "windows",
+        target_os = "android",
+        test
+    )
+))]
 #[allow(dead_code)]
 pub(crate) fn compile_wgsl_to_spirv_with_bindings(
     wgsl: &str,
@@ -142,7 +179,15 @@ pub(crate) fn compile_wgsl_to_spirv_with_bindings(
 }
 
 // Used by the Vulkan backend when `wgsl` is disabled.
-#[cfg(not(feature = "wgsl"))]
+#[cfg(not(all(
+    feature = "wgsl",
+    any(
+        target_os = "linux",
+        target_os = "windows",
+        target_os = "android",
+        test
+    )
+)))]
 #[allow(dead_code)]
 pub(crate) fn compile_wgsl_to_spirv_with_bindings(
     _wgsl: &str,
@@ -154,7 +199,7 @@ pub(crate) fn compile_wgsl_to_spirv_with_bindings(
 
 /// Parses WGSL source code and compiles it to Microsoft HLSL (Shader Model 5.1) for Direct3D 12.
 // Used by the Windows Direct3D 12 backend; unused on other platforms.
-#[cfg(feature = "wgsl")]
+#[cfg(all(feature = "wgsl", any(target_os = "windows", test)))]
 #[allow(dead_code)]
 pub(crate) fn wgsl_to_hlsl(wgsl: &str) -> GpuResult<String> {
     let module = parser::parse_wgsl_for(wgsl, hlsl::HLSL_RESERVED)?;
@@ -162,10 +207,30 @@ pub(crate) fn wgsl_to_hlsl(wgsl: &str) -> GpuResult<String> {
 }
 
 // Used by the Windows Direct3D 12 backend when `wgsl` is disabled.
-#[cfg(not(feature = "wgsl"))]
+#[cfg(not(all(feature = "wgsl", any(target_os = "windows", test))))]
 #[allow(dead_code)]
 pub(crate) fn wgsl_to_hlsl(_wgsl: &str) -> GpuResult<String> {
     Err(GpuError::Unsupported(
         "WGSL compiler is disabled (enable the `wgsl` feature)".to_string(),
     ))
+}
+
+/// Parses WGSL source code and compiles a specific `@vertex` or `@fragment` entry point to
+/// GLSL ES 3.00 (`#version 300 es`) for the browser WebGL2 backend.
+#[cfg(all(
+    feature = "wgsl",
+    any(all(target_arch = "wasm32", feature = "webgl"), test)
+))]
+pub(crate) fn compile_wgsl_to_glsl_stage(
+    wgsl: &str,
+    entry_name: &str,
+    is_fragment: bool,
+) -> GpuResult<GlslStageTranslation> {
+    let module = parser::parse_wgsl_for(wgsl, glsl::GLSL_RESERVED)?;
+    let stage = if is_fragment {
+        parser::ShaderStage::Fragment
+    } else {
+        parser::ShaderStage::Vertex
+    };
+    glsl::emit_glsl_stage(&module, entry_name, stage)
 }

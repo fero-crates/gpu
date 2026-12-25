@@ -2101,14 +2101,12 @@ impl HalDevice {
         &self,
         desc: &ComputePipelineDescriptor,
     ) -> GpuResult<HalComputePipeline> {
-        let hlsl = match &desc.module.inner {
-            crate::hal::HalShaderModule::Dx12(m) => m.hlsl.as_str(),
-            _ => {
-                return Err(GpuError::PipelineCreation(
-                    "mismatched shader module backend".to_string(),
-                ));
-            }
+        let Some(m) = dx12_shader(&desc.module.inner) else {
+            return Err(GpuError::PipelineCreation(
+                "mismatched shader module backend".to_string(),
+            ));
         };
+        let hlsl = m.hlsl.as_str();
         let cs_bytes = self.inner.compile_hlsl(hlsl, desc.entry_point, "cs_5_1")?;
         let (root_sig, group_roots) = self.inner.create_root_signature(desc.layout)?;
         let cpd = D3d12ComputePipelineStateDesc {
@@ -2162,26 +2160,22 @@ impl HalDevice {
         &self,
         desc: &RenderPipelineDescriptor,
     ) -> GpuResult<HalRenderPipeline> {
-        let vs_hlsl = match &desc.vertex.module.inner {
-            crate::hal::HalShaderModule::Dx12(m) => m.hlsl.as_str(),
-            _ => {
-                return Err(GpuError::PipelineCreation(
-                    "mismatched vertex shader module backend".to_string(),
-                ));
-            }
+        let Some(vs_m) = dx12_shader(&desc.vertex.module.inner) else {
+            return Err(GpuError::PipelineCreation(
+                "mismatched vertex shader module backend".to_string(),
+            ));
         };
+        let vs_hlsl = vs_m.hlsl.as_str();
         let vs_bytes = self
             .inner
             .compile_hlsl(vs_hlsl, desc.vertex.entry_point, "vs_5_1")?;
         let ps_bytes = if let Some(ref frag) = desc.fragment {
-            let ps_hlsl = match &frag.module.inner {
-                crate::hal::HalShaderModule::Dx12(m) => m.hlsl.as_str(),
-                _ => {
-                    return Err(GpuError::PipelineCreation(
-                        "mismatched fragment shader module backend".to_string(),
-                    ));
-                }
+            let Some(ps_m) = dx12_shader(&frag.module.inner) else {
+                return Err(GpuError::PipelineCreation(
+                    "mismatched fragment shader module backend".to_string(),
+                ));
             };
+            let ps_hlsl = ps_m.hlsl.as_str();
             Some(
                 self.inner
                     .compile_hlsl(ps_hlsl, frag.entry_point, "ps_5_1")?,
@@ -2429,9 +2423,9 @@ impl HalDevice {
         let staging = self.create_buffer_with_heap(data.len() as u64, 2, 0xac3, 0, true)?;
         staging.write_mapped(0, data)?;
         self.submit(&[vec![RecordedCommand::CopyBufferToBuffer {
-            src: crate::hal::HalBuffer::Dx12(staging),
+            src: wrap_dx12_buf(staging),
             src_offset: 0,
-            dst: crate::hal::HalBuffer::Dx12(buffer.clone()),
+            dst: wrap_dx12_buf(buffer.clone()),
             dst_offset: offset,
             size: data.len() as u64,
         }]])
@@ -2483,9 +2477,9 @@ impl HalDevice {
         let staging = self.create_buffer_with_heap(upload_bytes.len() as u64, 2, 0xac3, 0, true)?;
         staging.write_mapped(0, &upload_bytes)?;
         self.submit(&[vec![RecordedCommand::CopyBufferToTexture {
-            src: crate::hal::HalBuffer::Dx12(staging),
+            src: wrap_dx12_buf(staging),
             src_layout: upload_layout,
-            dst: crate::hal::HalTexture::Dx12(dst.clone()),
+            dst: wrap_dx12_tex(dst.clone()),
             dst_mip: mip_level,
             dst_origin: origin,
             size,
@@ -2602,7 +2596,7 @@ impl HalDevice {
                     offset,
                     size,
                 } => {
-                    let crate::hal::HalBuffer::Dx12(b) = buffer else {
+                    let Some(b) = dx12_buf(buffer) else {
                         continue;
                     };
                     let wanted = match e.ty {
@@ -2711,7 +2705,7 @@ impl HalDevice {
                     }
                 }
                 BoundResource::TextureView(tv) => {
-                    let crate::hal::HalTextureView::Dx12(v) = tv else {
+                    let Some(v) = dx12_view(tv) else {
                         continue;
                     };
                     let slot = if use_default_layout {
@@ -2748,7 +2742,7 @@ impl HalDevice {
                     }
                 }
                 BoundResource::Sampler(s) => {
-                    let crate::hal::HalSampler::Dx12(smp) = s else {
+                    let Some(smp) = dx12_sampler(s) else {
                         continue;
                     };
                     let slot = if use_default_layout {
@@ -2792,7 +2786,7 @@ impl HalDevice {
                 }
                 BoundResource::TextureViewArray(views) => {
                     for tv in views.iter() {
-                        let crate::hal::HalTextureView::Dx12(v) = tv else {
+                        let Some(v) = dx12_view(tv) else {
                             continue;
                         };
                         let cpu_h =
@@ -2809,7 +2803,7 @@ impl HalDevice {
                 }
                 BoundResource::BufferArray(bufs) => {
                     for b in bufs.iter() {
-                        let crate::hal::HalBuffer::Dx12(buf) = b else {
+                        let Some(buf) = dx12_buf(b) else {
                             continue;
                         };
                         let wanted = if is_compute {
@@ -2922,9 +2916,7 @@ impl HalDevice {
                             dst_offset,
                             size,
                         } => {
-                            if let (crate::hal::HalBuffer::Dx12(s), crate::hal::HalBuffer::Dx12(d)) =
-                                (src, dst)
-                            {
+                            if let (Some(s), Some(d)) = (dx12_buf(src), dx12_buf(dst)) {
                                 ensure_buffer_state(cl, &mut buf_states, s, RS_COPY_SOURCE);
                                 ensure_buffer_state(cl, &mut buf_states, d, RS_COPY_DEST);
                                 copy_buf_fn(
@@ -2945,9 +2937,7 @@ impl HalDevice {
                             dst_origin,
                             size,
                         } => {
-                            if let (crate::hal::HalBuffer::Dx12(s), crate::hal::HalTexture::Dx12(d)) =
-                                (src, dst)
-                            {
+                            if let (Some(s), Some(d)) = (dx12_buf(src), dx12_tex(dst)) {
                                 let (bw, bh) = d.inner.format.block_dimensions();
                                 let blocks_x = (size.width + bw - 1) / bw;
                                 let blocks_y = (size.height + bh - 1) / bh;
@@ -3054,9 +3044,7 @@ impl HalDevice {
                             dst_layout,
                             size,
                         } => {
-                            if let (crate::hal::HalTexture::Dx12(s), crate::hal::HalBuffer::Dx12(d)) =
-                                (src, dst)
-                            {
+                            if let (Some(s), Some(d)) = (dx12_tex(src), dx12_buf(dst)) {
                                 let (bw, bh) = s.inner.format.block_dimensions();
                                 let blocks_x = (size.width + bw - 1) / bw;
                                 let blocks_y = (size.height + bh - 1) / bh;
@@ -3183,11 +3171,7 @@ impl HalDevice {
                             dst_origin,
                             size,
                         } => {
-                            if let (
-                                crate::hal::HalTexture::Dx12(s),
-                                crate::hal::HalTexture::Dx12(d),
-                            ) = (src, dst)
-                            {
+                            if let (Some(s), Some(d)) = (dx12_tex(src), dx12_tex(dst)) {
                                 let copy_tex: extern "C" fn(
                                     ComRaw,
                                     *const D3d12TextureCopyLocationSubresource,
@@ -3351,7 +3335,7 @@ impl HalDevice {
                             for c in commands.iter() {
                                 match c {
                                     ComputeCmd::SetPipeline(pipe) => {
-                                        if let crate::hal::HalComputePipeline::Dx12(p) = pipe {
+                                        if let Some(p) = dx12_cpipe(pipe) {
                                             let set_rs: extern "C" fn(ComRaw, ComRaw) =
                                                 transmute(vtbl(cl, 29));
                                             let set_pso: extern "C" fn(ComRaw, ComRaw) =
@@ -3425,8 +3409,8 @@ impl HalDevice {
                                         indirect_buffer,
                                         indirect_offset,
                                     } => {
-                                        if let (Some(ref sig), crate::hal::HalBuffer::Dx12(ib)) =
-                                            (&self.inner.dispatch_sig, indirect_buffer)
+                                        if let (Some(ref sig), Some(ib)) =
+                                            (&self.inner.dispatch_sig, dx12_buf(indirect_buffer))
                                         {
                                             ensure_buffer_state(
                                                 cl,
@@ -3485,7 +3469,7 @@ impl HalDevice {
                             let mut rt_height = 1u32;
 
                             for att in color_attachments.iter() {
-                                if let crate::hal::HalTextureView::Dx12(v) = &att.view {
+                                if let Some(v) = dx12_view(&att.view) {
                                     rt_width = v.inner.resource.width.max(1);
                                     rt_height = v.inner.resource.height.max(1);
                                     let b = D3d12ResourceBarrier {
@@ -3520,7 +3504,7 @@ impl HalDevice {
                                 }
                             }
                             let dsv_handle = if let Some(ref ds) = *depth_stencil_attachment {
-                                if let crate::hal::HalTextureView::Dx12(v) = &ds.view {
+                                if let Some(v) = dx12_view(&ds.view) {
                                     let b_ds = D3d12ResourceBarrier {
                                         ty: 0,
                                         flags: 0,
@@ -3632,7 +3616,7 @@ impl HalDevice {
                             for rc in commands.iter() {
                                 match rc {
                                     RenderCmd::SetPipeline(pipe) => {
-                                        if let crate::hal::HalRenderPipeline::Dx12(p) = pipe {
+                                        if let Some(p) = dx12_rpipe(pipe) {
                                             let set_rs: extern "C" fn(ComRaw, ComRaw) =
                                                 transmute(vtbl(cl, 30));
                                             let set_pso: extern "C" fn(ComRaw, ComRaw) =
@@ -3722,7 +3706,7 @@ impl HalDevice {
                                         buffer,
                                         offset,
                                     } => {
-                                        if let crate::hal::HalBuffer::Dx12(b) = buffer {
+                                        if let Some(b) = dx12_buf(buffer) {
                                             ensure_buffer_state(
                                                 cl,
                                                 &mut buf_states,
@@ -3764,7 +3748,7 @@ impl HalDevice {
                                         format,
                                         offset,
                                     } => {
-                                        if let crate::hal::HalBuffer::Dx12(b) = buffer {
+                                        if let Some(b) = dx12_buf(buffer) {
                                             ensure_buffer_state(
                                                 cl,
                                                 &mut buf_states,
@@ -3836,7 +3820,7 @@ impl HalDevice {
                                         query_set,
                                         query_index,
                                     } => {
-                                        if let crate::hal::HalQuerySet::Dx12(q) = query_set {
+                                        if let Some(q) = dx12_query(query_set) {
                                             // ID3D12GraphicsCommandList::BeginQuery = 52
                                             let bq: extern "C" fn(ComRaw, ComRaw, u32, u32) =
                                                 transmute(vtbl(cl, 52));
@@ -3891,8 +3875,8 @@ impl HalDevice {
                                         indirect_buffer,
                                         indirect_offset,
                                     } => {
-                                        if let (Some(ref sig), crate::hal::HalBuffer::Dx12(ib)) =
-                                            (&self.inner.draw_sig, indirect_buffer)
+                                        if let (Some(ref sig), Some(ib)) =
+                                            (&self.inner.draw_sig, dx12_buf(indirect_buffer))
                                         {
                                             ensure_buffer_state(
                                                 cl,
@@ -3925,9 +3909,10 @@ impl HalDevice {
                                         indirect_buffer,
                                         indirect_offset,
                                     } => {
-                                        if let (Some(ref sig), crate::hal::HalBuffer::Dx12(ib)) =
-                                            (&self.inner.draw_indexed_sig, indirect_buffer)
-                                        {
+                                        if let (Some(ref sig), Some(ib)) = (
+                                            &self.inner.draw_indexed_sig,
+                                            dx12_buf(indirect_buffer),
+                                        ) {
                                             ensure_buffer_state(
                                                 cl,
                                                 &mut buf_states,
@@ -3959,11 +3944,10 @@ impl HalDevice {
 
                             // Resolve multisampled colour attachments into their resolve targets.
                             for att in color_attachments.iter() {
-                                if let (
-                                    crate::hal::HalTextureView::Dx12(v),
-                                    Some(crate::hal::HalTextureView::Dx12(rv)),
-                                ) = (&att.view, &att.resolve_target)
-                                {
+                                if let (Some(v), Some(rv)) = (
+                                    dx12_view(&att.view),
+                                    att.resolve_target.as_ref().and_then(dx12_view),
+                                ) {
                                     let src = v.inner.resource.resource.raw();
                                     let dst = rv.inner.resource.resource.raw();
                                     let to_resolve = [
@@ -4027,7 +4011,7 @@ impl HalDevice {
 
                             // Transition color & depth targets back to PRESENT/COMMON
                             for att in color_attachments.iter() {
-                                if let crate::hal::HalTextureView::Dx12(v) = &att.view {
+                                if let Some(v) = dx12_view(&att.view) {
                                     let b = D3d12ResourceBarrier {
                                         ty: 0,
                                         flags: 0,
@@ -4042,7 +4026,7 @@ impl HalDevice {
                                 }
                             }
                             if let Some(ref ds) = *depth_stencil_attachment {
-                                if let crate::hal::HalTextureView::Dx12(v) = &ds.view {
+                                if let Some(v) = dx12_view(&ds.view) {
                                     let b = D3d12ResourceBarrier {
                                         ty: 0,
                                         flags: 0,
@@ -4061,7 +4045,7 @@ impl HalDevice {
                             query_set,
                             query_index,
                         } => {
-                            if let crate::hal::HalQuerySet::Dx12(q) = query_set {
+                            if let Some(q) = dx12_query(query_set) {
                                 // ID3D12GraphicsCommandList::EndQuery = 53,
                                 // D3D12_QUERY_TYPE_TIMESTAMP = 2
                                 let eq: extern "C" fn(ComRaw, ComRaw, u32, u32) =
@@ -4076,10 +4060,8 @@ impl HalDevice {
                             destination,
                             destination_offset,
                         } => {
-                            if let (
-                                crate::hal::HalQuerySet::Dx12(q),
-                                crate::hal::HalBuffer::Dx12(dst),
-                            ) = (query_set, destination)
+                            if let (Some(q), Some(dst)) =
+                                (dx12_query(query_set), dx12_buf(destination))
                             {
                                 ensure_buffer_state(cl, &mut buf_states, dst, RS_COPY_DEST);
                                 let qtype = match q.inner.ty {
@@ -4710,5 +4692,143 @@ impl HalSurfaceTexture {
             }
         }
         Ok(())
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Platform dispatch unwrap/wrap helpers (DX12-only direct vs Windows dual-backend enum)
+// ---------------------------------------------------------------------------
+
+#[cfg(not(feature = "vulkan"))]
+#[inline]
+fn dx12_buf(b: &crate::hal::HalBuffer) -> Option<&HalBuffer> {
+    Some(b)
+}
+#[cfg(feature = "vulkan")]
+#[inline]
+fn dx12_buf(b: &crate::hal::HalBuffer) -> Option<&HalBuffer> {
+    match b {
+        crate::hal::HalBuffer::Dx12(v) => Some(v),
+        _ => None,
+    }
+}
+
+#[cfg(not(feature = "vulkan"))]
+#[inline]
+fn wrap_dx12_buf(b: HalBuffer) -> crate::hal::HalBuffer {
+    b
+}
+#[cfg(feature = "vulkan")]
+#[inline]
+fn wrap_dx12_buf(b: HalBuffer) -> crate::hal::HalBuffer {
+    crate::hal::HalBuffer::Dx12(b)
+}
+
+#[cfg(not(feature = "vulkan"))]
+#[inline]
+fn dx12_tex(t: &crate::hal::HalTexture) -> Option<&HalTexture> {
+    Some(t)
+}
+#[cfg(feature = "vulkan")]
+#[inline]
+fn dx12_tex(t: &crate::hal::HalTexture) -> Option<&HalTexture> {
+    match t {
+        crate::hal::HalTexture::Dx12(v) => Some(v),
+        _ => None,
+    }
+}
+
+#[cfg(not(feature = "vulkan"))]
+#[inline]
+fn wrap_dx12_tex(t: HalTexture) -> crate::hal::HalTexture {
+    t
+}
+#[cfg(feature = "vulkan")]
+#[inline]
+fn wrap_dx12_tex(t: HalTexture) -> crate::hal::HalTexture {
+    crate::hal::HalTexture::Dx12(t)
+}
+
+#[cfg(not(feature = "vulkan"))]
+#[inline]
+fn dx12_view(v: &crate::hal::HalTextureView) -> Option<&HalTextureView> {
+    Some(v)
+}
+#[cfg(feature = "vulkan")]
+#[inline]
+fn dx12_view(v: &crate::hal::HalTextureView) -> Option<&HalTextureView> {
+    match v {
+        crate::hal::HalTextureView::Dx12(x) => Some(x),
+        _ => None,
+    }
+}
+
+#[cfg(not(feature = "vulkan"))]
+#[inline]
+fn dx12_sampler(s: &crate::hal::HalSampler) -> Option<&HalSampler> {
+    Some(s)
+}
+#[cfg(feature = "vulkan")]
+#[inline]
+fn dx12_sampler(s: &crate::hal::HalSampler) -> Option<&HalSampler> {
+    match s {
+        crate::hal::HalSampler::Dx12(x) => Some(x),
+        _ => None,
+    }
+}
+
+#[cfg(not(feature = "vulkan"))]
+#[inline]
+fn dx12_query(q: &crate::hal::HalQuerySet) -> Option<&HalQuerySet> {
+    Some(q)
+}
+#[cfg(feature = "vulkan")]
+#[inline]
+fn dx12_query(q: &crate::hal::HalQuerySet) -> Option<&HalQuerySet> {
+    match q {
+        crate::hal::HalQuerySet::Dx12(x) => Some(x),
+        _ => None,
+    }
+}
+
+#[cfg(not(feature = "vulkan"))]
+#[inline]
+fn dx12_shader(s: &crate::hal::HalShaderModule) -> Option<&HalShaderModule> {
+    Some(s)
+}
+#[cfg(feature = "vulkan")]
+#[inline]
+fn dx12_shader(s: &crate::hal::HalShaderModule) -> Option<&HalShaderModule> {
+    match s {
+        crate::hal::HalShaderModule::Dx12(x) => Some(x),
+        _ => None,
+    }
+}
+
+#[cfg(not(feature = "vulkan"))]
+#[inline]
+fn dx12_rpipe(p: &crate::hal::HalRenderPipeline) -> Option<&HalRenderPipeline> {
+    Some(p)
+}
+#[cfg(feature = "vulkan")]
+#[inline]
+fn dx12_rpipe(p: &crate::hal::HalRenderPipeline) -> Option<&HalRenderPipeline> {
+    match p {
+        crate::hal::HalRenderPipeline::Dx12(x) => Some(x),
+        _ => None,
+    }
+}
+
+#[cfg(not(feature = "vulkan"))]
+#[inline]
+fn dx12_cpipe(p: &crate::hal::HalComputePipeline) -> Option<&HalComputePipeline> {
+    Some(p)
+}
+#[cfg(feature = "vulkan")]
+#[inline]
+fn dx12_cpipe(p: &crate::hal::HalComputePipeline) -> Option<&HalComputePipeline> {
+    match p {
+        crate::hal::HalComputePipeline::Dx12(x) => Some(x),
+        _ => None,
     }
 }

@@ -1,0 +1,528 @@
+//! WebAssembly (`js-wasm32`) multi-backend HAL dispatcher supporting both Browser WebGPU
+//! (`Backends::BROWSER_WEBGPU`) and Browser WebGL2 (`Backends::BROWSER_WEBGL`).
+
+use crate::{
+    error::{GpuError, GpuResult},
+    hal::{RecordedCommand, webgl, webgpu},
+    types::{
+        AdapterInfo, Backends, BlasDescriptor, BufferDescriptor, CompositeAlphaMode,
+        ComputePipelineDescriptor, DeviceDescriptor, Extent3d, Features, Limits, Origin3d,
+        PresentMode, QuerySetDescriptor, RenderPipelineDescriptor, RequestAdapterOptions,
+        SamplerDescriptor, ShaderSource, SurfaceCapabilities, SurfaceConfiguration, SurfaceTarget,
+        TexelCopyBufferLayout, TextureDescriptor, TextureFormat, TextureViewDescriptor,
+        TlasDescriptor,
+    },
+};
+
+#[derive(Clone)]
+pub(crate) struct HalInstance {
+    webgpu: Option<webgpu::HalInstance>,
+    webgl: Option<webgl::HalInstance>,
+}
+
+#[derive(Clone)]
+pub(crate) enum HalAdapter {
+    WebGpu(webgpu::HalAdapter),
+    WebGl(webgl::HalAdapter),
+}
+
+#[derive(Clone)]
+pub(crate) enum HalDevice {
+    WebGpu(webgpu::HalDevice),
+    WebGl(webgl::HalDevice),
+}
+
+#[derive(Clone)]
+pub(crate) enum HalBuffer {
+    WebGpu(webgpu::HalBuffer),
+    WebGl(webgl::HalBuffer),
+}
+
+#[derive(Clone)]
+pub(crate) enum HalTexture {
+    WebGpu(webgpu::HalTexture),
+    WebGl(webgl::HalTexture),
+}
+
+#[derive(Clone)]
+pub(crate) enum HalTextureView {
+    WebGpu(webgpu::HalTextureView),
+    WebGl(webgl::HalTextureView),
+}
+
+#[derive(Clone)]
+pub(crate) enum HalSampler {
+    WebGpu(webgpu::HalSampler),
+    WebGl(webgl::HalSampler),
+}
+
+#[derive(Clone)]
+pub(crate) enum HalQuerySet {
+    WebGpu(webgpu::HalQuerySet),
+    WebGl(webgl::HalQuerySet),
+}
+
+#[derive(Clone)]
+pub(crate) enum HalBlas {
+    WebGpu(webgpu::HalBlas),
+    WebGl(webgl::HalBlas),
+}
+
+#[derive(Clone)]
+pub(crate) enum HalTlas {
+    WebGpu(webgpu::HalTlas),
+    WebGl(webgl::HalTlas),
+}
+
+#[derive(Clone)]
+pub(crate) enum HalShaderModule {
+    WebGpu(webgpu::HalShaderModule),
+    WebGl(webgl::HalShaderModule),
+}
+
+#[derive(Clone)]
+pub(crate) enum HalRenderPipeline {
+    WebGpu(webgpu::HalRenderPipeline),
+    WebGl(webgl::HalRenderPipeline),
+}
+
+#[derive(Clone)]
+pub(crate) enum HalComputePipeline {
+    WebGpu(webgpu::HalComputePipeline),
+    WebGl(webgl::HalComputePipeline),
+}
+
+pub(crate) enum HalSurface {
+    WebGpu(webgpu::HalSurface),
+    WebGl(webgl::HalSurface),
+}
+
+pub(crate) enum HalSurfaceTexture {
+    WebGpu(webgpu::HalSurfaceTexture),
+    WebGl(webgl::HalSurfaceTexture),
+}
+
+fn backend_mismatch() -> GpuError {
+    GpuError::Validation("WebGPU/WebGL2 resource backend mismatch".to_string())
+}
+
+impl HalBuffer {
+    pub(crate) fn as_webgpu(&self) -> GpuResult<&webgpu::HalBuffer> {
+        match self {
+            HalBuffer::WebGpu(b) => Ok(b),
+            HalBuffer::WebGl(_) => Err(backend_mismatch()),
+        }
+    }
+
+    pub(crate) fn as_webgl(&self) -> GpuResult<&webgl::HalBuffer> {
+        match self {
+            HalBuffer::WebGl(b) => Ok(b),
+            HalBuffer::WebGpu(_) => Err(backend_mismatch()),
+        }
+    }
+}
+
+impl HalTexture {
+    pub(crate) fn as_webgpu(&self) -> GpuResult<&webgpu::HalTexture> {
+        match self {
+            HalTexture::WebGpu(t) => Ok(t),
+            HalTexture::WebGl(_) => Err(backend_mismatch()),
+        }
+    }
+}
+
+impl HalTextureView {
+    pub(crate) fn as_webgpu(&self) -> GpuResult<&webgpu::HalTextureView> {
+        match self {
+            HalTextureView::WebGpu(v) => Ok(v),
+            HalTextureView::WebGl(_) => Err(backend_mismatch()),
+        }
+    }
+
+    pub(crate) fn as_webgl(&self) -> GpuResult<&webgl::HalTextureView> {
+        match self {
+            HalTextureView::WebGl(v) => Ok(v),
+            HalTextureView::WebGpu(_) => Err(backend_mismatch()),
+        }
+    }
+}
+
+impl HalSampler {
+    pub(crate) fn as_webgpu(&self) -> GpuResult<&webgpu::HalSampler> {
+        match self {
+            HalSampler::WebGpu(s) => Ok(s),
+            HalSampler::WebGl(_) => Err(backend_mismatch()),
+        }
+    }
+
+    pub(crate) fn as_webgl(&self) -> GpuResult<&webgl::HalSampler> {
+        match self {
+            HalSampler::WebGl(s) => Ok(s),
+            HalSampler::WebGpu(_) => Err(backend_mismatch()),
+        }
+    }
+}
+
+impl HalQuerySet {
+    pub(crate) fn as_webgpu(&self) -> GpuResult<&webgpu::HalQuerySet> {
+        match self {
+            HalQuerySet::WebGpu(q) => Ok(q),
+            HalQuerySet::WebGl(_) => Err(backend_mismatch()),
+        }
+    }
+}
+
+impl HalShaderModule {
+    pub(crate) fn as_webgpu(&self) -> GpuResult<&webgpu::HalShaderModule> {
+        match self {
+            HalShaderModule::WebGpu(m) => Ok(m),
+            HalShaderModule::WebGl(_) => Err(backend_mismatch()),
+        }
+    }
+
+    pub(crate) fn as_webgl(&self) -> GpuResult<&webgl::HalShaderModule> {
+        match self {
+            HalShaderModule::WebGl(m) => Ok(m),
+            HalShaderModule::WebGpu(_) => Err(backend_mismatch()),
+        }
+    }
+}
+
+impl HalRenderPipeline {
+    pub(crate) fn as_webgpu(&self) -> GpuResult<&webgpu::HalRenderPipeline> {
+        match self {
+            HalRenderPipeline::WebGpu(p) => Ok(p),
+            HalRenderPipeline::WebGl(_) => Err(backend_mismatch()),
+        }
+    }
+
+    pub(crate) fn as_webgl(&self) -> GpuResult<&webgl::HalRenderPipeline> {
+        match self {
+            HalRenderPipeline::WebGl(p) => Ok(p),
+            HalRenderPipeline::WebGpu(_) => Err(backend_mismatch()),
+        }
+    }
+}
+
+impl HalComputePipeline {
+    pub(crate) fn as_webgpu(&self) -> GpuResult<&webgpu::HalComputePipeline> {
+        match self {
+            HalComputePipeline::WebGpu(p) => Ok(p),
+            HalComputePipeline::WebGl(_) => Err(backend_mismatch()),
+        }
+    }
+}
+
+impl HalInstance {
+    pub(crate) fn new(backends: Backends) -> HalInstance {
+        let webgpu = if backends.contains(Backends::BROWSER_WEBGPU) {
+            Some(webgpu::HalInstance::new(backends))
+        } else {
+            None
+        };
+        let webgl = if backends.contains(Backends::BROWSER_WEBGL) {
+            Some(webgl::HalInstance::new(backends))
+        } else {
+            None
+        };
+        HalInstance { webgpu, webgl }
+    }
+
+    pub(crate) fn enumerate_adapters(&self) -> Vec<HalAdapter> {
+        let mut out = Vec::new();
+        if let Some(ref w) = self.webgpu {
+            for a in w.enumerate_adapters() {
+                out.push(HalAdapter::WebGpu(a));
+            }
+        }
+        if let Some(ref gl) = self.webgl {
+            for a in gl.enumerate_adapters() {
+                out.push(HalAdapter::WebGl(a));
+            }
+        }
+        out
+    }
+
+    pub(crate) fn request_adapter(&self, options: &RequestAdapterOptions) -> GpuResult<HalAdapter> {
+        if let Some(ref w) = self.webgpu {
+            if let Ok(a) = w.request_adapter(options) {
+                return Ok(HalAdapter::WebGpu(a));
+            }
+        }
+        if let Some(ref gl) = self.webgl {
+            return gl.request_adapter(options).map(HalAdapter::WebGl);
+        }
+        Err(GpuError::NoAdapter(
+            "no browser WebGPU or WebGL2 adapter available".to_string(),
+        ))
+    }
+
+    pub(crate) fn create_surface(&self, target: SurfaceTarget) -> GpuResult<HalSurface> {
+        if let Some(ref w) = self.webgpu {
+            if !w.enumerate_adapters().is_empty() {
+                if let Ok(s) = w.create_surface(target) {
+                    return Ok(HalSurface::WebGpu(s));
+                }
+            }
+        }
+        if let Some(ref gl) = self.webgl {
+            return gl.create_surface(target).map(HalSurface::WebGl);
+        }
+        Err(GpuError::SurfaceError(
+            "no active browser GPU backend to create surface".to_string(),
+        ))
+    }
+}
+
+impl HalAdapter {
+    pub(crate) fn get_info(&self) -> AdapterInfo {
+        match self {
+            HalAdapter::WebGpu(a) => a.get_info(),
+            HalAdapter::WebGl(a) => a.get_info(),
+        }
+    }
+
+    pub(crate) fn limits(&self) -> Limits {
+        match self {
+            HalAdapter::WebGpu(a) => a.limits(),
+            HalAdapter::WebGl(a) => a.limits(),
+        }
+    }
+
+    pub(crate) fn features(&self) -> Features {
+        match self {
+            HalAdapter::WebGpu(a) => a.features(),
+            HalAdapter::WebGl(a) => a.features(),
+        }
+    }
+
+    pub(crate) fn request_device(&self, desc: &DeviceDescriptor) -> GpuResult<HalDevice> {
+        match self {
+            HalAdapter::WebGpu(a) => a.request_device(desc).map(HalDevice::WebGpu),
+            HalAdapter::WebGl(a) => a.request_device(desc).map(HalDevice::WebGl),
+        }
+    }
+}
+
+impl HalDevice {
+    pub(crate) fn create_buffer(&self, desc: &BufferDescriptor) -> GpuResult<HalBuffer> {
+        match self {
+            HalDevice::WebGpu(d) => d.create_buffer(desc).map(HalBuffer::WebGpu),
+            HalDevice::WebGl(d) => d.create_buffer(desc).map(HalBuffer::WebGl),
+        }
+    }
+
+    pub(crate) fn create_buffer_with_data(
+        &self,
+        desc: &BufferDescriptor,
+        data: &[u8],
+    ) -> GpuResult<HalBuffer> {
+        match self {
+            HalDevice::WebGpu(d) => d.create_buffer_with_data(desc, data).map(HalBuffer::WebGpu),
+            HalDevice::WebGl(d) => d.create_buffer_with_data(desc, data).map(HalBuffer::WebGl),
+        }
+    }
+
+    pub(crate) fn create_texture(&self, desc: &TextureDescriptor) -> GpuResult<HalTexture> {
+        match self {
+            HalDevice::WebGpu(d) => d.create_texture(desc).map(HalTexture::WebGpu),
+            HalDevice::WebGl(d) => d.create_texture(desc).map(HalTexture::WebGl),
+        }
+    }
+
+    pub(crate) fn create_sampler(&self, desc: &SamplerDescriptor) -> GpuResult<HalSampler> {
+        match self {
+            HalDevice::WebGpu(d) => d.create_sampler(desc).map(HalSampler::WebGpu),
+            HalDevice::WebGl(d) => d.create_sampler(desc).map(HalSampler::WebGl),
+        }
+    }
+
+    pub(crate) fn create_query_set(&self, desc: &QuerySetDescriptor) -> GpuResult<HalQuerySet> {
+        match self {
+            HalDevice::WebGpu(d) => d.create_query_set(desc).map(HalQuerySet::WebGpu),
+            HalDevice::WebGl(d) => d.create_query_set(desc).map(HalQuerySet::WebGl),
+        }
+    }
+
+    pub(crate) fn create_blas(&self, desc: &BlasDescriptor) -> GpuResult<HalBlas> {
+        match self {
+            HalDevice::WebGpu(d) => d.create_blas(desc).map(HalBlas::WebGpu),
+            HalDevice::WebGl(d) => d.create_blas(desc).map(HalBlas::WebGl),
+        }
+    }
+
+    pub(crate) fn create_tlas(&self, desc: &TlasDescriptor) -> GpuResult<HalTlas> {
+        match self {
+            HalDevice::WebGpu(d) => d.create_tlas(desc).map(HalTlas::WebGpu),
+            HalDevice::WebGl(d) => d.create_tlas(desc).map(HalTlas::WebGl),
+        }
+    }
+
+    pub(crate) fn create_shader_module(
+        &self,
+        label: Option<&str>,
+        source: &ShaderSource,
+    ) -> GpuResult<HalShaderModule> {
+        match self {
+            HalDevice::WebGpu(d) => d
+                .create_shader_module(label, source)
+                .map(HalShaderModule::WebGpu),
+            HalDevice::WebGl(d) => d
+                .create_shader_module(label, source)
+                .map(HalShaderModule::WebGl),
+        }
+    }
+
+    pub(crate) fn create_render_pipeline(
+        &self,
+        desc: &RenderPipelineDescriptor,
+    ) -> GpuResult<HalRenderPipeline> {
+        match self {
+            HalDevice::WebGpu(d) => d
+                .create_render_pipeline(desc)
+                .map(HalRenderPipeline::WebGpu),
+            HalDevice::WebGl(d) => d.create_render_pipeline(desc).map(HalRenderPipeline::WebGl),
+        }
+    }
+
+    pub(crate) fn create_compute_pipeline(
+        &self,
+        desc: &ComputePipelineDescriptor,
+    ) -> GpuResult<HalComputePipeline> {
+        match self {
+            HalDevice::WebGpu(d) => d
+                .create_compute_pipeline(desc)
+                .map(HalComputePipeline::WebGpu),
+            HalDevice::WebGl(d) => d
+                .create_compute_pipeline(desc)
+                .map(HalComputePipeline::WebGl),
+        }
+    }
+
+    pub(crate) fn write_buffer(
+        &self,
+        buffer: &HalBuffer,
+        offset: u64,
+        data: &[u8],
+    ) -> GpuResult<()> {
+        match (self, buffer) {
+            (HalDevice::WebGpu(d), HalBuffer::WebGpu(b)) => d.write_buffer(b, offset, data),
+            (HalDevice::WebGl(d), HalBuffer::WebGl(b)) => d.write_buffer(b, offset, data),
+            _ => Err(backend_mismatch()),
+        }
+    }
+
+    pub(crate) fn write_texture(
+        &self,
+        dst: &HalTexture,
+        mip_level: u32,
+        origin: Origin3d,
+        data: &[u8],
+        layout: TexelCopyBufferLayout,
+        size: Extent3d,
+    ) -> GpuResult<()> {
+        match (self, dst) {
+            (HalDevice::WebGpu(d), HalTexture::WebGpu(t)) => {
+                d.write_texture(t, mip_level, origin, data, layout, size)
+            }
+            (HalDevice::WebGl(d), HalTexture::WebGl(t)) => {
+                d.write_texture(t, mip_level, origin, data, layout, size)
+            }
+            _ => Err(backend_mismatch()),
+        }
+    }
+
+    pub(crate) fn read_buffer_blocking(
+        &self,
+        buffer: &HalBuffer,
+        offset: u64,
+        size: u64,
+    ) -> GpuResult<Vec<u8>> {
+        match (self, buffer) {
+            (HalDevice::WebGpu(d), HalBuffer::WebGpu(b)) => d.read_buffer_blocking(b, offset, size),
+            (HalDevice::WebGl(d), HalBuffer::WebGl(b)) => d.read_buffer_blocking(b, offset, size),
+            _ => Err(backend_mismatch()),
+        }
+    }
+
+    pub(crate) fn submit(&self, command_buffers: &[Vec<RecordedCommand>]) -> GpuResult<()> {
+        match self {
+            HalDevice::WebGpu(d) => d.submit(command_buffers),
+            HalDevice::WebGl(d) => d.submit(command_buffers),
+        }
+    }
+
+    pub(crate) fn poll_wait(&self) {
+        match self {
+            HalDevice::WebGpu(d) => d.poll_wait(),
+            HalDevice::WebGl(d) => d.poll_wait(),
+        }
+    }
+}
+
+impl HalBuffer {
+    pub(crate) fn write_mapped(&self, offset: u64, data: &[u8]) -> GpuResult<()> {
+        match self {
+            HalBuffer::WebGpu(b) => b.write_mapped(offset, data),
+            HalBuffer::WebGl(b) => b.write_mapped(offset, data),
+        }
+    }
+}
+
+impl HalTexture {
+    pub(crate) fn create_view(&self, desc: &TextureViewDescriptor) -> GpuResult<HalTextureView> {
+        match self {
+            HalTexture::WebGpu(t) => t.create_view(desc).map(HalTextureView::WebGpu),
+            HalTexture::WebGl(t) => t.create_view(desc).map(HalTextureView::WebGl),
+        }
+    }
+}
+
+impl HalSurface {
+    pub(crate) fn get_capabilities(&self, adapter: &HalAdapter) -> SurfaceCapabilities {
+        match (self, adapter) {
+            (HalSurface::WebGpu(s), HalAdapter::WebGpu(a)) => s.get_capabilities(a),
+            (HalSurface::WebGl(s), HalAdapter::WebGl(a)) => s.get_capabilities(a),
+            _ => SurfaceCapabilities {
+                formats: vec![TextureFormat::Rgba8Unorm],
+                present_modes: vec![PresentMode::Fifo],
+                alpha_modes: vec![CompositeAlphaMode::Opaque],
+            },
+        }
+    }
+
+    pub(crate) fn configure(
+        &mut self,
+        device: &HalDevice,
+        config: &SurfaceConfiguration,
+    ) -> GpuResult<()> {
+        match (self, device) {
+            (HalSurface::WebGpu(s), HalDevice::WebGpu(d)) => s.configure(d, config),
+            (HalSurface::WebGl(s), HalDevice::WebGl(d)) => s.configure(d, config),
+            _ => Err(backend_mismatch()),
+        }
+    }
+
+    pub(crate) fn get_current_texture(&self) -> GpuResult<HalSurfaceTexture> {
+        match self {
+            HalSurface::WebGpu(s) => s.get_current_texture().map(HalSurfaceTexture::WebGpu),
+            HalSurface::WebGl(s) => s.get_current_texture().map(HalSurfaceTexture::WebGl),
+        }
+    }
+}
+
+impl HalSurfaceTexture {
+    pub(crate) fn create_view(&self, format: TextureFormat) -> HalTextureView {
+        match self {
+            HalSurfaceTexture::WebGpu(t) => HalTextureView::WebGpu(t.create_view(format)),
+            HalSurfaceTexture::WebGl(t) => HalTextureView::WebGl(t.create_view(format)),
+        }
+    }
+
+    pub(crate) fn present(self) -> GpuResult<()> {
+        match self {
+            HalSurfaceTexture::WebGpu(t) => t.present(),
+            HalSurfaceTexture::WebGl(t) => t.present(),
+        }
+    }
+}

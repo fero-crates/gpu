@@ -1997,14 +1997,14 @@ pub(crate) struct HalSurfaceTexture {
 }
 
 // ---------------------------------------------------------------------------
-// Platform dispatch unwrap/wrap helpers (Linux/Android direct vs Windows enum)
+// Platform dispatch unwrap/wrap helpers (direct single-backend vs Windows dual-backend enum)
 // ---------------------------------------------------------------------------
 
-#[cfg(any(target_os = "linux", target_os = "android"))]
+#[cfg(not(all(target_os = "windows", feature = "dx12")))]
 fn vk_buf(b: &crate::hal::HalBuffer) -> Option<&HalBuffer> {
     Some(b)
 }
-#[cfg(target_os = "windows")]
+#[cfg(all(target_os = "windows", feature = "dx12"))]
 fn vk_buf(b: &crate::hal::HalBuffer) -> Option<&HalBuffer> {
     match b {
         crate::hal::HalBuffer::Vulkan(v) => Some(v),
@@ -2012,20 +2012,20 @@ fn vk_buf(b: &crate::hal::HalBuffer) -> Option<&HalBuffer> {
     }
 }
 
-#[cfg(any(target_os = "linux", target_os = "android"))]
+#[cfg(not(all(target_os = "windows", feature = "dx12")))]
 fn wrap_vk_buf(b: HalBuffer) -> crate::hal::HalBuffer {
     b
 }
-#[cfg(target_os = "windows")]
+#[cfg(all(target_os = "windows", feature = "dx12"))]
 fn wrap_vk_buf(b: HalBuffer) -> crate::hal::HalBuffer {
     crate::hal::HalBuffer::Vulkan(b)
 }
 
-#[cfg(any(target_os = "linux", target_os = "android"))]
+#[cfg(not(all(target_os = "windows", feature = "dx12")))]
 fn vk_tex(t: &crate::hal::HalTexture) -> Option<&HalTexture> {
     Some(t)
 }
-#[cfg(target_os = "windows")]
+#[cfg(all(target_os = "windows", feature = "dx12"))]
 fn vk_tex(t: &crate::hal::HalTexture) -> Option<&HalTexture> {
     match t {
         crate::hal::HalTexture::Vulkan(v) => Some(v),
@@ -2033,20 +2033,20 @@ fn vk_tex(t: &crate::hal::HalTexture) -> Option<&HalTexture> {
     }
 }
 
-#[cfg(any(target_os = "linux", target_os = "android"))]
+#[cfg(not(all(target_os = "windows", feature = "dx12")))]
 fn wrap_vk_tex(t: HalTexture) -> crate::hal::HalTexture {
     t
 }
-#[cfg(target_os = "windows")]
+#[cfg(all(target_os = "windows", feature = "dx12"))]
 fn wrap_vk_tex(t: HalTexture) -> crate::hal::HalTexture {
     crate::hal::HalTexture::Vulkan(t)
 }
 
-#[cfg(any(target_os = "linux", target_os = "android"))]
+#[cfg(not(all(target_os = "windows", feature = "dx12")))]
 fn vk_view(v: &crate::hal::HalTextureView) -> Option<&HalTextureView> {
     Some(v)
 }
-#[cfg(target_os = "windows")]
+#[cfg(all(target_os = "windows", feature = "dx12"))]
 fn vk_view(v: &crate::hal::HalTextureView) -> Option<&HalTextureView> {
     match v {
         crate::hal::HalTextureView::Vulkan(x) => Some(x),
@@ -2054,11 +2054,11 @@ fn vk_view(v: &crate::hal::HalTextureView) -> Option<&HalTextureView> {
     }
 }
 
-#[cfg(any(target_os = "linux", target_os = "android"))]
+#[cfg(not(all(target_os = "windows", feature = "dx12")))]
 fn vk_sampler(s: &crate::hal::HalSampler) -> Option<&HalSampler> {
     Some(s)
 }
-#[cfg(target_os = "windows")]
+#[cfg(all(target_os = "windows", feature = "dx12"))]
 fn vk_sampler(s: &crate::hal::HalSampler) -> Option<&HalSampler> {
     match s {
         crate::hal::HalSampler::Vulkan(x) => Some(x),
@@ -2066,11 +2066,11 @@ fn vk_sampler(s: &crate::hal::HalSampler) -> Option<&HalSampler> {
     }
 }
 
-#[cfg(any(target_os = "linux", target_os = "android"))]
+#[cfg(not(all(target_os = "windows", feature = "dx12")))]
 fn vk_query(q: &crate::hal::HalQuerySet) -> Option<&HalQuerySet> {
     Some(q)
 }
-#[cfg(target_os = "windows")]
+#[cfg(all(target_os = "windows", feature = "dx12"))]
 fn vk_query(q: &crate::hal::HalQuerySet) -> Option<&HalQuerySet> {
     match q {
         crate::hal::HalQuerySet::Vulkan(x) => Some(x),
@@ -2078,11 +2078,11 @@ fn vk_query(q: &crate::hal::HalQuerySet) -> Option<&HalQuerySet> {
     }
 }
 
-#[cfg(any(target_os = "linux", target_os = "android"))]
+#[cfg(not(all(target_os = "windows", feature = "dx12")))]
 fn vk_shader(s: &crate::hal::HalShaderModule) -> Option<&HalShaderModule> {
     Some(s)
 }
-#[cfg(target_os = "windows")]
+#[cfg(all(target_os = "windows", feature = "dx12"))]
 fn vk_shader(s: &crate::hal::HalShaderModule) -> Option<&HalShaderModule> {
     match s {
         crate::hal::HalShaderModule::Vulkan(x) => Some(x),
@@ -2090,11 +2090,11 @@ fn vk_shader(s: &crate::hal::HalShaderModule) -> Option<&HalShaderModule> {
     }
 }
 
-#[cfg(any(target_os = "linux", target_os = "android"))]
+#[cfg(not(all(target_os = "windows", feature = "dx12")))]
 fn vk_rpipe(p: &crate::hal::HalRenderPipeline) -> Option<&HalRenderPipeline> {
     Some(p)
 }
-#[cfg(target_os = "windows")]
+#[cfg(all(target_os = "windows", feature = "dx12"))]
 fn vk_rpipe(p: &crate::hal::HalRenderPipeline) -> Option<&HalRenderPipeline> {
     match p {
         crate::hal::HalRenderPipeline::Vulkan(x) => Some(x),
@@ -2102,11 +2102,11 @@ fn vk_rpipe(p: &crate::hal::HalRenderPipeline) -> Option<&HalRenderPipeline> {
     }
 }
 
-#[cfg(any(target_os = "linux", target_os = "android"))]
+#[cfg(not(all(target_os = "windows", feature = "dx12")))]
 fn vk_cpipe(p: &crate::hal::HalComputePipeline) -> Option<&HalComputePipeline> {
     Some(p)
 }
-#[cfg(target_os = "windows")]
+#[cfg(all(target_os = "windows", feature = "dx12"))]
 fn vk_cpipe(p: &crate::hal::HalComputePipeline) -> Option<&HalComputePipeline> {
     match p {
         crate::hal::HalComputePipeline::Vulkan(x) => Some(x),

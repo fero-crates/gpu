@@ -1,0 +1,920 @@
+//! Strict W3C WGSL 1.0 semantic validation shared across all shader backends (Metal, Vulkan,
+//! DX12, WebGL2) following the WebGPU Conformance Test Suite (`src/webgpu/shader/validation/`).
+//!
+//! Enforces spec compliance at parse/compile time so invalid shaders are rejected consistently on
+//! every backend rather than slipping past lenient native drivers and failing only on browser
+//! WebGPU.
+
+use std::collections::{HashMap, HashSet};
+
+use crate::{
+    error::{GpuError, GpuResult},
+    shader::parser::{
+        AddressSpace, Attr, Expr, FuncDecl, Module, ShaderStage, Stmt, StructDecl, TypeArg,
+        TypeExpr, parse_u32_lit,
+    },
+};
+
+/// Runs strict WGSL 1.0 semantic checks on a parsed [`Module`].
+pub(crate) fn validate_module(module: &Module) -> GpuResult<()> {
+    // -----------------------------------------------------------------------
+    // 1. WGSL §5 Declarations & Resource Bindings (`decl/`)
+    // -----------------------------------------------------------------------
+    let mut top_names: HashSet<&str> = HashSet::new();
+    let mut struct_map: HashMap<&str, &StructDecl> = HashMap::new();
+    for a in module.aliases.iter() {
+        if !top_names.insert(a.name.as_str()) {
+            return Err(err_val(
+                format!(
+                "duplicate top-level declaration `{}`",
+                a.name
+            ),
+            ));
+        }
+    }
+    for s in module.structs.iter() {
+        if !top_names.insert(s.name.as_str()) {
+            return Err(err_val(
+                format!(
+                "duplicate top-level declaration `{}`",
+                s.name
+            ),
+            ));
+        }
+        let mut fields: HashSet<&str> = HashSet::new();
+        for f in s.fields.iter() {
+            if !fields.insert(f.name.as_str()) {
+                return Err(err_val(
+                    format!(
+                    "duplicate field `{}` in struct `{}`",
+                    f.name, s.name
+                ),
+                ));
+            }
+        }
+        struct_map.insert(s.name.as_str(), s);
+    }
+
+    let mut seen_bindings: HashSet<(u32, u32)> = HashSet::new();
+    let mut readonly_globals: HashSet<&str> = HashSet::new();
+    let mut global_arrays: HashMap<&str, Option<u32>> = HashMap::new();
+
+    for g in module.globals.iter() {
+        if !top_names.insert(g.name.as_str()) {
+            return Err(err_val(
+                format!(
+                "duplicate top-level declaration `{}`",
+                g.name
+            ),
+            ));
+        }
+        let mut grp: Option<u32> = None;
+        let mut bnd: Option<u32> = None;
+        for a in g.attrs.iter() {
+            if a.name == "group" {
+                grp = a.args.first().and_then(|s| parse_u32_lit(s));
+            } else if a.name == "binding" {
+                bnd = a.args.first().and_then(|s| parse_u32_lit(s));
+            }
+        }
+
+        let is_handle = g.ty.name.starts_with("texture_")
+            || g.ty.name == "sampler"
+            || g.ty.name == "sampler_comparison"
+            || g.ty.name == "binding_array"
+            || g.ty.name == "acceleration_structure";
+        let needs_binding = is_handle
+            || g.space == AddressSpace::Uniform
+            || g.space == AddressSpace::StorageRead
+            || g.space == AddressSpace::StorageReadWrite;
+
+        if needs_binding && (grp.is_none() || bnd.is_none()) {
+            return Err(err_val(
+                format!(
+                "resource variable `{}` must declare both @group and @binding attributes",
+                g.name
+            ),
+            ));
+        }
+        if let (Some(gr), Some(bi)) = (grp, bnd) {
+            if !seen_bindings.insert((gr, bi)) {
+                return Err(err_val(
+                    format!(
+                    "duplicate @group({}) @binding({}) on `{}`",
+                    gr, bi, g.name
+                ),
+                ));
+            }
+        }
+        if g.space == AddressSpace::Uniform || g.space == AddressSpace::StorageRead || is_handle {
+            readonly_globals.insert(g.name.as_str());
+        }
+        if g.ty.name == "array" {
+            global_arrays.insert(g.name.as_str(), fixed_array_len(&g.ty));
+        }
+    }
+
+    // Track module-level `const` bindings and whether they have array type.
+    let mut const_names: HashSet<String> = HashSet::new();
+    let mut const_arrays: HashMap<String, Option<u32>> = HashMap::new();
+    for c in module.consts.iter() {
+        if !top_names.insert(c.name.as_str()) {
+            return Err(err_val(
+                format!(
+                "duplicate top-level declaration `{}`",
+                c.name
+            ),
+            ));
+        }
+        const_names.insert(c.name.clone());
+        if let Some(len) =
+            c.ty.as_ref()
+                .and_then(array_len_opt)
+                .or_else(|| expr_array_len(&c.value))
+        {
+            const_arrays.insert(c.name.clone(), len);
+        }
+    }
+
+    let mut fn_map: HashMap<&str, &FuncDecl> = HashMap::new();
+    for f in module.functions.iter() {
+        if !top_names.insert(f.name.as_str()) {
+            return Err(err_val(
+                format!(
+                "duplicate top-level declaration `{}`",
+                f.name
+            ),
+            ));
+        }
+        fn_map.insert(f.name.as_str(), f);
+    }
+
+    // -----------------------------------------------------------------------
+    // 2. WGSL §12.1 No Recursion (`functions/`)
+    // -----------------------------------------------------------------------
+    let mut call_graph: HashMap<&str, Vec<&str>> = HashMap::new();
+    for f in module.functions.iter() {
+        let mut callees: Vec<&str> = Vec::new();
+        collect_stmt_calls(&f.body, &fn_map, &mut callees);
+        call_graph.insert(f.name.as_str(), callees);
+    }
+    for f in module.functions.iter() {
+        let mut visiting: HashSet<&str> = HashSet::new();
+        check_recursion(f.name.as_str(), &call_graph, &mut visiting)?;
+    }
+
+    // -----------------------------------------------------------------------
+    // 3. WGSL §12.3 Entry Points, Pipeline I/O, Statements & Expressions
+    // -----------------------------------------------------------------------
+    let ctx = ValCtx {
+        structs: &struct_map,
+        readonly_globals: &readonly_globals,
+        global_arrays: &global_arrays,
+        const_names: &const_names,
+        const_arrays: &const_arrays,
+    };
+
+    for func in module.functions.iter() {
+        validate_entry_interface(func, &struct_map)?;
+
+        let mut scopes: Vec<HashMap<String, BindingInfo>> = Vec::new();
+        let mut root = HashMap::new();
+        for p in func.params.iter() {
+            if root.contains_key(&p.name) {
+                return Err(err_val(
+                    format!(
+                    "duplicate parameter `{}` in function `{}`",
+                    p.name, func.name
+                ),
+                ));
+            }
+            root.insert(
+                p.name.clone(),
+                BindingInfo {
+                    is_immutable: true,
+                    array_len: array_len_opt(&p.ty),
+                },
+            );
+        }
+        scopes.push(root);
+
+        let flow = FlowCtx {
+            stage: func.stage,
+            has_return_ty: func.ret_ty.is_some(),
+            in_loop: false,
+            in_switch: false,
+        };
+        validate_stmts(&func.body, &ctx, flow, &mut scopes)?;
+    }
+
+    Ok(())
+}
+
+fn err_val(msg: String) -> GpuError {
+    GpuError::ShaderCompilation(format!("WGSL validation error: {}", msg))
+}
+
+struct ValCtx<'a> {
+    structs: &'a HashMap<&'a str, &'a StructDecl>,
+    readonly_globals: &'a HashSet<&'a str>,
+    global_arrays: &'a HashMap<&'a str, Option<u32>>,
+    const_names: &'a HashSet<String>,
+    const_arrays: &'a HashMap<String, Option<u32>>,
+}
+
+#[derive(Copy, Clone)]
+struct FlowCtx {
+    stage: ShaderStage,
+    has_return_ty: bool,
+    in_loop: bool,
+    in_switch: bool,
+}
+
+#[derive(Copy, Clone)]
+struct BindingInfo {
+    is_immutable: bool,
+    /// `Some(Some(n))` = fixed-size `array<T, n>`, `Some(None)` = runtime array, `None` =
+    /// non-array.
+    array_len: Option<Option<u32>>,
+}
+
+fn fixed_array_len(ty: &TypeExpr) -> Option<u32> {
+    if ty.name == "array" {
+        if let Some(TypeArg::Int(n)) = ty.generics.get(1) {
+            return Some(*n);
+        }
+    }
+    None
+}
+
+fn array_len_opt(ty: &TypeExpr) -> Option<Option<u32>> {
+    if ty.name == "array" {
+        Some(fixed_array_len(ty))
+    } else {
+        None
+    }
+}
+
+fn expr_array_len(expr: &Expr) -> Option<Option<u32>> {
+    match expr {
+        Expr::Call { callee, args } if callee.name == "array" => {
+            let n = fixed_array_len(callee).or_else(|| {
+                if !args.is_empty() {
+                    Some(args.len() as u32)
+                } else {
+                    None
+                }
+            });
+            Some(n)
+        }
+        _ => None,
+    }
+}
+
+fn parse_const_index(expr: &Expr) -> Option<i64> {
+    match expr {
+        Expr::IntLit(s) => {
+            let trimmed = s.trim_end_matches(|c| c == 'u' || c == 'i');
+            if let Some(hex) = trimmed
+                .strip_prefix("0x")
+                .or_else(|| trimmed.strip_prefix("0X"))
+            {
+                i64::from_str_radix(hex, 16).ok()
+            } else {
+                trimmed.parse::<i64>().ok()
+            }
+        }
+        Expr::Unary { op, expr } if op == "-" => parse_const_index(expr).map(|v| -v),
+        Expr::Unary { op, expr } if op == "+" => parse_const_index(expr),
+        _ => None,
+    }
+}
+
+fn is_const_expr(expr: &Expr, const_names: &HashSet<String>) -> bool {
+    match expr {
+        Expr::IntLit(_) | Expr::FloatLit(_) | Expr::BoolLit(_) => true,
+        Expr::Ident(name) => const_names.contains(name),
+        Expr::Unary { expr, .. } => is_const_expr(expr, const_names),
+        Expr::Binary { lhs, rhs, .. } => {
+            is_const_expr(lhs, const_names) && is_const_expr(rhs, const_names)
+        }
+        _ => false,
+    }
+}
+
+fn lookup_binding(name: &str, scopes: &[HashMap<String, BindingInfo>]) -> Option<BindingInfo> {
+    let mut i = scopes.len();
+    while i > 0 {
+        i -= 1;
+        if let Some(&info) = scopes[i].get(name) {
+            return Some(info);
+        }
+    }
+    None
+}
+
+fn root_ident(expr: &Expr) -> Option<&str> {
+    match expr {
+        Expr::Ident(name) => Some(name.as_str()),
+        Expr::Field { base, .. } | Expr::Index { base, .. } => root_ident(base),
+        Expr::Unary { op, expr } if op == "*" || op == "&" => root_ident(expr),
+        _ => None,
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Recursion Detection (WGSL §12.1)
+// ---------------------------------------------------------------------------
+
+fn collect_stmt_calls<'a>(
+    stmts: &'a [Stmt],
+    fn_map: &HashMap<&'a str, &'a FuncDecl>,
+    out: &mut Vec<&'a str>,
+) {
+    for s in stmts.iter() {
+        collect_one_stmt_calls(s, fn_map, out);
+    }
+}
+
+fn collect_one_stmt_calls<'a>(
+    s: &'a Stmt,
+    fn_map: &HashMap<&'a str, &'a FuncDecl>,
+    out: &mut Vec<&'a str>,
+) {
+    match s {
+        Stmt::Var { init: Some(e), .. } | Stmt::Return(Some(e)) | Stmt::Expr(e) => {
+            collect_expr_calls(e, fn_map, out);
+        }
+        Stmt::Assign { target, value, .. } => {
+            collect_expr_calls(target, fn_map, out);
+            collect_expr_calls(value, fn_map, out);
+        }
+        Stmt::If {
+            cond,
+            then_body,
+            else_body,
+        } => {
+            collect_expr_calls(cond, fn_map, out);
+            collect_stmt_calls(then_body, fn_map, out);
+            if let Some(eb) = else_body {
+                collect_stmt_calls(eb, fn_map, out);
+            }
+        }
+        Stmt::Switch { selector, cases } => {
+            collect_expr_calls(selector, fn_map, out);
+            for c in cases.iter() {
+                collect_stmt_calls(&c.body, fn_map, out);
+            }
+        }
+        Stmt::Loop { body } => collect_stmt_calls(body, fn_map, out),
+        Stmt::While { cond, body } => {
+            collect_expr_calls(cond, fn_map, out);
+            collect_stmt_calls(body, fn_map, out);
+        }
+        Stmt::For {
+            init,
+            cond,
+            update,
+            body,
+        } => {
+            if let Some(i) = init {
+                collect_one_stmt_calls(i.as_ref(), fn_map, out);
+            }
+            if let Some(c) = cond {
+                collect_expr_calls(c, fn_map, out);
+            }
+            if let Some(u) = update {
+                collect_one_stmt_calls(u.as_ref(), fn_map, out);
+            }
+            collect_stmt_calls(body, fn_map, out);
+        }
+        _ => {}
+    }
+}
+
+fn collect_expr_calls<'a>(
+    expr: &'a Expr,
+    fn_map: &HashMap<&'a str, &'a FuncDecl>,
+    out: &mut Vec<&'a str>,
+) {
+    match expr {
+        Expr::Call { callee, args } => {
+            if fn_map.contains_key(callee.name.as_str()) {
+                out.push(callee.name.as_str());
+            }
+            for a in args.iter() {
+                collect_expr_calls(a, fn_map, out);
+            }
+        }
+        Expr::Unary { expr, .. } | Expr::Field { base: expr, .. } => {
+            collect_expr_calls(expr, fn_map, out);
+        }
+        Expr::Binary { lhs, rhs, .. }
+        | Expr::Index {
+            base: lhs,
+            index: rhs,
+        } => {
+            collect_expr_calls(lhs, fn_map, out);
+            collect_expr_calls(rhs, fn_map, out);
+        }
+        _ => {}
+    }
+}
+
+fn check_recursion<'a>(
+    name: &'a str,
+    graph: &HashMap<&'a str, Vec<&'a str>>,
+    visiting: &mut HashSet<&'a str>,
+) -> GpuResult<()> {
+    if !visiting.insert(name) {
+        return Err(err_val(
+            format!(
+            "recursion is forbidden in WGSL (cycle involving `{}`)",
+            name
+        ),
+        ));
+    }
+    if let Some(callees) = graph.get(name) {
+        for &c in callees.iter() {
+            check_recursion(c, graph, visiting)?;
+        }
+    }
+    visiting.remove(name);
+    Ok(())
+}
+
+// ---------------------------------------------------------------------------
+// Entry Point & Pipeline I/O Interface Validation (WGSL §12.3)
+// ---------------------------------------------------------------------------
+
+fn validate_entry_interface(
+    func: &FuncDecl,
+    structs: &HashMap<&str, &StructDecl>,
+) -> GpuResult<()> {
+    if func.stage == ShaderStage::Helper {
+        return Ok(());
+    }
+
+    if func.stage == ShaderStage::Compute {
+        let has_wg = func.attrs.iter().any(|a| a.name == "workgroup_size");
+        if !has_wg
+            || func.workgroup_size[0] == 0
+            || func.workgroup_size[1] == 0
+            || func.workgroup_size[2] == 0
+        {
+            return Err(err_val(
+                format!(
+                "@compute entry point `{}` requires @workgroup_size with positive dimensions",
+                func.name
+            ),
+            ));
+        }
+        if func.ret_ty.is_some() {
+            return Err(err_val(
+                format!(
+                "@compute entry point `{}` must not have a return type",
+                func.name
+            ),
+            ));
+        }
+    }
+
+    // Check input @location uniqueness and @builtin stage legality
+    let mut in_locs: HashSet<u32> = HashSet::new();
+    for p in func.params.iter() {
+        check_io_attrs(&p.attrs, func.stage, true, &mut in_locs, &func.name)?;
+        if let Some(sd) = structs.get(p.ty.name.as_str()) {
+            for f in sd.fields.iter() {
+                check_io_attrs(&f.attrs, func.stage, true, &mut in_locs, &func.name)?;
+            }
+        }
+    }
+
+    // Check output @location uniqueness, @builtin stage legality, and @vertex position requirement
+    let mut out_locs: HashSet<u32> = HashSet::new();
+    let mut has_position_out = false;
+    for a in func.ret_attrs.iter() {
+        if a.name == "builtin" && a.args.first().map(|s| s.as_str()) == Some("position") {
+            has_position_out = true;
+        }
+    }
+    check_io_attrs(
+        &func.ret_attrs,
+        func.stage,
+        false,
+        &mut out_locs,
+        &func.name,
+    )?;
+    if let Some(ref rt) = func.ret_ty {
+        if let Some(sd) = structs.get(rt.name.as_str()) {
+            for f in sd.fields.iter() {
+                for a in f.attrs.iter() {
+                    if a.name == "builtin" && a.args.first().map(|s| s.as_str()) == Some("position")
+                    {
+                        has_position_out = true;
+                    }
+                }
+                check_io_attrs(&f.attrs, func.stage, false, &mut out_locs, &func.name)?;
+            }
+        }
+    }
+
+    if func.stage == ShaderStage::Vertex && !has_position_out {
+        return Err(err_val(
+            format!(
+            "@vertex entry point `{}` must output @builtin(position)",
+            func.name
+        ),
+        ));
+    }
+
+    Ok(())
+}
+
+fn check_io_attrs(
+    attrs: &[Attr],
+    stage: ShaderStage,
+    is_input: bool,
+    seen_locs: &mut HashSet<u32>,
+    fn_name: &str,
+) -> GpuResult<()> {
+    for a in attrs.iter() {
+        if a.name == "location" {
+            if let Some(loc) = a.args.first().and_then(|s| parse_u32_lit(s)) {
+                if !seen_locs.insert(loc) {
+                    return Err(err_val(
+                        format!(
+                        "duplicate @location({}) in {} of entry point `{}`",
+                        loc,
+                        if is_input { "inputs" } else { "outputs" },
+                        fn_name
+                    ),
+                    ));
+                }
+            }
+        } else if a.name == "builtin" {
+            if let Some(bname) = a.args.first().map(|s| s.as_str()) {
+                let valid = match bname {
+                    "vertex_index" | "instance_index" => stage == ShaderStage::Vertex && is_input,
+                    "position" => {
+                        (stage == ShaderStage::Vertex && !is_input)
+                            || (stage == ShaderStage::Fragment && is_input)
+                    }
+                    "front_facing" | "sample_index" => stage == ShaderStage::Fragment && is_input,
+                    "frag_depth" => stage == ShaderStage::Fragment && !is_input,
+                    "sample_mask" => stage == ShaderStage::Fragment,
+                    "local_invocation_id"
+                    | "local_invocation_index"
+                    | "global_invocation_id"
+                    | "workgroup_id"
+                    | "num_workgroups" => stage == ShaderStage::Compute && is_input,
+                    _ => true,
+                };
+                if !valid {
+                    return Err(err_val(
+                        format!(
+                        "@builtin({}) is not valid as a {:?} {} in `{}`",
+                        bname,
+                        stage,
+                        if is_input { "input" } else { "output" },
+                        fn_name
+                    ),
+                    ));
+                }
+            }
+        }
+    }
+    Ok(())
+}
+
+// ---------------------------------------------------------------------------
+// Statement & Expression Validation (WGSL §8 & §9)
+// ---------------------------------------------------------------------------
+
+fn validate_stmts(
+    stmts: &[Stmt],
+    ctx: &ValCtx<'_>,
+    flow: FlowCtx,
+    scopes: &mut Vec<HashMap<String, BindingInfo>>,
+) -> GpuResult<()> {
+    for stmt in stmts.iter() {
+        validate_stmt(stmt, ctx, flow, scopes)?;
+    }
+    Ok(())
+}
+
+fn validate_stmt(
+    stmt: &Stmt,
+    ctx: &ValCtx<'_>,
+    flow: FlowCtx,
+    scopes: &mut Vec<HashMap<String, BindingInfo>>,
+) -> GpuResult<()> {
+    match stmt {
+        Stmt::Var {
+            is_let,
+            name,
+            ty,
+            init,
+        } => {
+            if *is_let && init.is_none() {
+                return Err(err_val(
+                    format!(
+                    "`let` declaration `{}` must have an initializer",
+                    name
+                ),
+                ));
+            }
+            if let Some(init_e) = init {
+                validate_expr(init_e, ctx, flow, scopes)?;
+            }
+            let arr_len = ty
+                .as_ref()
+                .and_then(array_len_opt)
+                .or_else(|| init.as_ref().and_then(expr_array_len));
+            if let Some(top) = scopes.last_mut() {
+                top.insert(
+                    name.clone(),
+                    BindingInfo {
+                        is_immutable: *is_let,
+                        array_len: arr_len,
+                    },
+                );
+            }
+        }
+        Stmt::Assign { target, value, .. } => {
+            if let Some(ident) = root_ident(target) {
+                if let Some(info) = lookup_binding(ident, scopes) {
+                    if info.is_immutable {
+                        return Err(err_val(
+                            format!(
+                            "cannot assign to immutable binding `{}`",
+                            ident
+                        ),
+                        ));
+                    }
+                } else if ctx.const_names.contains(ident) {
+                    return Err(err_val(
+                        format!(
+                        "cannot assign to `const` `{}`",
+                        ident
+                    ),
+                    ));
+                } else if ctx.readonly_globals.contains(ident) {
+                    return Err(err_val(
+                        format!(
+                        "cannot assign to read-only uniform/storage variable `{}`",
+                        ident
+                    ),
+                    ));
+                }
+            }
+            validate_expr(target, ctx, flow, scopes)?;
+            validate_expr(value, ctx, flow, scopes)?;
+        }
+        Stmt::Return(opt) => match (flow.has_return_ty, opt) {
+            (true, None) => {
+                return Err(err_val(
+                    "function with a return type must return a value".to_string(),
+                ));
+            }
+            (false, Some(_)) => {
+                return Err(err_val(
+                    "function without a return type must not return a value".to_string(),
+                ));
+            }
+            (_, Some(e)) => validate_expr(e, ctx, flow, scopes)?,
+            (false, None) => {}
+        },
+        Stmt::If {
+            cond,
+            then_body,
+            else_body,
+        } => {
+            validate_expr(cond, ctx, flow, scopes)?;
+            scopes.push(HashMap::new());
+            validate_stmts(then_body, ctx, flow, scopes)?;
+            scopes.pop();
+            if let Some(eb) = else_body {
+                scopes.push(HashMap::new());
+                validate_stmts(eb, ctx, flow, scopes)?;
+                scopes.pop();
+            }
+        }
+        Stmt::Switch { selector, cases } => {
+            validate_expr(selector, ctx, flow, scopes)?;
+            let mut default_count = 0usize;
+            let sw_flow = FlowCtx {
+                in_switch: true,
+                ..flow
+            };
+            for c in cases.iter() {
+                if c.is_default {
+                    default_count += 1;
+                }
+                for sel in c.selectors.iter() {
+                    validate_expr(sel, ctx, flow, scopes)?;
+                }
+                scopes.push(HashMap::new());
+                validate_stmts(&c.body, ctx, sw_flow, scopes)?;
+                scopes.pop();
+            }
+            if default_count == 0 {
+                return Err(err_val(
+                    "`switch` statement must contain a `default` clause".to_string(),
+                ));
+            }
+            if default_count > 1 {
+                return Err(err_val(
+                    "`switch` statement cannot contain multiple `default` clauses".to_string(),
+                ));
+            }
+        }
+        Stmt::Loop { body } => {
+            let lp = FlowCtx {
+                in_loop: true,
+                ..flow
+            };
+            scopes.push(HashMap::new());
+            validate_stmts(body, ctx, lp, scopes)?;
+            scopes.pop();
+        }
+        Stmt::While { cond, body } => {
+            validate_expr(cond, ctx, flow, scopes)?;
+            let lp = FlowCtx {
+                in_loop: true,
+                ..flow
+            };
+            scopes.push(HashMap::new());
+            validate_stmts(body, ctx, lp, scopes)?;
+            scopes.pop();
+        }
+        Stmt::For {
+            init,
+            cond,
+            update,
+            body,
+        } => {
+            scopes.push(HashMap::new());
+            if let Some(i) = init {
+                validate_stmt(i, ctx, flow, scopes)?;
+            }
+            if let Some(c) = cond {
+                validate_expr(c, ctx, flow, scopes)?;
+            }
+            if let Some(u) = update {
+                validate_stmt(u, ctx, flow, scopes)?;
+            }
+            let lp = FlowCtx {
+                in_loop: true,
+                ..flow
+            };
+            validate_stmts(body, ctx, lp, scopes)?;
+            scopes.pop();
+        }
+        Stmt::Break => {
+            if !flow.in_loop && !flow.in_switch {
+                return Err(err_val(
+                    "`break` statement must be inside a loop or switch".to_string(),
+                ));
+            }
+        }
+        Stmt::Continue => {
+            if !flow.in_loop {
+                return Err(err_val(
+                    "`continue` statement must be inside a loop".to_string(),
+                ));
+            }
+        }
+        Stmt::Discard => {
+            if flow.stage == ShaderStage::Vertex || flow.stage == ShaderStage::Compute {
+                return Err(err_val(
+                    "`discard` is only permitted in fragment shaders".to_string(),
+                ));
+            }
+        }
+        Stmt::Expr(e) => {
+            validate_expr(e, ctx, flow, scopes)?;
+        }
+    }
+    Ok(())
+}
+
+fn validate_expr(
+    expr: &Expr,
+    ctx: &ValCtx<'_>,
+    flow: FlowCtx,
+    scopes: &[HashMap<String, BindingInfo>],
+) -> GpuResult<()> {
+    match expr {
+        Expr::Ident(_) | Expr::IntLit(_) | Expr::FloatLit(_) | Expr::BoolLit(_) => Ok(()),
+        Expr::Unary { expr, .. } => validate_expr(expr, ctx, flow, scopes),
+        Expr::Binary { lhs, rhs, .. } => {
+            validate_expr(lhs, ctx, flow, scopes)?;
+            validate_expr(rhs, ctx, flow, scopes)
+        }
+        Expr::Call { callee, args } => {
+            // Stage-restricted builtins (WGSL §17.5 / §17.6 / §17.8)
+            match callee.name.as_str() {
+                "workgroupBarrier" | "storageBarrier" | "textureBarrier" => {
+                    if flow.stage == ShaderStage::Vertex || flow.stage == ShaderStage::Fragment {
+                        return Err(err_val(
+                            format!(
+                            "`{}()` is only permitted in compute shaders",
+                            callee.name
+                        ),
+                        ));
+                    }
+                }
+                "textureSample"
+                | "textureSampleBias"
+                | "textureSampleCompare"
+                | "dpdx"
+                | "dpdy"
+                | "dpdxCoarse"
+                | "dpdyCoarse"
+                | "dpdxFine"
+                | "dpdyFine"
+                | "fwidth"
+                | "fwidthCoarse"
+                | "fwidthFine" => {
+                    if flow.stage == ShaderStage::Vertex || flow.stage == ShaderStage::Compute {
+                        return Err(err_val(
+                            format!(
+                            "`{}()` requires implicit derivatives and is only permitted in fragment shaders",
+                            callee.name
+                        ),
+                        ));
+                    }
+                }
+                _ => {}
+            }
+            for a in args.iter() {
+                validate_expr(a, ctx, flow, scopes)?;
+            }
+            Ok(())
+        }
+        Expr::Field { base, .. } => validate_expr(base, ctx, flow, scopes),
+        Expr::Index { base, index } => {
+            validate_expr(base, ctx, flow, scopes)?;
+            validate_expr(index, ctx, flow, scopes)?;
+
+            // Check constant out-of-bounds on known fixed-size arrays (WGSL §8.3.2)
+            if let Some(cidx) = parse_const_index(index) {
+                let known_len = match base.as_ref() {
+                    Expr::Ident(name) => lookup_binding(name, scopes)
+                        .and_then(|b| b.array_len.flatten())
+                        .or_else(|| ctx.const_arrays.get(name).and_then(|x| *x))
+                        .or_else(|| ctx.global_arrays.get(name.as_str()).and_then(|x| *x)),
+                    Expr::Call { callee, args } if callee.name == "array" => {
+                        fixed_array_len(callee).or_else(|| Some(args.len() as u32))
+                    }
+                    _ => None,
+                };
+                if let Some(len) = known_len {
+                    if cidx < 0 || (cidx as u64) >= (len as u64) {
+                        return Err(err_val(
+                            format!(
+                            "array index {} out of bounds for array of length {}",
+                            cidx, len
+                        ),
+                        ));
+                    }
+                }
+            }
+
+            // WGSL 1.0 §8.3.2: Disallow dynamic indexing of value-type `array<T, N>` (`let`,
+            // `const`, or temporary `array<...>(...)` value).
+            if !is_const_expr(index, ctx.const_names) {
+                match base.as_ref() {
+                    Expr::Ident(name) => {
+                        if let Some(info) = lookup_binding(name, scopes) {
+                            if info.is_immutable && info.array_len.is_some() {
+                                return Err(err_val(
+                                    format!(
+                                    "cannot dynamically index immutable `let` array `{}`; declare it with `var` instead",
+                                    name
+                                ),
+                                ));
+                            }
+                        } else if ctx.const_arrays.contains_key(name) {
+                            return Err(err_val(
+                                format!(
+                                "cannot dynamically index `const` array `{}`; copy it to a `var` first",
+                                name
+                            ),
+                            ));
+                        }
+                    }
+                    Expr::Call { callee, .. } if callee.name == "array" => {
+                        return Err(err_val(
+                            "cannot dynamically index a temporary `array<...>(...)` value; bind it to a `var` first"
+                                .to_string(),
+                        ));
+                    }
+                    _ => {}
+                }
+            }
+            Ok(())
+        }
+    }
+}
