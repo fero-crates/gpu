@@ -1898,11 +1898,15 @@ fn main() {
         .unwrap();
 
     let caps = surface.get_capabilities(&adapter);
+    // The scene tonemap and HUD overlay output sRGB-encoded values directly (matching the
+    // `Rgba8Unorm` offscreen snapshot). Prefer a non-sRGB swapchain format to avoid double-gamma.
     let format = caps
         .formats
-        .first()
+        .iter()
         .copied()
-        .unwrap_or(TextureFormat::Bgra8UnormSrgb);
+        .find(|f| matches!(f, TextureFormat::Bgra8Unorm | TextureFormat::Rgba8Unorm))
+        .or_else(|| caps.formats.first().copied())
+        .unwrap_or(TextureFormat::Bgra8Unorm);
 
     let (mut width, mut height) = win.inner_size();
     width = width.max(1);

@@ -2708,11 +2708,15 @@ fn main() {
         .request_device(&DeviceDescriptor::default())
         .unwrap();
     let caps = surface.get_capabilities(&adapter);
+    // `tonemap()` applies manual gamma encoding (`pow(sat, 1/2.2)`), matching the `Rgba8Unorm`
+    // offscreen target. Prefer a non-sRGB swapchain format to avoid double-gamma washout.
     let format = caps
         .formats
-        .first()
+        .iter()
         .copied()
-        .unwrap_or(TextureFormat::Bgra8UnormSrgb);
+        .find(|f| matches!(f, TextureFormat::Bgra8Unorm | TextureFormat::Rgba8Unorm))
+        .or_else(|| caps.formats.first().copied())
+        .unwrap_or(TextureFormat::Bgra8Unorm);
     let (mut width, mut height) = win.inner_size();
     width = width.max(1);
     height = height.max(1);
