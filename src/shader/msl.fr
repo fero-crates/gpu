@@ -4,9 +4,12 @@ use std::{collections::HashMap, fmt::Write};
 
 use crate::{
     error::GpuResult,
-    shader::parser::{
-        AddressSpace, Attr, Expr, FuncDecl, GlobalVar, Module, ShaderStage, Stmt, StructDecl,
-        TypeArg, TypeExpr, parse_u32_lit,
+    shader::{
+        parser::{
+            AddressSpace, Attr, Expr, FuncDecl, GlobalVar, Module, ShaderStage, Stmt, StructDecl,
+            TypeArg, TypeExpr, parse_u32_lit,
+        },
+        zero::{collect_stmt_refs, compute_helper_globals_for},
     },
 };
 
@@ -295,239 +298,13 @@ fn is_forwardable_global(g: &GlobalVar) -> bool {
     g.space == AddressSpace::Workgroup || emit_global_param_inner(g, false).is_some()
 }
 
-pub(crate) fn compute_helper_globals(module: &Module) -> HashMap<String, Vec<String>> {
+fn compute_helper_globals(module: &Module) -> HashMap<String, Vec<String>> {
     let forwardable: Vec<&GlobalVar> = module
         .globals
         .iter()
         .filter(|g| is_forwardable_global(g))
         .collect();
-    if forwardable.is_empty() {
-        return HashMap::new();
-    }
-
-    let helper_names: Vec<String> = module
-        .functions
-        .iter()
-        .filter(|f| f.stage == ShaderStage::Helper)
-        .map(|f| f.name.clone())
-        .collect();
-
-    let mut direct_globals: HashMap<String, Vec<String>> = HashMap::new();
-    let mut direct_calls: HashMap<String, Vec<String>> = HashMap::new();
-
-    for f in module.functions.iter() {
-        if f.stage != ShaderStage::Helper {
-            continue;
-        }
-        let mut bound: Vec<String> = f.params.iter().map(|p| p.name.clone()).collect();
-        let mut used_globals: Vec<String> = Vec::new();
-        let mut called_helpers: Vec<String> = Vec::new();
-        collect_stmt_refs(
-            &f.body,
-            &forwardable,
-            &helper_names,
-            &mut bound,
-            &mut used_globals,
-            &mut called_helpers,
-        );
-        direct_globals.insert(f.name.clone(), used_globals);
-        direct_calls.insert(f.name.clone(), called_helpers);
-    }
-
-    // Transitive closure across helper -> helper calls
-    let mut changed = true;
-    while changed {
-        changed = false;
-        for hname in helper_names.iter() {
-            let callees = direct_calls.get(hname).cloned().unwrap_or_default();
-            let mut cur = direct_globals.get(hname).cloned().unwrap_or_default();
-            for callee in callees.iter() {
-                if let Some(cg) = direct_globals.get(callee) {
-                    for gname in cg.iter() {
-                        if !cur.iter().any(|x| x == gname) {
-                            cur.push(gname.clone());
-                            changed = true;
-                        }
-                    }
-                }
-            }
-            direct_globals.insert(hname.clone(), cur);
-        }
-    }
-
-    // Order each helper's forwarded globals canonically by module declaration order
-    let mut ordered = HashMap::new();
-    for hname in helper_names.into_iter() {
-        let used = direct_globals.get(&hname).cloned().unwrap_or_default();
-        let mut list = Vec::new();
-        for g in forwardable.iter() {
-            if used.iter().any(|u| u == &g.name) {
-                list.push(g.name.clone());
-            }
-        }
-        if !list.is_empty() {
-            ordered.insert(hname, list);
-        }
-    }
-    ordered
-}
-
-pub(crate) fn collect_stmt_refs(
-    stmts: &[Stmt],
-    globals: &[&GlobalVar],
-    helpers: &[String],
-    bound: &mut Vec<String>,
-    used_globals: &mut Vec<String>,
-    called_helpers: &mut Vec<String>,
-) {
-    let saved_len = bound.len();
-    for s in stmts.iter() {
-        match s {
-            Stmt::Var { name, init, .. } => {
-                if let Some(e) = init {
-                    collect_expr_refs(e, globals, helpers, bound, used_globals, called_helpers);
-                }
-                bound.push(name.clone());
-            }
-            Stmt::Assign { target, value, .. } => {
-                collect_expr_refs(
-                    target,
-                    globals,
-                    helpers,
-                    bound,
-                    used_globals,
-                    called_helpers,
-                );
-                collect_expr_refs(value, globals, helpers, bound, used_globals, called_helpers);
-            }
-            Stmt::Return(Some(e)) | Stmt::Expr(e) => {
-                collect_expr_refs(e, globals, helpers, bound, used_globals, called_helpers);
-            }
-            Stmt::If {
-                cond,
-                then_body,
-                else_body,
-            } => {
-                collect_expr_refs(cond, globals, helpers, bound, used_globals, called_helpers);
-                collect_stmt_refs(
-                    then_body,
-                    globals,
-                    helpers,
-                    bound,
-                    used_globals,
-                    called_helpers,
-                );
-                if let Some(eb) = else_body {
-                    collect_stmt_refs(eb, globals, helpers, bound, used_globals, called_helpers);
-                }
-            }
-            Stmt::Switch { selector, cases } => {
-                collect_expr_refs(
-                    selector,
-                    globals,
-                    helpers,
-                    bound,
-                    used_globals,
-                    called_helpers,
-                );
-                for c in cases.iter() {
-                    for se in c.selectors.iter() {
-                        collect_expr_refs(
-                            se,
-                            globals,
-                            helpers,
-                            bound,
-                            used_globals,
-                            called_helpers,
-                        );
-                    }
-                    collect_stmt_refs(
-                        &c.body,
-                        globals,
-                        helpers,
-                        bound,
-                        used_globals,
-                        called_helpers,
-                    );
-                }
-            }
-            Stmt::Loop { body } => {
-                collect_stmt_refs(body, globals, helpers, bound, used_globals, called_helpers);
-            }
-            Stmt::While { cond, body } => {
-                collect_expr_refs(cond, globals, helpers, bound, used_globals, called_helpers);
-                collect_stmt_refs(body, globals, helpers, bound, used_globals, called_helpers);
-            }
-            Stmt::For {
-                init,
-                cond,
-                update,
-                body,
-            } => {
-                let for_saved = bound.len();
-                if let Some(i) = init {
-                    let one = [i.as_ref().clone()];
-                    collect_stmt_refs(&one, globals, helpers, bound, used_globals, called_helpers);
-                }
-                if let Some(c) = cond {
-                    collect_expr_refs(c, globals, helpers, bound, used_globals, called_helpers);
-                }
-                if let Some(u) = update {
-                    let one = [u.as_ref().clone()];
-                    collect_stmt_refs(&one, globals, helpers, bound, used_globals, called_helpers);
-                }
-                collect_stmt_refs(body, globals, helpers, bound, used_globals, called_helpers);
-                bound.truncate(for_saved);
-            }
-            Stmt::Return(None) | Stmt::Break | Stmt::Continue | Stmt::Discard => {}
-        }
-    }
-    bound.truncate(saved_len);
-}
-
-fn collect_expr_refs(
-    expr: &Expr,
-    globals: &[&GlobalVar],
-    helpers: &[String],
-    bound: &[String],
-    used_globals: &mut Vec<String>,
-    called_helpers: &mut Vec<String>,
-) {
-    match expr {
-        Expr::Ident(name) => {
-            if !bound.iter().any(|b| b == name)
-                && globals.iter().any(|g| &g.name == name)
-                && !used_globals.iter().any(|u| u == name)
-            {
-                used_globals.push(name.clone());
-            }
-        }
-        Expr::Unary { expr, .. } => {
-            collect_expr_refs(expr, globals, helpers, bound, used_globals, called_helpers);
-        }
-        Expr::Binary { lhs, rhs, .. } => {
-            collect_expr_refs(lhs, globals, helpers, bound, used_globals, called_helpers);
-            collect_expr_refs(rhs, globals, helpers, bound, used_globals, called_helpers);
-        }
-        Expr::Field { base, .. } => {
-            collect_expr_refs(base, globals, helpers, bound, used_globals, called_helpers);
-        }
-        Expr::Index { base, index } => {
-            collect_expr_refs(base, globals, helpers, bound, used_globals, called_helpers);
-            collect_expr_refs(index, globals, helpers, bound, used_globals, called_helpers);
-        }
-        Expr::Call { callee, args } => {
-            if helpers.iter().any(|h| h == &callee.name)
-                && !called_helpers.iter().any(|c| c == &callee.name)
-            {
-                called_helpers.push(callee.name.clone());
-            }
-            for a in args.iter() {
-                collect_expr_refs(a, globals, helpers, bound, used_globals, called_helpers);
-            }
-        }
-        Expr::IntLit(_) | Expr::FloatLit(_) | Expr::BoolLit(_) => {}
-    }
+    compute_helper_globals_for(module, &forwardable)
 }
 
 /// What the `@location` fields of a struct stand for.
