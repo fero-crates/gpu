@@ -55,7 +55,7 @@ struct WinDll {
 
 impl WinDll {
     unsafe fn load(name: &[u8]) -> Option<WinDll> {
-        let h = LoadLibraryA(name.as_ptr());
+        let h = unsafe { LoadLibraryA(name.as_ptr()) };
         if h.is_null() {
             None
         } else {
@@ -64,7 +64,7 @@ impl WinDll {
     }
 
     unsafe fn sym(&self, name: &[u8]) -> *mut u8 {
-        GetProcAddress(self.handle, name.as_ptr())
+        unsafe { GetProcAddress(self.handle, name.as_ptr()) }
     }
 }
 
@@ -189,8 +189,10 @@ const IID_ID3D12QUERYHEAP: Guid = Guid {
 
 #[inline]
 unsafe fn vtbl(obj: ComRaw, slot: usize) -> *const u8 {
-    let table = *(obj as *const *const *const u8);
-    *table.add(slot)
+    unsafe {
+        let table = *(obj as *const *const *const u8);
+        *table.add(slot)
+    }
 }
 
 struct ComPtr {
@@ -207,13 +209,15 @@ impl ComPtr {
     }
 
     unsafe fn query_interface(&self, iid: &Guid) -> Option<ComPtr> {
-        let mut out: ComRaw = ptr::null_mut();
-        let f: extern "C" fn(ComRaw, *const Guid, *mut ComRaw) -> HResult =
-            transmute(vtbl(self.raw, 0));
-        if f(self.raw, iid as *const Guid, &mut out as *mut ComRaw) == S_OK && !out.is_null() {
-            Some(ComPtr::from_owned(out))
-        } else {
-            None
+        unsafe {
+            let mut out: ComRaw = ptr::null_mut();
+            let f: extern "C" fn(ComRaw, *const Guid, *mut ComRaw) -> HResult =
+                transmute(vtbl(self.raw, 0));
+            if f(self.raw, iid as *const Guid, &mut out as *mut ComRaw) == S_OK && !out.is_null() {
+                Some(ComPtr::from_owned(out))
+            } else {
+                None
+            }
         }
     }
 }
@@ -858,35 +862,43 @@ fn to_d3d12_write_mask(m: ColorWrites) -> u8 {
 }
 
 unsafe fn cpu_heap_start(heap: ComRaw) -> u64 {
-    let mut handle: u64 = 0;
-    let f: extern "C" fn(ComRaw, *mut u64) -> *mut u64 = transmute(vtbl(heap, 9));
-    let _ = f(heap, &mut handle as *mut u64);
-    handle
+    unsafe {
+        let mut handle: u64 = 0;
+        let f: extern "C" fn(ComRaw, *mut u64) -> *mut u64 = transmute(vtbl(heap, 9));
+        let _ = f(heap, &mut handle as *mut u64);
+        handle
+    }
 }
 
 unsafe fn gpu_heap_start(heap: ComRaw) -> u64 {
-    let mut handle: u64 = 0;
-    let f: extern "C" fn(ComRaw, *mut u64) -> *mut u64 = transmute(vtbl(heap, 10));
-    let _ = f(heap, &mut handle as *mut u64);
-    handle
+    unsafe {
+        let mut handle: u64 = 0;
+        let f: extern "C" fn(ComRaw, *mut u64) -> *mut u64 = transmute(vtbl(heap, 10));
+        let _ = f(heap, &mut handle as *mut u64);
+        handle
+    }
 }
 
 unsafe fn resource_gpu_va(res: ComRaw) -> u64 {
-    let f: extern "C" fn(ComRaw) -> u64 = transmute(vtbl(res, 11));
-    f(res)
+    unsafe {
+        let f: extern "C" fn(ComRaw) -> u64 = transmute(vtbl(res, 11));
+        f(res)
+    }
 }
 
 unsafe fn d3d_blob_bytes(blob: ComRaw) -> Vec<u8> {
-    let ptr_fn: extern "C" fn(ComRaw) -> *const u8 = transmute(vtbl(blob, 3));
-    let sz_fn: extern "C" fn(ComRaw) -> usize = transmute(vtbl(blob, 4));
-    let p = ptr_fn(blob);
-    let n = sz_fn(blob);
-    if p.is_null() || n == 0 {
-        return Vec::new();
+    unsafe {
+        let ptr_fn: extern "C" fn(ComRaw) -> *const u8 = transmute(vtbl(blob, 3));
+        let sz_fn: extern "C" fn(ComRaw) -> usize = transmute(vtbl(blob, 4));
+        let p = ptr_fn(blob);
+        let n = sz_fn(blob);
+        if p.is_null() || n == 0 {
+            return Vec::new();
+        }
+        let mut out = vec![0u8; n];
+        ptr::copy_nonoverlapping(p, out.as_mut_ptr(), n);
+        out
     }
-    let mut out = vec![0u8; n];
-    ptr::copy_nonoverlapping(p, out.as_mut_ptr(), n);
-    out
 }
 
 // ---------------------------------------------------------------------------
@@ -1442,82 +1454,85 @@ impl HalInstance {
     }
 
     unsafe fn try_init() -> GpuResult<Arc<Dx12Runtime>> {
-        let d3d12 = WinDll::load(b"d3d12.dll\0")
-            .ok_or_else(|| GpuError::NoAdapter("failed to load d3d12.dll".to_string()))?;
-        let dxgi = WinDll::load(b"dxgi.dll\0")
-            .ok_or_else(|| GpuError::NoAdapter("failed to load dxgi.dll".to_string()))?;
-        let d3dcompiler = WinDll::load(b"d3dcompiler_47.dll\0");
+        unsafe {
+            let d3d12 = WinDll::load(b"d3d12.dll\0")
+                .ok_or_else(|| GpuError::NoAdapter("failed to load d3d12.dll".to_string()))?;
+            let dxgi = WinDll::load(b"dxgi.dll\0")
+                .ok_or_else(|| GpuError::NoAdapter("failed to load dxgi.dll".to_string()))?;
+            let d3dcompiler = WinDll::load(b"d3dcompiler_47.dll\0");
 
-        // Opt-in D3D12 debug layer (must be enabled before the device is created).
-        let debug = std::env::var_os("FERO_GPU_DEBUG").is_some();
-        if debug {
-            let gdi = d3d12.sym(b"D3D12GetDebugInterface\0");
-            if !gdi.is_null() {
-                let get_debug: extern "C" fn(*const Guid, *mut ComRaw) -> HResult = transmute(gdi);
-                let mut dbg: ComRaw = ptr::null_mut();
-                let hr = get_debug(&IID_ID3D12DEBUG as *const Guid, &mut dbg as *mut ComRaw);
-                if hr == S_OK && !dbg.is_null() {
-                    // ID3D12Debug::EnableDebugLayer = 3
-                    let enable: extern "C" fn(ComRaw) = transmute(vtbl(dbg, 3));
-                    enable(dbg);
-                    drop(ComPtr::from_owned(dbg));
-                    eprintln!("[fero-gpu dx12] D3D12 debug layer enabled");
-                } else {
-                    eprintln!(
-                        "[fero-gpu dx12] D3D12GetDebugInterface failed with HRESULT 0x{:08x} (is the Graphics Tools optional feature installed?)",
-                        hr as u32
-                    );
+            // Opt-in D3D12 debug layer (must be enabled before the device is created).
+            let debug = std::env::var_os("FERO_GPU_DEBUG").is_some();
+            if debug {
+                let gdi = d3d12.sym(b"D3D12GetDebugInterface\0");
+                if !gdi.is_null() {
+                    let get_debug: extern "C" fn(*const Guid, *mut ComRaw) -> HResult =
+                        transmute(gdi);
+                    let mut dbg: ComRaw = ptr::null_mut();
+                    let hr = get_debug(&IID_ID3D12DEBUG as *const Guid, &mut dbg as *mut ComRaw);
+                    if hr == S_OK && !dbg.is_null() {
+                        // ID3D12Debug::EnableDebugLayer = 3
+                        let enable: extern "C" fn(ComRaw) = transmute(vtbl(dbg, 3));
+                        enable(dbg);
+                        drop(ComPtr::from_owned(dbg));
+                        eprintln!("[fero-gpu dx12] D3D12 debug layer enabled");
+                    } else {
+                        eprintln!(
+                            "[fero-gpu dx12] D3D12GetDebugInterface failed with HRESULT 0x{:08x} (is the Graphics Tools optional feature installed?)",
+                            hr as u32
+                        );
+                    }
                 }
             }
-        }
 
-        let cd_ptr = d3d12.sym(b"D3D12CreateDevice\0");
-        let srs_ptr = d3d12.sym(b"D3D12SerializeRootSignature\0");
-        let cfac_ptr = dxgi.sym(b"CreateDXGIFactory1\0");
-        if cd_ptr.is_null() || srs_ptr.is_null() || cfac_ptr.is_null() {
-            return Err(GpuError::NoAdapter(
-                "required D3D12/DXGI symbols not found".to_string(),
-            ));
-        }
-
-        let create_factory: extern "C" fn(*const Guid, *mut ComRaw) -> HResult =
-            transmute(cfac_ptr);
-        let mut factory_raw: ComRaw = ptr::null_mut();
-        let hr = create_factory(
-            &IID_IDXGIFACTORY1 as *const Guid,
-            &mut factory_raw as *mut ComRaw,
-        );
-        if hr != S_OK || factory_raw.is_null() {
-            return Err(GpuError::NoAdapter(
-                format!(
-                "CreateDXGIFactory1 failed with HRESULT 0x{:08x}",
-                hr as u32
-            ),
-            ));
-        }
-
-        let d3d_compile = match d3dcompiler {
-            Some(ref dll) => {
-                let p = dll.sym(b"D3DCompile\0");
-                if p.is_null() {
-                    None
-                } else {
-                    Some(transmute(p))
-                }
+            let cd_ptr = d3d12.sym(b"D3D12CreateDevice\0");
+            let srs_ptr = d3d12.sym(b"D3D12SerializeRootSignature\0");
+            let cfac_ptr = dxgi.sym(b"CreateDXGIFactory1\0");
+            if cd_ptr.is_null() || srs_ptr.is_null() || cfac_ptr.is_null() {
+                return Err(GpuError::NoAdapter(
+                    "required D3D12/DXGI symbols not found".to_string(),
+                ));
             }
-            None => None,
-        };
 
-        Ok(Arc::new(Dx12Runtime {
-            debug,
-            _d3d12: d3d12,
-            _dxgi: dxgi,
-            _d3dcompiler: d3dcompiler,
-            factory: ComPtr::from_owned(factory_raw),
-            create_device: transmute(cd_ptr),
-            serialize_root_sig: transmute(srs_ptr),
-            d3d_compile,
-        }))
+            let create_factory: extern "C" fn(*const Guid, *mut ComRaw) -> HResult =
+                transmute(cfac_ptr);
+            let mut factory_raw: ComRaw = ptr::null_mut();
+            let hr = create_factory(
+                &IID_IDXGIFACTORY1 as *const Guid,
+                &mut factory_raw as *mut ComRaw,
+            );
+            if hr != S_OK || factory_raw.is_null() {
+                return Err(GpuError::NoAdapter(
+                    format!(
+                    "CreateDXGIFactory1 failed with HRESULT 0x{:08x}",
+                    hr as u32
+                ),
+                ));
+            }
+
+            let d3d_compile = match d3dcompiler {
+                Some(ref dll) => {
+                    let p = dll.sym(b"D3DCompile\0");
+                    if p.is_null() {
+                        None
+                    } else {
+                        Some(transmute(p))
+                    }
+                }
+                None => None,
+            };
+
+            Ok(Arc::new(Dx12Runtime {
+                debug,
+                _d3d12: d3d12,
+                _dxgi: dxgi,
+                _d3dcompiler: d3dcompiler,
+                factory: ComPtr::from_owned(factory_raw),
+                create_device: transmute(cd_ptr),
+                serialize_root_sig: transmute(srs_ptr),
+                d3d_compile,
+            }))
+        }
     }
 
     pub(crate) fn enumerate_adapters(&self) -> Vec<HalAdapter> {
@@ -2657,192 +2672,275 @@ impl HalDevice {
 
         let cbv_cursor = &mut cursors.0;
         let smp_cursor = &mut cursors.1;
-        let cbv_cpu_base = cpu_heap_start(self.inner.cbv_srv_uav_heap.raw());
-        let cbv_gpu_base = gpu_heap_start(self.inner.cbv_srv_uav_heap.raw());
-        let smp_cpu_base = cpu_heap_start(self.inner.sampler_heap.raw());
-        let smp_gpu_base = gpu_heap_start(self.inner.sampler_heap.raw());
+        unsafe {
+            let cbv_cpu_base = cpu_heap_start(self.inner.cbv_srv_uav_heap.raw());
+            let cbv_gpu_base = gpu_heap_start(self.inner.cbv_srv_uav_heap.raw());
+            let smp_cpu_base = cpu_heap_start(self.inner.sampler_heap.raw());
+            let smp_gpu_base = gpu_heap_start(self.inner.sampler_heap.raw());
 
-        let create_cbv: extern "C" fn(ComRaw, *const D3d12ConstantBufferViewDesc, u64) =
-            transmute(vtbl(self.inner.device.raw(), 17));
-        let create_srv: extern "C" fn(ComRaw, ComRaw, *const D3d12ShaderResourceViewDesc, u64) =
-            transmute(vtbl(self.inner.device.raw(), 18));
-        let create_uav: extern "C" fn(
-            ComRaw,
-            ComRaw,
-            ComRaw,
-            *const D3d12UnorderedAccessViewDesc,
-            u64,
-        ) = transmute(vtbl(self.inner.device.raw(), 19));
-        let create_smp: extern "C" fn(ComRaw, *const D3d12SamplerDesc, u64) =
-            transmute(vtbl(self.inner.device.raw(), 22));
+            let create_cbv: extern "C" fn(ComRaw, *const D3d12ConstantBufferViewDesc, u64) =
+                transmute(vtbl(self.inner.device.raw(), 17));
+            let create_srv: extern "C" fn(ComRaw, ComRaw, *const D3d12ShaderResourceViewDesc, u64) =
+                transmute(vtbl(self.inner.device.raw(), 18));
+            let create_uav: extern "C" fn(
+                ComRaw,
+                ComRaw,
+                ComRaw,
+                *const D3d12UnorderedAccessViewDesc,
+                u64,
+            ) = transmute(vtbl(self.inner.device.raw(), 19));
+            let create_smp: extern "C" fn(ComRaw, *const D3d12SamplerDesc, u64) =
+                transmute(vtbl(self.inner.device.raw(), 22));
 
-        let cbv_start_slot = *cbv_cursor;
-        let smp_start_slot = *smp_cursor;
-        if use_default_layout {
-            *cbv_cursor += 24;
-            *smp_cursor += 8;
-        }
-        let mut wrote_cbv = false;
-        let mut wrote_smp = false;
-        let mut dyn_idx = 0usize;
+            let cbv_start_slot = *cbv_cursor;
+            let smp_start_slot = *smp_cursor;
+            if use_default_layout {
+                *cbv_cursor += 24;
+                *smp_cursor += 8;
+            }
+            let mut wrote_cbv = false;
+            let mut wrote_smp = false;
+            let mut dyn_idx = 0usize;
 
-        for e in entries.iter() {
-            match &e.resource {
-                BoundResource::Buffer {
-                    buffer,
-                    offset,
-                    size,
-                } => {
-                    let Some(b) = dx12_buf(buffer) else {
-                        continue;
-                    };
-                    let wanted = match e.ty {
-                        BindingType::Buffer {
-                            ty: BufferBindingType::Uniform,
-                        } => RS_VERTEX_AND_CONSTANT_BUFFER,
-                        BindingType::Buffer {
-                            ty: BufferBindingType::Storage { read_only: true },
-                        } => {
-                            if is_compute {
-                                RS_NON_PIXEL_SHADER_RESOURCE
-                            } else {
-                                RS_NON_PIXEL_SHADER_RESOURCE | RS_PIXEL_SHADER_RESOURCE
-                            }
-                        }
-                        _ => RS_UNORDERED_ACCESS,
-                    };
-                    ensure_buffer_state(cmd_list, states, b, wanted);
-                    let extra = if dyn_idx < dynamic_offsets.len() {
-                        let v = dynamic_offsets[dyn_idx] as u64;
-                        dyn_idx += 1;
-                        v
-                    } else {
-                        0
-                    };
-                    let slot = if use_default_layout {
-                        let base_off = match e.ty {
+            for e in entries.iter() {
+                match &e.resource {
+                    BoundResource::Buffer {
+                        buffer,
+                        offset,
+                        size,
+                    } => {
+                        let Some(b) = dx12_buf(buffer) else {
+                            continue;
+                        };
+                        let wanted = match e.ty {
                             BindingType::Buffer {
                                 ty: BufferBindingType::Uniform,
-                            } => 0u32,
+                            } => RS_VERTEX_AND_CONSTANT_BUFFER,
                             BindingType::Buffer {
                                 ty: BufferBindingType::Storage { read_only: true },
-                            } => 8u32,
-                            _ => 16u32,
-                        };
-                        cbv_start_slot + base_off + e.binding.min(7)
-                    } else {
-                        let s = *cbv_cursor;
-                        *cbv_cursor += 1;
-                        s
-                    };
-                    let cpu_h = cbv_cpu_base + (slot as u64) * (self.inner.cbv_inc as u64);
-                    wrote_cbv = true;
-                    let byte_size = size.unwrap_or(b.inner.size.saturating_sub(*offset + extra));
-                    match e.ty {
-                        BindingType::Buffer {
-                            ty: BufferBindingType::Uniform,
-                        } => {
-                            let aligned = ((byte_size.max(4) + 255) & !255) as u32;
-                            let desc = D3d12ConstantBufferViewDesc {
-                                buffer_location: resource_gpu_va(b.inner.resource.raw())
-                                    + *offset
-                                    + extra,
-                                size_in_bytes: aligned,
-                            };
-                            create_cbv(
-                                self.inner.device.raw(),
-                                &desc as *const D3d12ConstantBufferViewDesc,
-                                cpu_h,
-                            );
-                        }
-                        BindingType::Buffer {
-                            ty: BufferBindingType::Storage { read_only: true },
-                        } => {
-                            // Raw (ByteAddressBuffer) view: the WGSL->HLSL compiler addresses
-                            // storage buffers by byte offset, so no structure stride is needed.
-                            let desc = D3d12ShaderResourceViewDesc {
-                                format: DXGI_FORMAT_R32_TYPELESS,
-                                view_dimension: 1, // BUFFER
-                                shader_4_component_mapping: 5768,
-                                buffer: D3d12BufferSrv {
-                                    first_element: (*offset + extra) / 4,
-                                    num_elements: (byte_size / 4).max(1) as u32,
-                                    structure_byte_stride: 0,
-                                    flags: D3D12_BUFFER_FLAG_RAW,
-                                },
-                                _pad: 0,
-                            };
-                            create_srv(
-                                self.inner.device.raw(),
-                                b.inner.resource.raw(),
-                                &desc as *const D3d12ShaderResourceViewDesc,
-                                cpu_h,
-                            );
-                        }
-                        _ => {
-                            let desc = D3d12UnorderedAccessViewDesc {
-                                format: DXGI_FORMAT_R32_TYPELESS,
-                                view_dimension: 1, // BUFFER
-                                buffer: D3d12BufferUav {
-                                    first_element: (*offset + extra) / 4,
-                                    num_elements: (byte_size / 4).max(1) as u32,
-                                    structure_byte_stride: 0,
-                                    counter_offset_in_bytes: 0,
-                                    flags: D3D12_BUFFER_FLAG_RAW,
-                                },
-                            };
-                            create_uav(
-                                self.inner.device.raw(),
-                                b.inner.resource.raw(),
-                                ptr::null_mut(),
-                                &desc as *const D3d12UnorderedAccessViewDesc,
-                                cpu_h,
-                            );
-                        }
-                    }
-                }
-                BoundResource::TextureView(tv) => {
-                    let Some(v) = dx12_view(tv) else {
-                        continue;
-                    };
-                    let tex_raw = v.inner.resource.resource.raw();
-                    if !active_targets.contains(&(tex_raw as usize)) {
-                        let wanted = match e.ty {
-                            BindingType::StorageTexture { .. } => RS_UNORDERED_ACCESS,
-                            _ => {
+                            } => {
                                 if is_compute {
                                     RS_NON_PIXEL_SHADER_RESOURCE
                                 } else {
                                     RS_NON_PIXEL_SHADER_RESOURCE | RS_PIXEL_SHADER_RESOURCE
                                 }
                             }
+                            _ => RS_UNORDERED_ACCESS,
                         };
-                        ensure_texture_state(cmd_list, tex_states, tex_raw, wanted);
-                    }
-                    let slot = if use_default_layout {
-                        let base_off = match e.ty {
-                            BindingType::StorageTexture { .. } => 16u32,
-                            _ => 8u32,
+                        ensure_buffer_state(cmd_list, states, b, wanted);
+                        let extra = if dyn_idx < dynamic_offsets.len() {
+                            let v = dynamic_offsets[dyn_idx] as u64;
+                            dyn_idx += 1;
+                            v
+                        } else {
+                            0
                         };
-                        cbv_start_slot + base_off + e.binding.min(7)
-                    } else {
-                        let s = *cbv_cursor;
-                        *cbv_cursor += 1;
-                        s
-                    };
-                    let cpu_h = cbv_cpu_base + (slot as u64) * (self.inner.cbv_inc as u64);
-                    wrote_cbv = true;
-                    match e.ty {
-                        BindingType::StorageTexture { .. } => {
-                            create_uav(
-                                self.inner.device.raw(),
-                                tex_raw,
-                                ptr::null_mut(),
-                                ptr::null(),
-                                cpu_h,
-                            );
+                        let slot = if use_default_layout {
+                            let base_off = match e.ty {
+                                BindingType::Buffer {
+                                    ty: BufferBindingType::Uniform,
+                                } => 0u32,
+                                BindingType::Buffer {
+                                    ty: BufferBindingType::Storage { read_only: true },
+                                } => 8u32,
+                                _ => 16u32,
+                            };
+                            cbv_start_slot + base_off + e.binding.min(7)
+                        } else {
+                            let s = *cbv_cursor;
+                            *cbv_cursor += 1;
+                            s
+                        };
+                        let cpu_h = cbv_cpu_base + (slot as u64) * (self.inner.cbv_inc as u64);
+                        wrote_cbv = true;
+                        let byte_size =
+                            size.unwrap_or(b.inner.size.saturating_sub(*offset + extra));
+                        match e.ty {
+                            BindingType::Buffer {
+                                ty: BufferBindingType::Uniform,
+                            } => {
+                                let aligned = ((byte_size.max(4) + 255) & !255) as u32;
+                                let desc = D3d12ConstantBufferViewDesc {
+                                    buffer_location: resource_gpu_va(b.inner.resource.raw())
+                                        + *offset
+                                        + extra,
+                                    size_in_bytes: aligned,
+                                };
+                                create_cbv(
+                                    self.inner.device.raw(),
+                                    &desc as *const D3d12ConstantBufferViewDesc,
+                                    cpu_h,
+                                );
+                            }
+                            BindingType::Buffer {
+                                ty: BufferBindingType::Storage { read_only: true },
+                            } => {
+                                // Raw (ByteAddressBuffer) view: the WGSL->HLSL compiler addresses
+                                // storage buffers by byte offset, so no structure stride is needed.
+                                let desc = D3d12ShaderResourceViewDesc {
+                                    format: DXGI_FORMAT_R32_TYPELESS,
+                                    view_dimension: 1, // BUFFER
+                                    shader_4_component_mapping: 5768,
+                                    buffer: D3d12BufferSrv {
+                                        first_element: (*offset + extra) / 4,
+                                        num_elements: (byte_size / 4).max(1) as u32,
+                                        structure_byte_stride: 0,
+                                        flags: D3D12_BUFFER_FLAG_RAW,
+                                    },
+                                    _pad: 0,
+                                };
+                                create_srv(
+                                    self.inner.device.raw(),
+                                    b.inner.resource.raw(),
+                                    &desc as *const D3d12ShaderResourceViewDesc,
+                                    cpu_h,
+                                );
+                            }
+                            _ => {
+                                let desc = D3d12UnorderedAccessViewDesc {
+                                    format: DXGI_FORMAT_R32_TYPELESS,
+                                    view_dimension: 1, // BUFFER
+                                    buffer: D3d12BufferUav {
+                                        first_element: (*offset + extra) / 4,
+                                        num_elements: (byte_size / 4).max(1) as u32,
+                                        structure_byte_stride: 0,
+                                        counter_offset_in_bytes: 0,
+                                        flags: D3D12_BUFFER_FLAG_RAW,
+                                    },
+                                };
+                                create_uav(
+                                    self.inner.device.raw(),
+                                    b.inner.resource.raw(),
+                                    ptr::null_mut(),
+                                    &desc as *const D3d12UnorderedAccessViewDesc,
+                                    cpu_h,
+                                );
+                            }
                         }
-                        _ => {
+                    }
+                    BoundResource::TextureView(tv) => {
+                        let Some(v) = dx12_view(tv) else {
+                            continue;
+                        };
+                        let tex_raw = v.inner.resource.resource.raw();
+                        if !active_targets.contains(&(tex_raw as usize)) {
+                            let wanted = match e.ty {
+                                BindingType::StorageTexture { .. } => RS_UNORDERED_ACCESS,
+                                _ => {
+                                    if is_compute {
+                                        RS_NON_PIXEL_SHADER_RESOURCE
+                                    } else {
+                                        RS_NON_PIXEL_SHADER_RESOURCE | RS_PIXEL_SHADER_RESOURCE
+                                    }
+                                }
+                            };
+                            ensure_texture_state(cmd_list, tex_states, tex_raw, wanted);
+                        }
+                        let slot = if use_default_layout {
+                            let base_off = match e.ty {
+                                BindingType::StorageTexture { .. } => 16u32,
+                                _ => 8u32,
+                            };
+                            cbv_start_slot + base_off + e.binding.min(7)
+                        } else {
+                            let s = *cbv_cursor;
+                            *cbv_cursor += 1;
+                            s
+                        };
+                        let cpu_h = cbv_cpu_base + (slot as u64) * (self.inner.cbv_inc as u64);
+                        wrote_cbv = true;
+                        match e.ty {
+                            BindingType::StorageTexture { .. } => {
+                                create_uav(
+                                    self.inner.device.raw(),
+                                    tex_raw,
+                                    ptr::null_mut(),
+                                    ptr::null(),
+                                    cpu_h,
+                                );
+                            }
+                            _ => {
+                                create_srv(
+                                    self.inner.device.raw(),
+                                    tex_raw,
+                                    tex_srv_desc_ptr(&v.inner),
+                                    cpu_h,
+                                );
+                            }
+                        }
+                    }
+                    BoundResource::Sampler(s) => {
+                        let Some(smp) = dx12_sampler(s) else {
+                            continue;
+                        };
+                        let slot = if use_default_layout {
+                            smp_start_slot + e.binding.min(7)
+                        } else {
+                            let sl = *smp_cursor;
+                            *smp_cursor += 1;
+                            sl
+                        };
+                        let cpu_h = smp_cpu_base + (slot as u64) * (self.inner.smp_inc as u64);
+                        wrote_smp = true;
+                        let base_filter: u32 = if smp.desc.anisotropy_clamp > 1 {
+                            0x55 // D3D12_FILTER_ANISOTROPIC
+                        } else {
+                            let mut f = 0u32;
+                            if smp.desc.min_filter == FilterMode::Linear {
+                                f |= 0x10;
+                            }
+                            if smp.desc.mag_filter == FilterMode::Linear {
+                                f |= 0x04;
+                            }
+                            if smp.desc.mipmap_filter == FilterMode::Linear {
+                                f |= 0x01;
+                            }
+                            f
+                        };
+                        let filter: u32 = if smp.desc.compare.is_some() {
+                            base_filter | 0x80 // D3D12_FILTER_REDUCTION_TYPE_COMPARISON
+                        } else {
+                            base_filter
+                        };
+                        let sd = D3d12SamplerDesc {
+                            filter,
+                            address_u: to_d3d12_address(smp.desc.address_mode_u),
+                            address_v: to_d3d12_address(smp.desc.address_mode_v),
+                            address_w: to_d3d12_address(smp.desc.address_mode_w),
+                            mip_lod_bias: 0.0,
+                            max_anisotropy: (smp.desc.anisotropy_clamp as u32).clamp(1, 16),
+                            // Non-comparison samplers must use D3D12_COMPARISON_FUNC_NEVER (1); any
+                            // other value is ignored by the hardware but
+                            // flagged by the debug layer.
+                            comparison_func: smp.desc.compare.map_or(1, to_d3d12_compare),
+                            border_color: [0.0, 0.0, 0.0, 0.0],
+                            min_lod: smp.desc.lod_min_clamp,
+                            max_lod: smp.desc.lod_max_clamp,
+                        };
+                        create_smp(
+                            self.inner.device.raw(),
+                            &sd as *const D3d12SamplerDesc,
+                            cpu_h,
+                        );
+                    }
+                    BoundResource::TextureViewArray(views) => {
+                        for tv in views.iter() {
+                            let Some(v) = dx12_view(tv) else {
+                                continue;
+                            };
+                            let tex_raw = v.inner.resource.resource.raw();
+                            if !active_targets.contains(&(tex_raw as usize)) {
+                                let wanted = if is_compute {
+                                    RS_NON_PIXEL_SHADER_RESOURCE
+                                } else {
+                                    RS_NON_PIXEL_SHADER_RESOURCE | RS_PIXEL_SHADER_RESOURCE
+                                };
+                                ensure_texture_state(cmd_list, tex_states, tex_raw, wanted);
+                            }
+                            let cpu_h =
+                                cbv_cpu_base + (*cbv_cursor as u64) * (self.inner.cbv_inc as u64);
+                            *cbv_cursor += 1;
+                            wrote_cbv = true;
                             create_srv(
                                 self.inner.device.raw(),
                                 tex_raw,
@@ -2851,139 +2949,61 @@ impl HalDevice {
                             );
                         }
                     }
-                }
-                BoundResource::Sampler(s) => {
-                    let Some(smp) = dx12_sampler(s) else {
-                        continue;
-                    };
-                    let slot = if use_default_layout {
-                        smp_start_slot + e.binding.min(7)
-                    } else {
-                        let sl = *smp_cursor;
-                        *smp_cursor += 1;
-                        sl
-                    };
-                    let cpu_h = smp_cpu_base + (slot as u64) * (self.inner.smp_inc as u64);
-                    wrote_smp = true;
-                    let base_filter: u32 = if smp.desc.anisotropy_clamp > 1 {
-                        0x55 // D3D12_FILTER_ANISOTROPIC
-                    } else {
-                        let mut f = 0u32;
-                        if smp.desc.min_filter == FilterMode::Linear {
-                            f |= 0x10;
-                        }
-                        if smp.desc.mag_filter == FilterMode::Linear {
-                            f |= 0x04;
-                        }
-                        if smp.desc.mipmap_filter == FilterMode::Linear {
-                            f |= 0x01;
-                        }
-                        f
-                    };
-                    let filter: u32 = if smp.desc.compare.is_some() {
-                        base_filter | 0x80 // D3D12_FILTER_REDUCTION_TYPE_COMPARISON
-                    } else {
-                        base_filter
-                    };
-                    let sd = D3d12SamplerDesc {
-                        filter,
-                        address_u: to_d3d12_address(smp.desc.address_mode_u),
-                        address_v: to_d3d12_address(smp.desc.address_mode_v),
-                        address_w: to_d3d12_address(smp.desc.address_mode_w),
-                        mip_lod_bias: 0.0,
-                        max_anisotropy: (smp.desc.anisotropy_clamp as u32).clamp(1, 16),
-                        // Non-comparison samplers must use D3D12_COMPARISON_FUNC_NEVER (1); any
-                        // other value is ignored by the hardware but
-                        // flagged by the debug layer.
-                        comparison_func: smp.desc.compare.map_or(1, to_d3d12_compare),
-                        border_color: [0.0, 0.0, 0.0, 0.0],
-                        min_lod: smp.desc.lod_min_clamp,
-                        max_lod: smp.desc.lod_max_clamp,
-                    };
-                    create_smp(
-                        self.inner.device.raw(),
-                        &sd as *const D3d12SamplerDesc,
-                        cpu_h,
-                    );
-                }
-                BoundResource::TextureViewArray(views) => {
-                    for tv in views.iter() {
-                        let Some(v) = dx12_view(tv) else {
-                            continue;
-                        };
-                        let tex_raw = v.inner.resource.resource.raw();
-                        if !active_targets.contains(&(tex_raw as usize)) {
+                    BoundResource::BufferArray(bufs) => {
+                        for b in bufs.iter() {
+                            let Some(buf) = dx12_buf(b) else {
+                                continue;
+                            };
                             let wanted = if is_compute {
                                 RS_NON_PIXEL_SHADER_RESOURCE
                             } else {
                                 RS_NON_PIXEL_SHADER_RESOURCE | RS_PIXEL_SHADER_RESOURCE
                             };
-                            ensure_texture_state(cmd_list, tex_states, tex_raw, wanted);
+                            ensure_buffer_state(cmd_list, states, buf, wanted);
+                            let cpu_h =
+                                cbv_cpu_base + (*cbv_cursor as u64) * (self.inner.cbv_inc as u64);
+                            *cbv_cursor += 1;
+                            wrote_cbv = true;
+                            let sz = buf.inner.size;
+                            let desc = D3d12ShaderResourceViewDesc {
+                                format: DXGI_FORMAT_R32_TYPELESS,
+                                view_dimension: 1, // BUFFER
+                                shader_4_component_mapping: 5768,
+                                buffer: D3d12BufferSrv {
+                                    first_element: 0,
+                                    num_elements: (sz / 4).max(1) as u32,
+                                    structure_byte_stride: 0,
+                                    flags: D3D12_BUFFER_FLAG_RAW,
+                                },
+                                _pad: 0,
+                            };
+                            create_srv(
+                                self.inner.device.raw(),
+                                buf.inner.resource.raw(),
+                                &desc as *const D3d12ShaderResourceViewDesc,
+                                cpu_h,
+                            );
                         }
-                        let cpu_h =
-                            cbv_cpu_base + (*cbv_cursor as u64) * (self.inner.cbv_inc as u64);
-                        *cbv_cursor += 1;
-                        wrote_cbv = true;
-                        create_srv(
-                            self.inner.device.raw(),
-                            tex_raw,
-                            tex_srv_desc_ptr(&v.inner),
-                            cpu_h,
-                        );
                     }
+                    BoundResource::AccelerationStructure(_) => {}
                 }
-                BoundResource::BufferArray(bufs) => {
-                    for b in bufs.iter() {
-                        let Some(buf) = dx12_buf(b) else {
-                            continue;
-                        };
-                        let wanted = if is_compute {
-                            RS_NON_PIXEL_SHADER_RESOURCE
-                        } else {
-                            RS_NON_PIXEL_SHADER_RESOURCE | RS_PIXEL_SHADER_RESOURCE
-                        };
-                        ensure_buffer_state(cmd_list, states, buf, wanted);
-                        let cpu_h =
-                            cbv_cpu_base + (*cbv_cursor as u64) * (self.inner.cbv_inc as u64);
-                        *cbv_cursor += 1;
-                        wrote_cbv = true;
-                        let sz = buf.inner.size;
-                        let desc = D3d12ShaderResourceViewDesc {
-                            format: DXGI_FORMAT_R32_TYPELESS,
-                            view_dimension: 1, // BUFFER
-                            shader_4_component_mapping: 5768,
-                            buffer: D3d12BufferSrv {
-                                first_element: 0,
-                                num_elements: (sz / 4).max(1) as u32,
-                                structure_byte_stride: 0,
-                                flags: D3D12_BUFFER_FLAG_RAW,
-                            },
-                            _pad: 0,
-                        };
-                        create_srv(
-                            self.inner.device.raw(),
-                            buf.inner.resource.raw(),
-                            &desc as *const D3d12ShaderResourceViewDesc,
-                            cpu_h,
-                        );
-                    }
-                }
-                BoundResource::AccelerationStructure(_) => {}
             }
-        }
 
-        let set_table: extern "C" fn(ComRaw, u32, u64) =
-            transmute(vtbl(cmd_list, if is_compute { 31 } else { 32 }));
-        if wrote_cbv {
-            if let Some(cbv_idx) = root_slots.0 {
-                let gpu_h = cbv_gpu_base + (cbv_start_slot as u64) * (self.inner.cbv_inc as u64);
-                set_table(cmd_list, cbv_idx, gpu_h);
+            let set_table: extern "C" fn(ComRaw, u32, u64) =
+                transmute(vtbl(cmd_list, if is_compute { 31 } else { 32 }));
+            if wrote_cbv {
+                if let Some(cbv_idx) = root_slots.0 {
+                    let gpu_h =
+                        cbv_gpu_base + (cbv_start_slot as u64) * (self.inner.cbv_inc as u64);
+                    set_table(cmd_list, cbv_idx, gpu_h);
+                }
             }
-        }
-        if wrote_smp {
-            if let Some(smp_idx) = root_slots.1 {
-                let gpu_h = smp_gpu_base + (smp_start_slot as u64) * (self.inner.smp_inc as u64);
-                set_table(cmd_list, smp_idx, gpu_h);
+            if wrote_smp {
+                if let Some(smp_idx) = root_slots.1 {
+                    let gpu_h =
+                        smp_gpu_base + (smp_start_slot as u64) * (self.inner.smp_inc as u64);
+                    set_table(cmd_list, smp_idx, gpu_h);
+                }
             }
         }
         Ok(())
@@ -4332,19 +4352,21 @@ unsafe fn ensure_texture_state(cl: ComRaw, states: &mut TextureStates, res: ComR
     if cur == wanted {
         return;
     }
-    let barrier_fn: extern "C" fn(ComRaw, u32, *const D3d12ResourceBarrier) =
-        transmute(vtbl(cl, 26));
-    let b = D3d12ResourceBarrier {
-        ty: 0, // TRANSITION
-        flags: 0,
-        transition: D3d12ResourceTransitionBarrier {
-            p_resource: res,
-            subresource: 0xffff_ffff,
-            state_before: cur,
-            state_after: wanted,
-        },
-    };
-    barrier_fn(cl, 1, &b as *const D3d12ResourceBarrier);
+    unsafe {
+        let barrier_fn: extern "C" fn(ComRaw, u32, *const D3d12ResourceBarrier) =
+            transmute(vtbl(cl, 26));
+        let b = D3d12ResourceBarrier {
+            ty: 0, // TRANSITION
+            flags: 0,
+            transition: D3d12ResourceTransitionBarrier {
+                p_resource: res,
+                subresource: 0xffff_ffff,
+                state_before: cur,
+                state_after: wanted,
+            },
+        };
+        barrier_fn(cl, 1, &b as *const D3d12ResourceBarrier);
+    }
     states.insert(key, (res, wanted));
 }
 
@@ -4352,25 +4374,27 @@ unsafe fn restore_textures_to_common(cl: ComRaw, states: &mut TextureStates) {
     if states.is_empty() {
         return;
     }
-    let barrier_fn: extern "C" fn(ComRaw, u32, *const D3d12ResourceBarrier) =
-        transmute(vtbl(cl, 26));
-    let mut barriers = Vec::with_capacity(states.len());
-    for (_, &(res, cur)) in states.iter() {
-        if cur != RS_COMMON {
-            barriers.push(D3d12ResourceBarrier {
-                ty: 0,
-                flags: 0,
-                transition: D3d12ResourceTransitionBarrier {
-                    p_resource: res,
-                    subresource: 0xffff_ffff,
-                    state_before: cur,
-                    state_after: RS_COMMON,
-                },
-            });
+    unsafe {
+        let barrier_fn: extern "C" fn(ComRaw, u32, *const D3d12ResourceBarrier) =
+            transmute(vtbl(cl, 26));
+        let mut barriers = Vec::with_capacity(states.len());
+        for (_, &(res, cur)) in states.iter() {
+            if cur != RS_COMMON {
+                barriers.push(D3d12ResourceBarrier {
+                    ty: 0,
+                    flags: 0,
+                    transition: D3d12ResourceTransitionBarrier {
+                        p_resource: res,
+                        subresource: 0xffff_ffff,
+                        state_before: cur,
+                        state_after: RS_COMMON,
+                    },
+                });
+            }
         }
-    }
-    if !barriers.is_empty() {
-        barrier_fn(cl, barriers.len() as u32, barriers.as_ptr());
+        if !barriers.is_empty() {
+            barrier_fn(cl, barriers.len() as u32, barriers.as_ptr());
+        }
     }
     states.clear();
 }
@@ -4386,19 +4410,21 @@ unsafe fn ensure_buffer_state(cl: ComRaw, states: &mut BufferStates, buf: &HalBu
         return;
     }
     if cur != RS_COMMON {
-        let barrier_fn: extern "C" fn(ComRaw, u32, *const D3d12ResourceBarrier) =
-            transmute(vtbl(cl, 26));
-        let b = D3d12ResourceBarrier {
-            ty: 0, // TRANSITION
-            flags: 0,
-            transition: D3d12ResourceTransitionBarrier {
-                p_resource: res,
-                subresource: 0xffff_ffff,
-                state_before: cur,
-                state_after: wanted,
-            },
-        };
-        barrier_fn(cl, 1, &b as *const D3d12ResourceBarrier);
+        unsafe {
+            let barrier_fn: extern "C" fn(ComRaw, u32, *const D3d12ResourceBarrier) =
+                transmute(vtbl(cl, 26));
+            let b = D3d12ResourceBarrier {
+                ty: 0, // TRANSITION
+                flags: 0,
+                transition: D3d12ResourceTransitionBarrier {
+                    p_resource: res,
+                    subresource: 0xffff_ffff,
+                    state_before: cur,
+                    state_after: wanted,
+                },
+            };
+            barrier_fn(cl, 1, &b as *const D3d12ResourceBarrier);
+        }
     }
     states.insert(key, wanted);
 }
@@ -4414,61 +4440,64 @@ struct D3d12Message {
 
 /// Prints and clears the D3D12 debug layer's stored messages (only when `FERO_GPU_DEBUG` is set).
 unsafe fn dump_info_queue(device: ComRaw, tag: &str) {
-    let qi: extern "C" fn(ComRaw, *const Guid, *mut ComRaw) -> HResult = transmute(vtbl(device, 0));
-    let mut iq_raw: ComRaw = ptr::null_mut();
-    if qi(
-        device,
-        &IID_ID3D12INFOQUEUE as *const Guid,
-        &mut iq_raw as *mut ComRaw,
-    ) != S_OK
-        || iq_raw.is_null()
-    {
-        return;
-    }
-    let iq = ComPtr::from_owned(iq_raw);
-    // ID3D12InfoQueue: ClearStoredMessages = 4, GetMessage = 5, GetNumStoredMessages = 8
-    let clear: extern "C" fn(ComRaw) = transmute(vtbl(iq.raw(), 4));
-    let get_msg: extern "C" fn(ComRaw, u64, *mut D3d12Message, *mut usize) -> HResult =
-        transmute(vtbl(iq.raw(), 5));
-    let get_num: extern "C" fn(ComRaw) -> u64 = transmute(vtbl(iq.raw(), 8));
-    let n = get_num(iq.raw());
-    for i in 0..n {
-        let mut len: usize = 0;
-        get_msg(iq.raw(), i, ptr::null_mut(), &mut len as *mut usize);
-        if len == 0 {
-            continue;
-        }
-        let mut buf = vec![0u8; len];
-        if get_msg(
-            iq.raw(),
-            i,
-            buf.as_mut_ptr() as *mut D3d12Message,
-            &mut len as *mut usize,
+    unsafe {
+        let qi: extern "C" fn(ComRaw, *const Guid, *mut ComRaw) -> HResult =
+            transmute(vtbl(device, 0));
+        let mut iq_raw: ComRaw = ptr::null_mut();
+        if qi(
+            device,
+            &IID_ID3D12INFOQUEUE as *const Guid,
+            &mut iq_raw as *mut ComRaw,
         ) != S_OK
+            || iq_raw.is_null()
         {
-            continue;
+            return;
         }
-        let m = &*(buf.as_ptr() as *const D3d12Message);
-        let sev = match m.severity {
-            0 => "CORRUPTION",
-            1 => "ERROR",
-            2 => "WARNING",
-            3 => "INFO",
-            _ => "MESSAGE",
-        };
-        let text = if m.p_description.is_null() {
-            String::new()
-        } else {
-            String::from_utf8_lossy(std::slice::from_raw_parts(
-                m.p_description,
-                m.description_byte_length,
-            ))
-            .trim_end_matches(char::from(0))
-            .to_string()
-        };
-        eprintln!("[fero-gpu dx12] {} {} (id {}): {}", tag, sev, m.id, text);
+        let iq = ComPtr::from_owned(iq_raw);
+        // ID3D12InfoQueue: ClearStoredMessages = 4, GetMessage = 5, GetNumStoredMessages = 8
+        let clear: extern "C" fn(ComRaw) = transmute(vtbl(iq.raw(), 4));
+        let get_msg: extern "C" fn(ComRaw, u64, *mut D3d12Message, *mut usize) -> HResult =
+            transmute(vtbl(iq.raw(), 5));
+        let get_num: extern "C" fn(ComRaw) -> u64 = transmute(vtbl(iq.raw(), 8));
+        let n = get_num(iq.raw());
+        for i in 0..n {
+            let mut len: usize = 0;
+            get_msg(iq.raw(), i, ptr::null_mut(), &mut len as *mut usize);
+            if len == 0 {
+                continue;
+            }
+            let mut buf = vec![0u8; len];
+            if get_msg(
+                iq.raw(),
+                i,
+                buf.as_mut_ptr() as *mut D3d12Message,
+                &mut len as *mut usize,
+            ) != S_OK
+            {
+                continue;
+            }
+            let m = &*(buf.as_ptr() as *const D3d12Message);
+            let sev = match m.severity {
+                0 => "CORRUPTION",
+                1 => "ERROR",
+                2 => "WARNING",
+                3 => "INFO",
+                _ => "MESSAGE",
+            };
+            let text = if m.p_description.is_null() {
+                String::new()
+            } else {
+                String::from_utf8_lossy(std::slice::from_raw_parts(
+                    m.p_description,
+                    m.description_byte_length,
+                ))
+                .trim_end_matches(char::from(0))
+                .to_string()
+            };
+            eprintln!("[fero-gpu dx12] {} {} (id {}): {}", tag, sev, m.id, text);
+        }
+        clear(iq.raw());
     }
-    clear(iq.raw());
 }
 
 impl HalBuffer {

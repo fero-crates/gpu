@@ -1883,9 +1883,8 @@ fn main() {
     .unwrap();
 
     let instance = Instance::new(Backends::PRIMARY);
-    let mut surface = instance
-        .create_surface(surface_target_from_window(win.raw_handle()))
-        .unwrap();
+    let target = surface_target_from_window(win.raw_handle());
+    let mut surface = unsafe { instance.create_surface(target) }.unwrap();
     let adapter = instance
         .request_adapter(&RequestAdapterOptions {
             power_preference: PowerPreference::HighPerformance,

@@ -48,36 +48,42 @@ extern "C" {
 #[cfg(any(target_os = "linux", target_os = "android"))]
 unsafe fn dl_open_vulkan() -> *mut u8 {
     const RTLD_NOW: i32 = 2;
-    let h = dlopen(b"libvulkan.so.1\0".as_ptr(), RTLD_NOW);
-    if !h.is_null() {
-        return h;
+    unsafe {
+        let h = dlopen(b"libvulkan.so.1\0".as_ptr(), RTLD_NOW);
+        if !h.is_null() {
+            return h;
+        }
+        dlopen(b"libvulkan.so\0".as_ptr(), RTLD_NOW)
     }
-    dlopen(b"libvulkan.so\0".as_ptr(), RTLD_NOW)
 }
 
 #[cfg(target_os = "windows")]
 unsafe fn dl_open_vulkan() -> *mut u8 {
-    LoadLibraryA(b"vulkan-1.dll\0".as_ptr())
+    unsafe { LoadLibraryA(b"vulkan-1.dll\0".as_ptr()) }
 }
 
 #[cfg(any(target_os = "linux", target_os = "android"))]
 unsafe fn dl_sym(handle: *mut u8, name: *const u8) -> *mut u8 {
-    dlsym(handle, name)
+    unsafe { dlsym(handle, name) }
 }
 
 #[cfg(target_os = "windows")]
 unsafe fn dl_sym(handle: *mut u8, name: *const u8) -> *mut u8 {
-    GetProcAddress(handle, name)
+    unsafe { GetProcAddress(handle, name) }
 }
 
 #[cfg(any(target_os = "linux", target_os = "android"))]
 unsafe fn dl_close(handle: *mut u8) {
-    let _ = dlclose(handle);
+    unsafe {
+        let _ = dlclose(handle);
+    }
 }
 
 #[cfg(target_os = "windows")]
 unsafe fn dl_close(handle: *mut u8) {
-    let _ = FreeLibrary(handle);
+    unsafe {
+        let _ = FreeLibrary(handle);
+    }
 }
 
 struct DynLib {
@@ -86,7 +92,7 @@ struct DynLib {
 
 impl DynLib {
     unsafe fn open_vulkan() -> Option<DynLib> {
-        let h = dl_open_vulkan();
+        let h = unsafe { dl_open_vulkan() };
         if !h.is_null() {
             Some(DynLib { handle: h })
         } else {
@@ -95,7 +101,7 @@ impl DynLib {
     }
 
     unsafe fn sym(&self, name: &[u8]) -> *mut u8 {
-        dl_sym(self.handle, name.as_ptr())
+        unsafe { dl_sym(self.handle, name.as_ptr()) }
     }
 }
 
@@ -1572,20 +1578,20 @@ unsafe fn validation_layer_available(get_proc: FnGetInstanceProcAddr) -> bool {
     if p.is_null() {
         return false;
     }
-    let enumerate: FnEnumerateInstanceLayerProperties = transmute(p);
+    let enumerate: FnEnumerateInstanceLayerProperties = unsafe { transmute(p) };
     let mut count: u32 = 0;
     if enumerate(&mut count as *mut u32, ptr::null_mut()) != VK_SUCCESS || count == 0 {
         return false;
     }
     let mut props: Vec<VkLayerProperties> = Vec::with_capacity(count as usize);
     for _ in 0..count {
-        props.push(std::mem::zeroed());
+        props.push(unsafe { std::mem::zeroed() });
     }
     if enumerate(&mut count as *mut u32, props.as_mut_ptr()) != VK_SUCCESS {
         return false;
     }
     props.iter().take(count as usize).any(|p| {
-        CStr::from_ptr(p.layer_name.as_ptr()).to_bytes()
+        unsafe { CStr::from_ptr(p.layer_name.as_ptr()) }.to_bytes()
             == &VK_LAYER_KHRONOS_VALIDATION[..VK_LAYER_KHRONOS_VALIDATION.len() - 1]
     })
 }
@@ -2154,159 +2160,161 @@ impl HalInstance {
     }
 
     unsafe fn try_init_vk() -> GpuResult<Arc<VkInstanceInner>> {
-        let lib = DynLib::open_vulkan().ok_or_else(|| {
-            GpuError::NoAdapter("failed to load libvulkan / vulkan-1.dll".to_string())
-        })?;
-        let gp_ptr = lib.sym(b"vkGetInstanceProcAddr\0");
-        if gp_ptr.is_null() {
-            return Err(GpuError::NoAdapter(
-                "vkGetInstanceProcAddr not found in Vulkan loader".to_string(),
-            ));
-        }
-        let get_proc: FnGetInstanceProcAddr = transmute(gp_ptr);
-        let ci_ptr = get_proc(ptr::null_mut(), b"vkCreateInstance\0".as_ptr());
-        if ci_ptr.is_null() {
-            return Err(GpuError::NoAdapter(
-                "vkCreateInstance not found in Vulkan loader".to_string(),
-            ));
-        }
-        let create_instance: extern "C" fn(
-            *const VkInstanceCreateInfo,
-            *const u8,
-            *mut VkInstance,
-        ) -> VkResult = transmute(ci_ptr);
-        let app = VkApplicationInfo {
-            s_type: VK_STYPE_APPLICATION_INFO,
-            p_next: ptr::null(),
-            p_application_name: b"fero-gpu\0".as_ptr(),
-            application_version: 1,
-            p_engine_name: b"fero-gpu\0".as_ptr(),
-            engine_version: 1,
-            api_version: (1 << 22) | (1 << 12), // Vulkan 1.1
-        };
-
-        // FERO_GPU_DEBUG: enable the Khronos validation layer and route its messages to stderr.
-        let debug = std::env::var_os("FERO_GPU_DEBUG").is_some();
-        let want_validation = debug && validation_layer_available(get_proc);
-        if debug && !want_validation {
-            eprintln!(
-                "[fero-gpu vulkan] VK_LAYER_KHRONOS_validation not found (install the Vulkan SDK or the validation layers package); running without validation"
-            );
-        }
-        let layers: [*const u8; 1] = [VK_LAYER_KHRONOS_VALIDATION.as_ptr()];
-        let messenger_info = VkDebugUtilsMessengerCreateInfoEXT {
-            s_type: VK_STYPE_DEBUG_UTILS_MESSENGER_CREATE_INFO_EXT,
-            p_next: ptr::null(),
-            flags: 0,
-            message_severity: 0x100 | 0x1000, // WARNING | ERROR
-            message_type: 0x1 | 0x2 | 0x4,    // GENERAL | VALIDATION | PERFORMANCE
-            pfn_user_callback: fero_vk_debug_callback,
-            p_user_data: ptr::null_mut(),
-        };
-
-        // Try enabling VK_KHR_surface + platform WSI extensions, falling back gracefully for
-        // headless compute-only environments; with validation requested, try each extension
-        // set with the layer first and without it if that fails.
-        let full_exts = platform_instance_exts();
-        let ext_counts: [usize; 3] = [full_exts.len(), full_exts.len().min(2), 0];
-        let mut attempts: Vec<(usize, bool)> = Vec::new();
-        if want_validation {
-            for &c in ext_counts.iter() {
-                attempts.push((c, true));
+        unsafe {
+            let lib = DynLib::open_vulkan().ok_or_else(|| {
+                GpuError::NoAdapter("failed to load libvulkan / vulkan-1.dll".to_string())
+            })?;
+            let gp_ptr = lib.sym(b"vkGetInstanceProcAddr\0");
+            if gp_ptr.is_null() {
+                return Err(GpuError::NoAdapter(
+                    "vkGetInstanceProcAddr not found in Vulkan loader".to_string(),
+                ));
             }
-        }
-        for &c in ext_counts.iter() {
-            attempts.push((c, false));
-        }
-        let mut instance: VkInstance = ptr::null_mut();
-        let mut res: VkResult = -1;
-        let mut created_with_validation = false;
-        for &(count, with_validation) in attempts.iter() {
-            let mut exts: Vec<*const u8> = full_exts[..count].to_vec();
-            if with_validation {
-                exts.push(VK_EXT_DEBUG_UTILS.as_ptr());
+            let get_proc: FnGetInstanceProcAddr = transmute(gp_ptr);
+            let ci_ptr = get_proc(ptr::null_mut(), b"vkCreateInstance\0".as_ptr());
+            if ci_ptr.is_null() {
+                return Err(GpuError::NoAdapter(
+                    "vkCreateInstance not found in Vulkan loader".to_string(),
+                ));
             }
-            let info = VkInstanceCreateInfo {
-                s_type: VK_STYPE_INSTANCE_CREATE_INFO,
-                p_next: if with_validation {
-                    &messenger_info as *const VkDebugUtilsMessengerCreateInfoEXT as *const u8
-                } else {
-                    ptr::null()
-                },
-                flags: 0,
-                p_application_info: &app as *const VkApplicationInfo,
-                enabled_layer_count: if with_validation { 1 } else { 0 },
-                pp_enabled_layer_names: if with_validation {
-                    layers.as_ptr()
-                } else {
-                    ptr::null()
-                },
-                enabled_extension_count: exts.len() as u32,
-                pp_enabled_extension_names: if exts.is_empty() {
-                    ptr::null()
-                } else {
-                    exts.as_ptr()
-                },
+            let create_instance: extern "C" fn(
+                *const VkInstanceCreateInfo,
+                *const u8,
+                *mut VkInstance,
+            ) -> VkResult = transmute(ci_ptr);
+            let app = VkApplicationInfo {
+                s_type: VK_STYPE_APPLICATION_INFO,
+                p_next: ptr::null(),
+                p_application_name: b"fero-gpu\0".as_ptr(),
+                application_version: 1,
+                p_engine_name: b"fero-gpu\0".as_ptr(),
+                engine_version: 1,
+                api_version: (1 << 22) | (1 << 12), // Vulkan 1.1
             };
-            res = create_instance(
-                &info as *const VkInstanceCreateInfo,
-                ptr::null(),
-                &mut instance as *mut VkInstance,
-            );
-            if res == VK_SUCCESS && !instance.is_null() {
-                created_with_validation = with_validation;
-                break;
-            }
-        }
-        if res != VK_SUCCESS || instance.is_null() {
-            return Err(GpuError::NoAdapter(
-                format!(
-                "vkCreateInstance failed with VkResult {}",
-                res
-            ),
-            ));
-        }
-        let di_ptr = get_proc(instance, b"vkDestroyInstance\0".as_ptr());
-        let destroy_instance = if !di_ptr.is_null() {
-            Some(transmute(di_ptr))
-        } else {
-            None
-        };
 
-        let mut debug_messenger: VkHandle = 0;
-        let mut destroy_debug_messenger: Option<FnDestroyDebugUtilsMessengerEXT> = None;
-        if created_with_validation {
-            let create_p = get_proc(instance, b"vkCreateDebugUtilsMessengerEXT\0".as_ptr());
-            let destroy_p = get_proc(instance, b"vkDestroyDebugUtilsMessengerEXT\0".as_ptr());
-            if !create_p.is_null() && !destroy_p.is_null() {
-                let create_msg: FnCreateDebugUtilsMessengerEXT = transmute(create_p);
-                if create_msg(
-                    instance,
-                    &messenger_info as *const VkDebugUtilsMessengerCreateInfoEXT,
-                    ptr::null(),
-                    &mut debug_messenger as *mut VkHandle,
-                ) == VK_SUCCESS
-                {
-                    destroy_debug_messenger = Some(transmute(destroy_p));
-                    eprintln!("[fero-gpu vulkan] validation layer enabled");
-                } else {
-                    debug_messenger = 0;
+            // FERO_GPU_DEBUG: enable the Khronos validation layer and route its messages to stderr.
+            let debug = std::env::var_os("FERO_GPU_DEBUG").is_some();
+            let want_validation = debug && validation_layer_available(get_proc);
+            if debug && !want_validation {
+                eprintln!(
+                    "[fero-gpu vulkan] VK_LAYER_KHRONOS_validation not found (install the Vulkan SDK or the validation layers package); running without validation"
+                );
+            }
+            let layers: [*const u8; 1] = [VK_LAYER_KHRONOS_VALIDATION.as_ptr()];
+            let messenger_info = VkDebugUtilsMessengerCreateInfoEXT {
+                s_type: VK_STYPE_DEBUG_UTILS_MESSENGER_CREATE_INFO_EXT,
+                p_next: ptr::null(),
+                flags: 0,
+                message_severity: 0x100 | 0x1000, // WARNING | ERROR
+                message_type: 0x1 | 0x2 | 0x4,    // GENERAL | VALIDATION | PERFORMANCE
+                pfn_user_callback: fero_vk_debug_callback,
+                p_user_data: ptr::null_mut(),
+            };
+
+            // Try enabling VK_KHR_surface + platform WSI extensions, falling back gracefully for
+            // headless compute-only environments; with validation requested, try each extension
+            // set with the layer first and without it if that fails.
+            let full_exts = platform_instance_exts();
+            let ext_counts: [usize; 3] = [full_exts.len(), full_exts.len().min(2), 0];
+            let mut attempts: Vec<(usize, bool)> = Vec::new();
+            if want_validation {
+                for &c in ext_counts.iter() {
+                    attempts.push((c, true));
                 }
             }
-        } else if want_validation {
-            eprintln!(
-                "[fero-gpu vulkan] instance creation with the validation layer failed; running without validation"
-            );
-        }
+            for &c in ext_counts.iter() {
+                attempts.push((c, false));
+            }
+            let mut instance: VkInstance = ptr::null_mut();
+            let mut res: VkResult = -1;
+            let mut created_with_validation = false;
+            for &(count, with_validation) in attempts.iter() {
+                let mut exts: Vec<*const u8> = full_exts[..count].to_vec();
+                if with_validation {
+                    exts.push(VK_EXT_DEBUG_UTILS.as_ptr());
+                }
+                let info = VkInstanceCreateInfo {
+                    s_type: VK_STYPE_INSTANCE_CREATE_INFO,
+                    p_next: if with_validation {
+                        &messenger_info as *const VkDebugUtilsMessengerCreateInfoEXT as *const u8
+                    } else {
+                        ptr::null()
+                    },
+                    flags: 0,
+                    p_application_info: &app as *const VkApplicationInfo,
+                    enabled_layer_count: if with_validation { 1 } else { 0 },
+                    pp_enabled_layer_names: if with_validation {
+                        layers.as_ptr()
+                    } else {
+                        ptr::null()
+                    },
+                    enabled_extension_count: exts.len() as u32,
+                    pp_enabled_extension_names: if exts.is_empty() {
+                        ptr::null()
+                    } else {
+                        exts.as_ptr()
+                    },
+                };
+                res = create_instance(
+                    &info as *const VkInstanceCreateInfo,
+                    ptr::null(),
+                    &mut instance as *mut VkInstance,
+                );
+                if res == VK_SUCCESS && !instance.is_null() {
+                    created_with_validation = with_validation;
+                    break;
+                }
+            }
+            if res != VK_SUCCESS || instance.is_null() {
+                return Err(GpuError::NoAdapter(
+                    format!(
+                    "vkCreateInstance failed with VkResult {}",
+                    res
+                ),
+                ));
+            }
+            let di_ptr = get_proc(instance, b"vkDestroyInstance\0".as_ptr());
+            let destroy_instance = if !di_ptr.is_null() {
+                Some(transmute(di_ptr))
+            } else {
+                None
+            };
 
-        Ok(Arc::new(VkInstanceInner {
-            _lib: lib,
-            get_proc,
-            instance,
-            destroy_instance,
-            debug_messenger,
-            destroy_debug_messenger,
-        }))
+            let mut debug_messenger: VkHandle = 0;
+            let mut destroy_debug_messenger: Option<FnDestroyDebugUtilsMessengerEXT> = None;
+            if created_with_validation {
+                let create_p = get_proc(instance, b"vkCreateDebugUtilsMessengerEXT\0".as_ptr());
+                let destroy_p = get_proc(instance, b"vkDestroyDebugUtilsMessengerEXT\0".as_ptr());
+                if !create_p.is_null() && !destroy_p.is_null() {
+                    let create_msg: FnCreateDebugUtilsMessengerEXT = transmute(create_p);
+                    if create_msg(
+                        instance,
+                        &messenger_info as *const VkDebugUtilsMessengerCreateInfoEXT,
+                        ptr::null(),
+                        &mut debug_messenger as *mut VkHandle,
+                    ) == VK_SUCCESS
+                    {
+                        destroy_debug_messenger = Some(transmute(destroy_p));
+                        eprintln!("[fero-gpu vulkan] validation layer enabled");
+                    } else {
+                        debug_messenger = 0;
+                    }
+                }
+            } else if want_validation {
+                eprintln!(
+                    "[fero-gpu vulkan] instance creation with the validation layer failed; running without validation"
+                );
+            }
+
+            Ok(Arc::new(VkInstanceInner {
+                _lib: lib,
+                get_proc,
+                instance,
+                destroy_instance,
+                debug_messenger,
+                destroy_debug_messenger,
+            }))
+        }
     }
 
     pub(crate) fn enumerate_adapters(&self) -> Vec<HalAdapter> {
@@ -2518,11 +2526,13 @@ unsafe fn load_dev_fn<T>(
     dev: VkDevice,
     name: &[u8],
 ) -> Option<T> {
-    let p = get_dev_proc(dev, name.as_ptr());
-    if p.is_null() {
-        None
-    } else {
-        Some(ptr::read(&p as *const *mut u8 as *const T))
+    unsafe {
+        let p = get_dev_proc(dev, name.as_ptr());
+        if p.is_null() {
+            None
+        } else {
+            Some(ptr::read(&p as *const *mut u8 as *const T))
+        }
     }
 }
 

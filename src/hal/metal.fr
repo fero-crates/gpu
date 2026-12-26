@@ -138,90 +138,116 @@ struct MTLScissorRect {
 
 #[inline]
 unsafe fn cls(name: &[u8]) -> ObjcClass {
-    objc_getClass(name.as_ptr())
+    unsafe { objc_getClass(name.as_ptr()) }
 }
 
 #[inline]
 unsafe fn sel(name: &[u8]) -> ObjcSel {
-    sel_registerName(name.as_ptr())
+    unsafe { sel_registerName(name.as_ptr()) }
 }
 
 #[inline]
 unsafe fn msg0_id(obj: ObjcId, s: ObjcSel) -> ObjcId {
-    let f: extern "C" fn(ObjcId, ObjcSel) -> ObjcId = transmute(objc_msgSend as *const u8);
-    f(obj, s)
+    unsafe {
+        let f: extern "C" fn(ObjcId, ObjcSel) -> ObjcId = transmute(objc_msgSend as *const u8);
+        f(obj, s)
+    }
 }
 
 #[inline]
 unsafe fn msg0_void(obj: ObjcId, s: ObjcSel) {
-    let f: extern "C" fn(ObjcId, ObjcSel) = transmute(objc_msgSend as *const u8);
-    f(obj, s);
+    unsafe {
+        let f: extern "C" fn(ObjcId, ObjcSel) = transmute(objc_msgSend as *const u8);
+        f(obj, s);
+    }
 }
 
 #[inline]
 unsafe fn msg0_bool(obj: ObjcId, s: ObjcSel) -> bool {
-    let f: extern "C" fn(ObjcId, ObjcSel) -> u8 = transmute(objc_msgSend as *const u8);
-    f(obj, s) != 0
+    unsafe {
+        let f: extern "C" fn(ObjcId, ObjcSel) -> u8 = transmute(objc_msgSend as *const u8);
+        f(obj, s) != 0
+    }
 }
 
 #[inline]
 unsafe fn msg0_usize(obj: ObjcId, s: ObjcSel) -> usize {
-    let f: extern "C" fn(ObjcId, ObjcSel) -> usize = transmute(objc_msgSend as *const u8);
-    f(obj, s)
+    unsafe {
+        let f: extern "C" fn(ObjcId, ObjcSel) -> usize = transmute(objc_msgSend as *const u8);
+        f(obj, s)
+    }
 }
 
 #[inline]
 unsafe fn msg0_ptr(obj: ObjcId, s: ObjcSel) -> *mut u8 {
-    let f: extern "C" fn(ObjcId, ObjcSel) -> *mut u8 = transmute(objc_msgSend as *const u8);
-    f(obj, s)
+    unsafe {
+        let f: extern "C" fn(ObjcId, ObjcSel) -> *mut u8 = transmute(objc_msgSend as *const u8);
+        f(obj, s)
+    }
 }
 
 #[inline]
 unsafe fn msg1_id_id(obj: ObjcId, s: ObjcSel, a: ObjcId) -> ObjcId {
-    let f: extern "C" fn(ObjcId, ObjcSel, ObjcId) -> ObjcId = transmute(objc_msgSend as *const u8);
-    f(obj, s, a)
+    unsafe {
+        let f: extern "C" fn(ObjcId, ObjcSel, ObjcId) -> ObjcId =
+            transmute(objc_msgSend as *const u8);
+        f(obj, s, a)
+    }
 }
 
 #[inline]
 unsafe fn msg1_id_usize(obj: ObjcId, s: ObjcSel, a: usize) -> ObjcId {
-    let f: extern "C" fn(ObjcId, ObjcSel, usize) -> ObjcId = transmute(objc_msgSend as *const u8);
-    f(obj, s, a)
+    unsafe {
+        let f: extern "C" fn(ObjcId, ObjcSel, usize) -> ObjcId =
+            transmute(objc_msgSend as *const u8);
+        f(obj, s, a)
+    }
 }
 
 #[inline]
 unsafe fn msg1_void_id(obj: ObjcId, s: ObjcSel, a: ObjcId) {
-    let f: extern "C" fn(ObjcId, ObjcSel, ObjcId) = transmute(objc_msgSend as *const u8);
-    f(obj, s, a);
+    unsafe {
+        let f: extern "C" fn(ObjcId, ObjcSel, ObjcId) = transmute(objc_msgSend as *const u8);
+        f(obj, s, a);
+    }
 }
 
 #[inline]
 unsafe fn msg1_void_usize(obj: ObjcId, s: ObjcSel, a: usize) {
-    let f: extern "C" fn(ObjcId, ObjcSel, usize) = transmute(objc_msgSend as *const u8);
-    f(obj, s, a);
+    unsafe {
+        let f: extern "C" fn(ObjcId, ObjcSel, usize) = transmute(objc_msgSend as *const u8);
+        f(obj, s, a);
+    }
 }
 
 #[inline]
 unsafe fn msg1_void_bool(obj: ObjcId, s: ObjcSel, a: bool) {
-    let f: extern "C" fn(ObjcId, ObjcSel, u8) = transmute(objc_msgSend as *const u8);
-    f(obj, s, if a { 1 } else { 0 });
+    unsafe {
+        let f: extern "C" fn(ObjcId, ObjcSel, u8) = transmute(objc_msgSend as *const u8);
+        f(obj, s, if a { 1 } else { 0 });
+    }
 }
 
 #[inline]
 unsafe fn msg1_void_f32(obj: ObjcId, s: ObjcSel, a: f32) {
-    let f: extern "C" fn(ObjcId, ObjcSel, f32) = transmute(objc_msgSend as *const u8);
-    f(obj, s, a);
+    unsafe {
+        let f: extern "C" fn(ObjcId, ObjcSel, f32) = transmute(objc_msgSend as *const u8);
+        f(obj, s, a);
+    }
 }
 
 #[inline]
 unsafe fn msg1_void_f64(obj: ObjcId, s: ObjcSel, a: f64) {
-    let f: extern "C" fn(ObjcId, ObjcSel, f64) = transmute(objc_msgSend as *const u8);
-    f(obj, s, a);
+    unsafe {
+        let f: extern "C" fn(ObjcId, ObjcSel, f64) = transmute(objc_msgSend as *const u8);
+        f(obj, s, a);
+    }
 }
 
 #[inline]
 unsafe fn objc_retain(obj: ObjcId) -> ObjcId {
     if !obj.is_null() {
-        msg0_id(obj, sel(b"retain\0"))
+        unsafe { msg0_id(obj, sel(b"retain\0")) }
     } else {
         ptr::null_mut()
     }
@@ -230,7 +256,9 @@ unsafe fn objc_retain(obj: ObjcId) -> ObjcId {
 #[inline]
 unsafe fn objc_release(obj: ObjcId) {
     if !obj.is_null() {
-        msg0_void(obj, sel(b"release\0"));
+        unsafe {
+            msg0_void(obj, sel(b"release\0"));
+        }
     }
 }
 
@@ -241,7 +269,7 @@ struct AutoreleasePool {
 
 impl AutoreleasePool {
     unsafe fn new() -> AutoreleasePool {
-        let p = msg0_id(cls(b"NSAutoreleasePool\0"), sel(b"new\0"));
+        let p = unsafe { msg0_id(cls(b"NSAutoreleasePool\0"), sel(b"new\0")) };
         AutoreleasePool { pool: p }
     }
 }
@@ -272,7 +300,7 @@ impl ObjcHandle {
     #[inline]
     unsafe fn retain(ptr: ObjcId) -> ObjcHandle {
         ObjcHandle {
-            ptr: objc_retain(ptr),
+            ptr: unsafe { objc_retain(ptr) },
         }
     }
 
@@ -293,13 +321,15 @@ impl Drop for ObjcHandle {
 /// Creates an autoreleased `NSString*` from a Fero `&str`.
 unsafe fn ns_string(s: &str) -> ObjcId {
     let cstr = CString::new(s).unwrap_or_else(|_| CString::new("").unwrap());
-    let f: extern "C" fn(ObjcId, ObjcSel, *const u8) -> ObjcId =
-        transmute(objc_msgSend as *const u8);
-    f(
-        cls(b"NSString\0"),
-        sel(b"stringWithUTF8String:\0"),
-        cstr.as_ptr(),
-    )
+    unsafe {
+        let f: extern "C" fn(ObjcId, ObjcSel, *const u8) -> ObjcId =
+            transmute(objc_msgSend as *const u8);
+        f(
+            cls(b"NSString\0"),
+            sel(b"stringWithUTF8String:\0"),
+            cstr.as_ptr(),
+        )
+    }
 }
 
 /// Converts an `NSString*` to a Fero `String`.
@@ -307,12 +337,14 @@ unsafe fn from_ns_string(ns: ObjcId) -> String {
     if ns.is_null() {
         return String::new();
     }
-    let f: extern "C" fn(ObjcId, ObjcSel) -> *const u8 = transmute(objc_msgSend as *const u8);
-    let cptr = f(ns, sel(b"UTF8String\0"));
-    if cptr.is_null() {
-        return String::new();
+    unsafe {
+        let f: extern "C" fn(ObjcId, ObjcSel) -> *const u8 = transmute(objc_msgSend as *const u8);
+        let cptr = f(ns, sel(b"UTF8String\0"));
+        if cptr.is_null() {
+            return String::new();
+        }
+        CStr::from_ptr(cptr).to_string_lossy().into_owned()
     }
-    CStr::from_ptr(cptr).to_string_lossy().into_owned()
 }
 
 /// Extracts `localizedDescription` from an `NSError*`.
@@ -320,8 +352,10 @@ unsafe fn ns_error_string(err: ObjcId) -> String {
     if err.is_null() {
         return "unknown Metal error".to_string();
     }
-    let desc = msg0_id(err, sel(b"localizedDescription\0"));
-    from_ns_string(desc)
+    unsafe {
+        let desc = msg0_id(err, sel(b"localizedDescription\0"));
+        from_ns_string(desc)
+    }
 }
 
 // ---------------------------------------------------------------------------
@@ -557,24 +591,28 @@ fn bound_sizes(sizes: &mut [u32; 31], group: u32, entries: &[BoundEntry], dynami
 
 /// Gives a stage the table of buffer sizes.
 unsafe fn set_sizes(encoder: ObjcId, selector: ObjcSel, sizes: &[u32; 31]) {
-    let set_bytes: extern "C" fn(ObjcId, ObjcSel, *const u8, usize, usize) =
-        transmute(objc_msgSend as *const u8);
-    set_bytes(
-        encoder,
-        selector,
-        sizes.as_ptr() as *const u8,
-        31 * 4,
-        crate::shader::SIZES_SLOT as usize,
-    );
+    unsafe {
+        let set_bytes: extern "C" fn(ObjcId, ObjcSel, *const u8, usize, usize) =
+            transmute(objc_msgSend as *const u8);
+        set_bytes(
+            encoder,
+            selector,
+            sizes.as_ptr() as *const u8,
+            31 * 4,
+            crate::shader::SIZES_SLOT as usize,
+        );
+    }
 }
 
 /// Gives the vertex and fragment stages that read it the table of buffer sizes.
 unsafe fn set_stage_sizes(encoder: ObjcId, stages: (bool, bool), sizes: &[u32; 31]) {
-    if stages.0 {
-        set_sizes(encoder, sel(b"setVertexBytes:length:atIndex:\0"), sizes);
-    }
-    if stages.1 {
-        set_sizes(encoder, sel(b"setFragmentBytes:length:atIndex:\0"), sizes);
+    unsafe {
+        if stages.0 {
+            set_sizes(encoder, sel(b"setVertexBytes:length:atIndex:\0"), sizes);
+        }
+        if stages.1 {
+            set_sizes(encoder, sel(b"setFragmentBytes:length:atIndex:\0"), sizes);
+        }
     }
 }
 
@@ -1729,7 +1767,7 @@ unsafe fn encode_metal_command(device: ObjcId, cb: ObjcId, cmd: &RecordedCommand
             dst,
             dst_offset,
             size,
-        } => {
+        } => unsafe {
             let blit = msg0_id(cb, sel(b"blitCommandEncoder\0"));
             let f: extern "C" fn(ObjcId, ObjcSel, ObjcId, usize, ObjcId, usize, usize) =
                 transmute(objc_msgSend as *const u8);
@@ -1743,7 +1781,7 @@ unsafe fn encode_metal_command(device: ObjcId, cb: ObjcId, cmd: &RecordedCommand
                 *size as usize,
             );
             msg0_void(blit, sel(b"endEncoding\0"));
-        }
+        },
 
         RecordedCommand::CopyBufferToTexture {
             src,
@@ -1752,7 +1790,7 @@ unsafe fn encode_metal_command(device: ObjcId, cb: ObjcId, cmd: &RecordedCommand
             dst_mip,
             dst_origin,
             size,
-        } => {
+        } => unsafe {
             let (bw, bh) = dst.format.block_dimensions();
             let blocks_x = (size.width + bw - 1) / bw;
             let blocks_y = (size.height + bh - 1) / bh;
@@ -1799,7 +1837,7 @@ unsafe fn encode_metal_command(device: ObjcId, cb: ObjcId, cmd: &RecordedCommand
                 },
             );
             msg0_void(blit, sel(b"endEncoding\0"));
-        }
+        },
 
         RecordedCommand::CopyTextureToBuffer {
             src,
@@ -1808,7 +1846,7 @@ unsafe fn encode_metal_command(device: ObjcId, cb: ObjcId, cmd: &RecordedCommand
             dst,
             dst_layout,
             size,
-        } => {
+        } => unsafe {
             let (bw, bh) = src.format.block_dimensions();
             let blocks_x = (size.width + bw - 1) / bw;
             let blocks_y = (size.height + bh - 1) / bh;
@@ -1855,7 +1893,7 @@ unsafe fn encode_metal_command(device: ObjcId, cb: ObjcId, cmd: &RecordedCommand
                 bpi,
             );
             msg0_void(blit, sel(b"endEncoding\0"));
-        }
+        },
 
         RecordedCommand::CopyTextureToTexture {
             src,
@@ -1865,7 +1903,7 @@ unsafe fn encode_metal_command(device: ObjcId, cb: ObjcId, cmd: &RecordedCommand
             dst_mip,
             dst_origin,
             size,
-        } => {
+        } => unsafe {
             let blit = msg0_id(cb, sel(b"blitCommandEncoder\0"));
             let f: extern "C" fn(
                 ObjcId,
@@ -1908,9 +1946,9 @@ unsafe fn encode_metal_command(device: ObjcId, cb: ObjcId, cmd: &RecordedCommand
                 },
             );
             msg0_void(blit, sel(b"endEncoding\0"));
-        }
+        },
 
-        RecordedCommand::ComputePass { commands } => {
+        RecordedCommand::ComputePass { commands } => unsafe {
             let enc = msg0_id(cb, sel(b"computeCommandEncoder\0"));
             let mut cur_wg = [64u32, 1, 1];
             let mut sizes = [0u32; 31];
@@ -2066,13 +2104,13 @@ unsafe fn encode_metal_command(device: ObjcId, cb: ObjcId, cmd: &RecordedCommand
                 }
             }
             msg0_void(enc, sel(b"endEncoding\0"));
-        }
+        },
 
         RecordedCommand::RenderPass {
             color_attachments,
             depth_stencil_attachment,
             commands,
-        } => {
+        } => unsafe {
             let rp_desc = msg0_id(
                 cls(b"MTLRenderPassDescriptor\0"),
                 sel(b"renderPassDescriptor\0"),
@@ -2555,19 +2593,19 @@ unsafe fn encode_metal_command(device: ObjcId, cb: ObjcId, cmd: &RecordedCommand
                 }
             }
             msg0_void(enc, sel(b"endEncoding\0"));
-        }
+        },
 
         RecordedCommand::WriteTimestamp {
             query_set,
             query_index,
-        } => {
+        } => unsafe {
             let ns = (CACurrentMediaTime() * 1_000_000_000.0) as u64;
             let bytes = ns.to_le_bytes();
             let dst = msg0_ptr(query_set.buffer.raw(), sel(b"contents\0"));
             if !dst.is_null() {
                 ptr::copy_nonoverlapping(bytes.as_ptr(), dst.add((*query_index as usize) * 8), 8);
             }
-        }
+        },
 
         RecordedCommand::ResolveQuerySet {
             query_set,
@@ -2575,7 +2613,7 @@ unsafe fn encode_metal_command(device: ObjcId, cb: ObjcId, cmd: &RecordedCommand
             query_count,
             destination,
             destination_offset,
-        } => {
+        } => unsafe {
             if *query_count > 0 {
                 let blit = msg0_id(cb, sel(b"blitCommandEncoder\0"));
                 let f: extern "C" fn(ObjcId, ObjcSel, ObjcId, usize, ObjcId, usize, usize) =
@@ -2591,12 +2629,12 @@ unsafe fn encode_metal_command(device: ObjcId, cb: ObjcId, cmd: &RecordedCommand
                 );
                 msg0_void(blit, sel(b"endEncoding\0"));
             }
-        }
+        },
 
         RecordedCommand::BuildAccelerationStructures {
             blas_builds,
             tlas_builds,
-        } => {
+        } => unsafe {
             let as_enc = msg0_id(cb, sel(b"accelerationStructureCommandEncoder\0"));
             if as_enc.is_null() {
                 return Err(GpuError::Unsupported(
@@ -2761,7 +2799,7 @@ unsafe fn encode_metal_command(device: ObjcId, cb: ObjcId, cmd: &RecordedCommand
             }
 
             msg0_void(as_enc, sel(b"endEncoding\0"));
-        }
+        },
     }
     Ok(())
 }

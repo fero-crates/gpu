@@ -142,7 +142,14 @@ impl Instance {
     }
 
     /// Creates a presentation [`Surface`] targeting a platform-native window or layer handle.
-    pub fn create_surface(&self, target: SurfaceTarget) -> GpuResult<Surface> {
+    ///
+    /// # Safety
+    ///
+    /// Any raw platform window, view, layer, or display pointers contained in `target` (such as
+    /// `CAMetalLayer*`, `NSWindow*`/`NSView*`, `wl_display*`/`wl_surface*`, X11 `Display*`, or
+    /// Win32 `HINSTANCE`/`HWND`) must be valid, properly initialized handles of their expected
+    /// native types and must remain valid for the entire lifetime of the returned [`Surface`].
+    pub unsafe fn create_surface(&self, target: SurfaceTarget) -> GpuResult<Surface> {
         let inner = self.inner.create_surface(target)?;
         Ok(Surface {
             inner,
