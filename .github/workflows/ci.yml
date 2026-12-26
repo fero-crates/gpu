@@ -83,4 +83,4 @@ jobs:
           fero check -D warnings --no-default-features -F vulkan --target windows-x64
           fero check -D warnings --no-default-features -F metal --target macos-arm64
           fero check -D warnings --no-default-features -F webgpu --target js-wasm32
-          fero test --lib --no-default-features
+          fero test --no-default-features
