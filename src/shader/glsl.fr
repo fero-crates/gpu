@@ -284,6 +284,99 @@ fn collect_called_fns_expr(expr: &Expr, out: &mut Vec<String>) {
     }
 }
 
+fn collect_idents_stmts(stmts: &[Stmt], out: &mut HashSet<String>) {
+    for s in stmts.iter() {
+        collect_idents_stmt(s, out);
+    }
+}
+
+fn collect_idents_stmt(stmt: &Stmt, out: &mut HashSet<String>) {
+    match stmt {
+        Stmt::Var { init, .. } => {
+            if let Some(e) = init {
+                collect_idents_expr(e, out);
+            }
+        }
+        Stmt::Assign { target, value, .. } => {
+            collect_idents_expr(target, out);
+            collect_idents_expr(value, out);
+        }
+        Stmt::Expr(e) => collect_idents_expr(e, out),
+        Stmt::Return(e) => {
+            if let Some(v) = e {
+                collect_idents_expr(v, out);
+            }
+        }
+        Stmt::If {
+            cond,
+            then_body,
+            else_body,
+        } => {
+            collect_idents_expr(cond, out);
+            collect_idents_stmts(then_body, out);
+            if let Some(eb) = else_body {
+                collect_idents_stmts(eb, out);
+            }
+        }
+        Stmt::For {
+            init,
+            cond,
+            update,
+            body,
+        } => {
+            if let Some(i) = init {
+                collect_idents_stmt(i, out);
+            }
+            if let Some(c) = cond {
+                collect_idents_expr(c, out);
+            }
+            if let Some(u) = update {
+                collect_idents_stmt(u, out);
+            }
+            collect_idents_stmts(body, out);
+        }
+        Stmt::While { cond, body } => {
+            collect_idents_expr(cond, out);
+            collect_idents_stmts(body, out);
+        }
+        Stmt::Loop { body } => collect_idents_stmts(body, out),
+        Stmt::Switch { selector, cases } => {
+            collect_idents_expr(selector, out);
+            for c in cases.iter() {
+                for s in c.selectors.iter() {
+                    collect_idents_expr(s, out);
+                }
+                collect_idents_stmts(&c.body, out);
+            }
+        }
+        _ => {}
+    }
+}
+
+fn collect_idents_expr(expr: &Expr, out: &mut HashSet<String>) {
+    match expr {
+        Expr::Ident(name) => {
+            out.insert(name.clone());
+        }
+        Expr::Call { args, .. } => {
+            for a in args.iter() {
+                collect_idents_expr(a, out);
+            }
+        }
+        Expr::Unary { expr: e, .. } => collect_idents_expr(e, out),
+        Expr::Binary { lhs, rhs, .. } => {
+            collect_idents_expr(lhs, out);
+            collect_idents_expr(rhs, out);
+        }
+        Expr::Field { base, .. } => collect_idents_expr(base, out),
+        Expr::Index { base, index } => {
+            collect_idents_expr(base, out);
+            collect_idents_expr(index, out);
+        }
+        _ => {}
+    }
+}
+
 fn find_sampler_pair_in_stmts(stmts: &[Stmt], pairs: &mut HashMap<String, String>) {
     for s in stmts.iter() {
         match s {
@@ -424,10 +517,12 @@ pub(crate) fn emit_glsl_stage(
     }
 
     let mut global_bindings: HashMap<String, (u32, u32)> = HashMap::new();
+    let mut global_raw_types: HashMap<String, String> = HashMap::new();
     for g in module.globals.iter() {
         let grp = attr_u32(&g.attrs, "group").unwrap_or(0);
         let bnd = attr_u32(&g.attrs, "binding").unwrap_or(0);
         global_bindings.insert(g.name.clone(), (grp, bnd));
+        global_raw_types.insert(g.name.clone(), g.ty.name.clone());
     }
 
     let mut out = String::with_capacity(4096);
@@ -462,13 +557,40 @@ pub(crate) fn emit_glsl_stage(
         }
     }
 
-    // Emit globals: uniform blocks, texture samplers, private globals
+    // Compute helper functions and global resource identifiers reachable from this entry point
+    // so unused uniform blocks and textures from sibling entry points are never emitted (in
+    // WebGL2, an unused std140 uniform block left in a shader can still fail draw validation if
+    // its bind group is not bound by this pipeline).
+    let mut reachable: HashSet<String> = HashSet::new();
+    let mut queue: Vec<String> = Vec::new();
+    collect_called_fns_stmts(&entry_fn.body, &mut queue);
+    while let Some(name) = queue.pop() {
+        if reachable.insert(name.clone()) {
+            for f in module.functions.iter() {
+                if f.stage == ShaderStage::Helper && f.name == name {
+                    collect_called_fns_stmts(&f.body, &mut queue);
+                }
+            }
+        }
+    }
+    let mut used_idents: HashSet<String> = HashSet::new();
+    collect_idents_stmts(&entry_fn.body, &mut used_idents);
+    for f in module.functions.iter() {
+        if f.stage == ShaderStage::Helper && reachable.contains(&f.name) {
+            collect_idents_stmts(&f.body, &mut used_idents);
+        }
+    }
+
+    // Emit globals referenced by this stage: uniform blocks, texture samplers, private globals
     let mut uniform_blocks: Vec<GlslUniformBlock> = Vec::new();
     let mut samplers: Vec<GlslSamplerBinding> = Vec::new();
     let mut next_ubo_slot = 0u32;
     let mut next_tex_unit = 0u32;
 
     for g in module.globals.iter() {
+        if !used_idents.contains(&g.name) {
+            continue;
+        }
         let grp = attr_u32(&g.attrs, "group").unwrap_or(0);
         let bnd = attr_u32(&g.attrs, "binding").unwrap_or(0);
 
@@ -495,11 +617,17 @@ pub(crate) fn emit_glsl_stage(
             || g.ty.name == "texture_depth_2d"
             || g.ty.name == "texture_cube"
         {
-            let gl_smp_ty = match g.ty.name.as_str() {
+            let paired_is_cmp = tex_to_smp
+                .get(&g.name)
+                .and_then(|sn| global_raw_types.get(sn))
+                .is_some_and(|st| st == "sampler_comparison");
+            let gl_smp_decl = match g.ty.name.as_str() {
                 "texture_cube" => "samplerCube",
+                "texture_depth_2d" if paired_is_cmp => "highp sampler2DShadow",
+                "texture_depth_2d" => "highp sampler2D",
                 _ => "sampler2D",
             };
-            let _ = writeln!(out, "uniform {} {};", gl_smp_ty, g.name);
+            let _ = writeln!(out, "uniform {} {};", gl_smp_decl, g.name);
             let (smp_group, smp_binding) = tex_to_smp
                 .get(&g.name)
                 .and_then(|sn| global_bindings.get(sn).copied())
@@ -651,21 +779,6 @@ pub(crate) fn emit_glsl_stage(
             c.ty.as_ref()
                 .map_or_else(|| "float".to_string(), |t| glsl_type(t, &aliases));
         global_types.insert(c.name.clone(), ct);
-    }
-
-    // Compute helper functions reachable from this stage's entry point so fragment-only helpers
-    // (such as `dpdx`/`dpdy` or `textureSample`) are never emitted into vertex shaders.
-    let mut reachable: HashSet<String> = HashSet::new();
-    let mut queue: Vec<String> = Vec::new();
-    collect_called_fns_stmts(&entry_fn.body, &mut queue);
-    while let Some(name) = queue.pop() {
-        if reachable.insert(name.clone()) {
-            for f in module.functions.iter() {
-                if f.stage == ShaderStage::Helper && f.name == name {
-                    collect_called_fns_stmts(&f.body, &mut queue);
-                }
-            }
-        }
     }
 
     // Emit reachable helper functions
@@ -1135,6 +1248,9 @@ fn emit_expr(
                 "textureSampleGrad" if a.len() >= 5 => {
                     format!("textureGrad({}, {}, {}, {})", a[0], a[2], a[3], a[4])
                 }
+                "textureSampleCompare" | "textureSampleCompareLevel" if a.len() >= 4 => {
+                    format!("texture({}, vec3({}, {}))", a[0], a[2], a[3])
+                }
                 "textureLoad" if a.len() >= 3 => {
                     format!("texelFetch({}, ivec2({}), int({}))", a[0], a[1], a[2])
                 }
@@ -1246,6 +1362,7 @@ fn infer_expr_glsl_type_env(
             match callee.name.as_str() {
                 "textureSample" | "textureSampleLevel" | "textureSampleBias"
                 | "textureSampleGrad" | "textureLoad" => "vec4".to_string(),
+                "textureSampleCompare" | "textureSampleCompareLevel" => "float".to_string(),
                 "textureDimensions" => "uvec2".to_string(),
                 "cross" => "vec3".to_string(),
                 "f32" | "f16" | "length" | "distance" | "dot" => "float".to_string(),
@@ -1253,9 +1370,9 @@ fn infer_expr_glsl_type_env(
                 "u32" => "uint".to_string(),
                 "bool" => "bool".to_string(),
                 "mix" | "clamp" | "min" | "max" | "abs" | "normalize" | "reflect" | "refract"
-                | "faceForward" | "sqrt" | "floor" | "ceil" | "fract" | "sin" | "cos" | "pow"
-                | "exp" | "log" | "smoothstep" | "step" | "select" | "saturate" | "dpdx"
-                | "dpdy" | "fwidth" => args.first().map_or_else(
+                | "faceForward" | "sqrt" | "inverseSqrt" | "fma" | "atan2" | "floor" | "ceil"
+                | "fract" | "sin" | "cos" | "pow" | "exp" | "log" | "smoothstep" | "step"
+                | "select" | "saturate" | "dpdx" | "dpdy" | "fwidth" => args.first().map_or_else(
                     || "float".to_string(),
                     |a| infer_expr_glsl_type_env(a, aliases, structs, fn_rets, locals),
                 ),

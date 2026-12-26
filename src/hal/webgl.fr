@@ -1,5 +1,5 @@
 //! Full Browser WebGL2 backend for `js-wasm32` targets via `std::js`
-//! (`canvas.getContext("webgl2")`).
+//! (`canvas.getContext("webgl2")`), supporting multi-pass HDR PBR, shadow maps, and mipmaps.
 //!
 //! Compiles WGSL shaders to GLSL ES 3.00 (`#version 300 es`) via
 //! `crate::shader::compile_wgsl_to_glsl_stage`, and supports instanced rendering, uniform buffer
@@ -52,8 +52,17 @@ const GL_TEXTURE_WRAP_R: f64 = 0x8072 as f64;
 const GL_UNPACK_ALIGNMENT: f64 = 0x0CF5 as f64;
 const GL_UNPACK_ROW_LENGTH: f64 = 0x0CF2 as f64;
 
+const GL_NONE: f64 = 0x0000 as f64;
 const GL_NEAREST: f64 = 0x2600 as f64;
 const GL_LINEAR: f64 = 0x2601 as f64;
+const GL_NEAREST_MIPMAP_LINEAR: f64 = 0x2702 as f64;
+const GL_LINEAR_MIPMAP_LINEAR: f64 = 0x2703 as f64;
+const GL_TEXTURE_BASE_LEVEL: f64 = 0x813C as f64;
+const GL_TEXTURE_MAX_LEVEL: f64 = 0x813D as f64;
+const GL_TEXTURE_COMPARE_MODE: f64 = 0x884C as f64;
+const GL_TEXTURE_COMPARE_FUNC: f64 = 0x884D as f64;
+const GL_COMPARE_REF_TO_TEXTURE: f64 = 0x884E as f64;
+const GL_TEXTURE_MAX_ANISOTROPY_EXT: f64 = 0x84FE as f64;
 const GL_CLAMP_TO_EDGE: f64 = 0x812F as f64;
 const GL_REPEAT: f64 = 0x2901 as f64;
 const GL_MIRRORED_REPEAT: f64 = 0x8370 as f64;
@@ -107,6 +116,10 @@ const GL_INVALID_INDEX: f64 = 0xFFFFFFFFu32 as f64;
 
 fn js_obj() -> Value {
     global().get("Object").new(&[])
+}
+
+fn js_arr() -> Value {
+    global().get("Array").new(&[])
 }
 
 fn find_webgl_canvas() -> Option<Value> {
@@ -240,6 +253,18 @@ fn gl_filter(f: FilterMode) -> f64 {
     }
 }
 
+fn gl_min_filter(min: FilterMode, mip: FilterMode, is_compare: bool) -> f64 {
+    if is_compare {
+        return gl_filter(min);
+    }
+    match (min, mip) {
+        (FilterMode::Nearest, FilterMode::Nearest) => GL_NEAREST,
+        (FilterMode::Linear, FilterMode::Nearest) => GL_LINEAR,
+        (FilterMode::Nearest, FilterMode::Linear) => GL_NEAREST_MIPMAP_LINEAR,
+        (FilterMode::Linear, FilterMode::Linear) => GL_LINEAR_MIPMAP_LINEAR,
+    }
+}
+
 fn gl_address(a: AddressMode) -> f64 {
     match a {
         AddressMode::ClampToEdge => GL_CLAMP_TO_EDGE,
@@ -286,6 +311,7 @@ pub(crate) struct HalAdapter {
 pub(crate) struct HalDevice {
     gl: Value,
     fbo: Value,
+    has_aniso: bool,
 }
 
 #[derive(Clone)]
@@ -309,6 +335,7 @@ pub(crate) struct HalTextureView {
     /// `None` for the default WebGL2 canvas swapchain; `Some(WebGLTexture)` for offscreen
     /// textures.
     texture: Option<Value>,
+    format: TextureFormat,
     width: u32,
     height: u32,
 }
@@ -452,10 +479,28 @@ impl HalAdapter {
     }
 
     pub(crate) fn request_device(&self, _desc: &DeviceDescriptor) -> GpuResult<HalDevice> {
+        // Enable HDR float render targets (`Rgba16Float`/`Rgba32Float`), linear float filtering,
+        // and anisotropic texture filtering when available in the browser WebGL2 context.
+        let _ = self
+            .gl
+            .call("getExtension", &[Value::from("EXT_color_buffer_float")]);
+        let _ = self.gl.call(
+            "getExtension",
+            &[Value::from("EXT_color_buffer_half_float")],
+        );
+        let _ = self
+            .gl
+            .call("getExtension", &[Value::from("OES_texture_float_linear")]);
+        let aniso_ext = self.gl.call(
+            "getExtension",
+            &[Value::from("EXT_texture_filter_anisotropic")],
+        );
+        let has_aniso = aniso_ext.type_of() == Type::Object;
         let fbo = self.gl.call("createFramebuffer", &[]);
         Ok(HalDevice {
             gl: self.gl.clone(),
             fbo,
+            has_aniso,
         })
     }
 }
@@ -514,26 +559,54 @@ impl HalDevice {
             .call("bindTexture", &[Value::from(GL_TEXTURE_2D), tex.clone()]);
         let w = desc.size.width.max(1);
         let h = desc.size.height.max(1);
+        let levels = desc.mip_level_count.max(1);
+        for level in 0..levels {
+            let mw = (w >> level).max(1);
+            let mh = (h >> level).max(1);
+            let _ = self.gl.call(
+                "texImage2D",
+                &[
+                    Value::from(GL_TEXTURE_2D),
+                    Value::from(level as f64),
+                    Value::from(internal_fmt),
+                    Value::from(mw as f64),
+                    Value::from(mh as f64),
+                    Value::from(0.0),
+                    Value::from(fmt),
+                    Value::from(ty),
+                    Value::null(),
+                ],
+            );
+        }
         let _ = self.gl.call(
-            "texImage2D",
+            "texParameteri",
             &[
                 Value::from(GL_TEXTURE_2D),
+                Value::from(GL_TEXTURE_BASE_LEVEL),
                 Value::from(0.0),
-                Value::from(internal_fmt),
-                Value::from(w as f64),
-                Value::from(h as f64),
-                Value::from(0.0),
-                Value::from(fmt),
-                Value::from(ty),
-                Value::null(),
             ],
         );
         let _ = self.gl.call(
             "texParameteri",
             &[
                 Value::from(GL_TEXTURE_2D),
+                Value::from(GL_TEXTURE_MAX_LEVEL),
+                Value::from((levels - 1) as f64),
+            ],
+        );
+        let (default_min, default_mag) = if desc.format.is_depth_stencil() {
+            (GL_NEAREST, GL_NEAREST)
+        } else if levels > 1 {
+            (GL_LINEAR_MIPMAP_LINEAR, GL_LINEAR)
+        } else {
+            (GL_LINEAR, GL_LINEAR)
+        };
+        let _ = self.gl.call(
+            "texParameteri",
+            &[
+                Value::from(GL_TEXTURE_2D),
                 Value::from(GL_TEXTURE_MIN_FILTER),
-                Value::from(GL_LINEAR),
+                Value::from(default_min),
             ],
         );
         let _ = self.gl.call(
@@ -541,7 +614,7 @@ impl HalDevice {
             &[
                 Value::from(GL_TEXTURE_2D),
                 Value::from(GL_TEXTURE_MAG_FILTER),
-                Value::from(GL_LINEAR),
+                Value::from(default_mag),
             ],
         );
         let _ = self.gl.call(
@@ -573,12 +646,13 @@ impl HalDevice {
 
     pub(crate) fn create_sampler(&self, desc: &SamplerDescriptor) -> GpuResult<HalSampler> {
         let smp = self.gl.call("createSampler", &[]);
+        let is_cmp = desc.compare.is_some();
         let _ = self.gl.call(
             "samplerParameteri",
             &[
                 smp.clone(),
                 Value::from(GL_TEXTURE_MIN_FILTER),
-                Value::from(gl_filter(desc.min_filter)),
+                Value::from(gl_min_filter(desc.min_filter, desc.mipmap_filter, is_cmp)),
             ],
         );
         let _ = self.gl.call(
@@ -613,6 +687,44 @@ impl HalDevice {
                 Value::from(gl_address(desc.address_mode_w)),
             ],
         );
+        if let Some(cmp) = desc.compare {
+            let _ = self.gl.call(
+                "samplerParameteri",
+                &[
+                    smp.clone(),
+                    Value::from(GL_TEXTURE_COMPARE_MODE),
+                    Value::from(GL_COMPARE_REF_TO_TEXTURE),
+                ],
+            );
+            let _ = self.gl.call(
+                "samplerParameteri",
+                &[
+                    smp.clone(),
+                    Value::from(GL_TEXTURE_COMPARE_FUNC),
+                    Value::from(gl_compare(cmp)),
+                ],
+            );
+        } else {
+            let _ = self.gl.call(
+                "samplerParameteri",
+                &[
+                    smp.clone(),
+                    Value::from(GL_TEXTURE_COMPARE_MODE),
+                    Value::from(GL_NONE),
+                ],
+            );
+        }
+        if self.has_aniso && desc.anisotropy_clamp > 1 {
+            let max_a = (desc.anisotropy_clamp.min(16)) as f64;
+            let _ = self.gl.call(
+                "samplerParameterf",
+                &[
+                    smp.clone(),
+                    Value::from(GL_TEXTURE_MAX_ANISOTROPY_EXT),
+                    Value::from(max_a),
+                ],
+            );
+        }
         Ok(HalSampler { sampler: smp })
     }
 
@@ -679,14 +791,35 @@ impl HalDevice {
     ) -> GpuResult<HalRenderPipeline> {
         let vs_mod = desc.vertex.module.inner.as_webgl()?;
         let vs_glsl = compile_wgsl_to_glsl_stage(&vs_mod.wgsl, desc.vertex.entry_point, false)?;
-        let frag = desc.fragment.as_ref().ok_or_else(|| {
-            GpuError::Validation("WebGL2 render pipeline requires a fragment stage".to_string())
-        })?;
-        let fs_mod = frag.module.inner.as_webgl()?;
-        let fs_glsl = compile_wgsl_to_glsl_stage(&fs_mod.wgsl, frag.entry_point, true)?;
+        let (fs_source, fs_uniform_blocks, fs_samplers, blend, write_mask) =
+            if let Some(ref frag) = desc.fragment {
+                let fs_mod = frag.module.inner.as_webgl()?;
+                let fs_glsl = compile_wgsl_to_glsl_stage(&fs_mod.wgsl, frag.entry_point, true)?;
+                let (b, wm) = frag
+                    .targets
+                    .first()
+                    .map_or((None, ColorWrites::NONE), |t| (t.blend, t.write_mask));
+                (
+                    fs_glsl.source,
+                    fs_glsl.uniform_blocks,
+                    fs_glsl.samplers,
+                    b,
+                    wm,
+                )
+            } else {
+                // Depth-only pipeline (e.g. directional shadow map pass): WebGL2 requires a
+                // linked fragment shader even when writing only to the depth attachment.
+                (
+                    "#version 300 es\nprecision highp float;\nvoid main() {}\n".to_string(),
+                    Vec::new(),
+                    Vec::new(),
+                    None,
+                    ColorWrites::NONE,
+                )
+            };
 
         let vs_obj = self.compile_gl_shader(GL_VERTEX_SHADER, &vs_glsl.source)?;
-        let fs_obj = self.compile_gl_shader(GL_FRAGMENT_SHADER, &fs_glsl.source)?;
+        let fs_obj = self.compile_gl_shader(GL_FRAGMENT_SHADER, &fs_source)?;
 
         let prog = self.gl.call("createProgram", &[]);
         let _ = self
@@ -723,7 +856,7 @@ impl HalDevice {
         for ub in vs_glsl
             .uniform_blocks
             .iter()
-            .chain(fs_glsl.uniform_blocks.iter())
+            .chain(fs_uniform_blocks.iter())
         {
             if seen_ub.contains_key(&(ub.group, ub.binding)) {
                 continue;
@@ -756,7 +889,7 @@ impl HalDevice {
         let _ = self.gl.call("useProgram", &[prog.clone()]);
         let mut samplers: Vec<GlslSamplerBinding> = Vec::new();
         let mut next_unit = 0u32;
-        for sb in fs_glsl.samplers.iter().chain(vs_glsl.samplers.iter()) {
+        for sb in fs_samplers.iter().chain(vs_glsl.samplers.iter()) {
             if samplers.iter().any(|x| x.uniform_name == sb.uniform_name) {
                 continue;
             }
@@ -803,11 +936,6 @@ impl HalDevice {
                 });
             }
         }
-
-        let (blend, write_mask) = frag
-            .targets
-            .first()
-            .map_or((None, ColorWrites::ALL), |t| (t.blend, t.write_mask));
 
         let (depth_enable, depth_write, depth_compare) = match desc.depth_stencil {
             Some(ds) => (
@@ -1011,6 +1139,7 @@ impl HalDevice {
                     }
                 }
             }
+            let mut bound_sampler = false;
             if let (Some(sg), Some(sbnd)) = (sb.smp_group, sb.smp_binding) {
                 if let Some((entries, _)) = groups.get(&sg) {
                     for e in entries.iter() {
@@ -1021,11 +1150,17 @@ impl HalDevice {
                                         "bindSampler",
                                         &[Value::from(sb.unit as f64), gs.sampler.clone()],
                                     );
+                                    bound_sampler = true;
                                 }
                             }
                         }
                     }
                 }
+            }
+            if !bound_sampler {
+                let _ = self
+                    .gl
+                    .call("bindSampler", &[Value::from(sb.unit as f64), Value::null()]);
             }
         }
 
@@ -1134,53 +1269,125 @@ impl HalDevice {
                         let mut fb_h = (self.gl.get("drawingBufferHeight").float() as u32).max(1);
                         let mut is_swapchain = true;
 
-                        if let Some(ca0) = color_attachments.first() {
-                            let tv = ca0.view.as_webgl()?;
-                            fb_w = tv.width.max(1);
-                            fb_h = tv.height.max(1);
-                            if let Some(ref tex) = tv.texture {
-                                is_swapchain = false;
-                                let _ = self.gl.call(
-                                    "bindFramebuffer",
-                                    &[Value::from(GL_FRAMEBUFFER), self.fbo.clone()],
-                                );
+                        // Clear texture units before attaching FBO targets so textures sampled
+                        // in a previous pass never trigger a WebGL2 feedback-loop error.
+                        for unit in 0..8u32 {
+                            let _ = self
+                                .gl
+                                .call("activeTexture", &[Value::from(GL_TEXTURE0 + (unit as f64))]);
+                            let _ = self
+                                .gl
+                                .call("bindTexture", &[Value::from(GL_TEXTURE_2D), Value::null()]);
+                            let _ = self
+                                .gl
+                                .call("bindSampler", &[Value::from(unit as f64), Value::null()]);
+                        }
+
+                        let offscreen_color: Option<(Value, u32, u32)> =
+                            if let Some(ca0) = color_attachments.first() {
+                                let tv = ca0.view.as_webgl()?;
+                                fb_w = tv.width.max(1);
+                                fb_h = tv.height.max(1);
+                                tv.texture.as_ref().map(|t| (t.clone(), fb_w, fb_h))
+                            } else {
+                                None
+                            };
+                        let offscreen_depth: Option<(Value, TextureFormat, u32, u32)> =
+                            if let Some(ref ds) = *depth_stencil_attachment {
+                                let dtv = ds.view.as_webgl()?;
+                                dtv.texture.as_ref().map(|t| {
+                                    (t.clone(), dtv.format, dtv.width.max(1), dtv.height.max(1))
+                                })
+                            } else {
+                                None
+                            };
+
+                        if offscreen_color.is_some()
+                            || (color_attachments.is_empty() && offscreen_depth.is_some())
+                        {
+                            is_swapchain = false;
+                            if let Some((_, cw, ch)) = offscreen_color {
+                                fb_w = cw;
+                                fb_h = ch;
+                            } else if let Some((_, _, dw, dh)) = offscreen_depth {
+                                fb_w = dw;
+                                fb_h = dh;
+                            }
+                            let _ = self.gl.call(
+                                "bindFramebuffer",
+                                &[Value::from(GL_FRAMEBUFFER), self.fbo.clone()],
+                            );
+                            // Always reset color and depth/stencil slots on the shared FBO so
+                            // attachments from previous passes with different sizes/formats
+                            // never linger.
+                            let _ = self.gl.call(
+                                "framebufferTexture2D",
+                                &[
+                                    Value::from(GL_FRAMEBUFFER),
+                                    Value::from(GL_COLOR_ATTACHMENT0),
+                                    Value::from(GL_TEXTURE_2D),
+                                    offscreen_color
+                                        .as_ref()
+                                        .map_or_else(Value::null, |(t, _, _)| t.clone()),
+                                    Value::from(0.0),
+                                ],
+                            );
+                            let _ = self.gl.call(
+                                "framebufferTexture2D",
+                                &[
+                                    Value::from(GL_FRAMEBUFFER),
+                                    Value::from(GL_DEPTH_STENCIL_ATTACHMENT),
+                                    Value::from(GL_TEXTURE_2D),
+                                    Value::null(),
+                                    Value::from(0.0),
+                                ],
+                            );
+                            let _ = self.gl.call(
+                                "framebufferTexture2D",
+                                &[
+                                    Value::from(GL_FRAMEBUFFER),
+                                    Value::from(GL_DEPTH_ATTACHMENT),
+                                    Value::from(GL_TEXTURE_2D),
+                                    Value::null(),
+                                    Value::from(0.0),
+                                ],
+                            );
+                            if let Some((ref dtex, dfmt, _, _)) = offscreen_depth {
+                                let has_stencil = dfmt.has_stencil()
+                                    || depth_stencil_attachment
+                                        .as_ref()
+                                        .is_some_and(|ds| ds.stencil_load_op.is_some());
+                                let att = if has_stencil {
+                                    GL_DEPTH_STENCIL_ATTACHMENT
+                                } else {
+                                    GL_DEPTH_ATTACHMENT
+                                };
                                 let _ = self.gl.call(
                                     "framebufferTexture2D",
                                     &[
                                         Value::from(GL_FRAMEBUFFER),
-                                        Value::from(GL_COLOR_ATTACHMENT0),
+                                        Value::from(att),
                                         Value::from(GL_TEXTURE_2D),
-                                        tex.clone(),
+                                        dtex.clone(),
                                         Value::from(0.0),
                                     ],
                                 );
-                                if let Some(ref ds) = *depth_stencil_attachment {
-                                    if let Ok(dtv) = ds.view.as_webgl() {
-                                        if let Some(ref dtex) = dtv.texture {
-                                            let att = if ds.stencil_load_op.is_some() {
-                                                GL_DEPTH_STENCIL_ATTACHMENT
-                                            } else {
-                                                GL_DEPTH_ATTACHMENT
-                                            };
-                                            let _ = self.gl.call(
-                                                "framebufferTexture2D",
-                                                &[
-                                                    Value::from(GL_FRAMEBUFFER),
-                                                    Value::from(att),
-                                                    Value::from(GL_TEXTURE_2D),
-                                                    dtex.clone(),
-                                                    Value::from(0.0),
-                                                ],
-                                            );
-                                        }
-                                    }
-                                }
-                            } else {
-                                let _ = self.gl.call(
-                                    "bindFramebuffer",
-                                    &[Value::from(GL_FRAMEBUFFER), Value::null()],
-                                );
                             }
+                            let db = js_arr();
+                            let _ = db.call(
+                                "push",
+                                &[Value::from(if offscreen_color.is_some() {
+                                    GL_COLOR_ATTACHMENT0
+                                } else {
+                                    GL_NONE
+                                })],
+                            );
+                            let _ = self.gl.call("drawBuffers", &[db]);
+                        } else {
+                            let _ = self.gl.call(
+                                "bindFramebuffer",
+                                &[Value::from(GL_FRAMEBUFFER), Value::null()],
+                            );
                         }
 
                         let _ = self.gl.call("disable", &[Value::from(GL_SCISSOR_TEST)]);
@@ -1259,8 +1466,20 @@ impl HalDevice {
                                             &[gp.fb_height_loc.clone(), Value::from(fb_h as f64)],
                                         );
                                     }
-                                    let _ =
-                                        self.gl.call("frontFace", &[Value::from(gp.front_face)]);
+                                    // Offscreen FBO passes apply `_fero_y_flip = -1.0` so UV
+                                    // top-down orientation matches WebGPU; flip triangle front
+                                    // face accordingly so back-face culling and `gl_FrontFacing`
+                                    // stay consistent.
+                                    let effective_front_face = if is_swapchain {
+                                        gp.front_face
+                                    } else if gp.front_face == GL_CCW {
+                                        GL_CW
+                                    } else {
+                                        GL_CCW
+                                    };
+                                    let _ = self
+                                        .gl
+                                        .call("frontFace", &[Value::from(effective_front_face)]);
                                     match gp.cull_mode {
                                         None => {
                                             let _ = self
@@ -1585,9 +1804,10 @@ impl HalBuffer {
 }
 
 impl HalTexture {
-    pub(crate) fn create_view(&self, _desc: &TextureViewDescriptor) -> GpuResult<HalTextureView> {
+    pub(crate) fn create_view(&self, desc: &TextureViewDescriptor) -> GpuResult<HalTextureView> {
         Ok(HalTextureView {
             texture: Some(self.texture.clone()),
+            format: desc.format.unwrap_or(self.format),
             width: self.width,
             height: self.height,
         })
@@ -1635,9 +1855,10 @@ impl HalSurface {
 }
 
 impl HalSurfaceTexture {
-    pub(crate) fn create_view(&self, _format: TextureFormat) -> HalTextureView {
+    pub(crate) fn create_view(&self, format: TextureFormat) -> HalTextureView {
         HalTextureView {
             texture: None,
+            format,
             width: self.width,
             height: self.height,
         }

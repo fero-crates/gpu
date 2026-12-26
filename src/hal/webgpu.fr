@@ -1,4 +1,5 @@
-//! Full Browser WebGPU backend for `js-wasm32` targets via `std::js` (`navigator.gpu`).
+//! Full Browser WebGPU backend for `js-wasm32` targets via `std::js` (`navigator.gpu`),
+//! supporting explicit pipeline layouts, multi-pass HDR PBR, shadow maps, and mipmaps.
 //!
 //! Supports `createBuffer`, `createTexture`, `createSampler`, `createShaderModule` (native WGSL),
 //! `createRenderPipeline`, `createComputePipeline`, `writeBuffer`, `writeTexture`,
@@ -7,18 +8,20 @@
 use std::js::{FromJs, Promise, Type, Value, copy_bytes_to_fero, copy_bytes_to_js, global};
 
 use crate::{
+    BindGroupLayout, PipelineLayout,
     error::{GpuError, GpuResult},
     hal::{BoundEntry, BoundResource, ComputeCmd, RecordedCommand, RenderCmd},
     types::{
-        AdapterInfo, AddressMode, Backend, Backends, BlasDescriptor, BlendFactor, BlendOperation,
-        BufferDescriptor, BufferUsages, Color, CompareFunction, CompositeAlphaMode,
-        ComputePipelineDescriptor, DeviceDescriptor, DeviceType, Extent3d, Face, Features,
-        FilterMode, FrontFace, IndexFormat, Limits, LoadOp, Origin3d, PowerPreference, PresentMode,
-        PrimitiveTopology, QuerySetDescriptor, QueryType, RenderPipelineDescriptor,
-        RequestAdapterOptions, SamplerDescriptor, ShaderSource, StencilOperation, StoreOp,
-        SurfaceCapabilities, SurfaceConfiguration, SurfaceTarget, TexelCopyBufferLayout,
-        TextureDescriptor, TextureFormat, TextureUsages, TextureViewDescriptor, TlasDescriptor,
-        VertexFormat, VertexStepMode,
+        AdapterInfo, AddressMode, Backend, Backends, BindingType, BlasDescriptor, BlendFactor,
+        BlendOperation, BufferBindingType, BufferDescriptor, BufferUsages, Color, CompareFunction,
+        CompositeAlphaMode, ComputePipelineDescriptor, DeviceDescriptor, DeviceType, Extent3d,
+        Face, Features, FilterMode, FrontFace, IndexFormat, Limits, LoadOp, Origin3d,
+        PowerPreference, PresentMode, PrimitiveTopology, QuerySetDescriptor, QueryType,
+        RenderPipelineDescriptor, RequestAdapterOptions, SamplerBindingType, SamplerDescriptor,
+        ShaderSource, StencilOperation, StorageTextureAccess, StoreOp, SurfaceCapabilities,
+        SurfaceConfiguration, SurfaceTarget, TexelCopyBufferLayout, TextureAspect,
+        TextureDescriptor, TextureFormat, TextureSampleType, TextureUsages, TextureViewDescriptor,
+        TextureViewDimension, TlasDescriptor, VertexFormat, VertexStepMode,
     },
 };
 
@@ -213,6 +216,124 @@ fn to_webgpu_texture_usage(u: TextureUsages) -> u32 {
     out
 }
 
+fn to_webgpu_view_dimension(d: TextureViewDimension) -> &'static str {
+    match d {
+        TextureViewDimension::D1 => "1d",
+        TextureViewDimension::D2 => "2d",
+        TextureViewDimension::D2Array => "2d-array",
+        TextureViewDimension::Cube => "cube",
+        TextureViewDimension::CubeArray => "cube-array",
+        TextureViewDimension::D3 => "3d",
+    }
+}
+
+fn to_webgpu_aspect(a: TextureAspect) -> &'static str {
+    match a {
+        TextureAspect::All => "all",
+        TextureAspect::StencilOnly => "stencil-only",
+        TextureAspect::DepthOnly => "depth-only",
+    }
+}
+
+fn to_webgpu_sample_type(st: TextureSampleType) -> &'static str {
+    match st {
+        TextureSampleType::Float { filterable: true } => "float",
+        TextureSampleType::Float { filterable: false } => "unfilterable-float",
+        TextureSampleType::Depth => "depth",
+        TextureSampleType::Sint => "sint",
+        TextureSampleType::Uint => "uint",
+    }
+}
+
+fn to_webgpu_buffer_binding_type(ty: BufferBindingType) -> &'static str {
+    match ty {
+        BufferBindingType::Uniform => "uniform",
+        BufferBindingType::Storage { read_only: true } => "read-only-storage",
+        BufferBindingType::Storage { read_only: false } => "storage",
+    }
+}
+
+fn to_webgpu_sampler_binding_type(ty: SamplerBindingType) -> &'static str {
+    match ty {
+        SamplerBindingType::Filtering => "filtering",
+        SamplerBindingType::NonFiltering => "non-filtering",
+        SamplerBindingType::Comparison => "comparison",
+    }
+}
+
+fn to_webgpu_storage_access(access: StorageTextureAccess) -> &'static str {
+    match access {
+        StorageTextureAccess::WriteOnly => "write-only",
+        StorageTextureAccess::ReadOnly => "read-only",
+        StorageTextureAccess::ReadWrite => "read-write",
+    }
+}
+
+fn create_webgpu_bgl(device: &Value, bgl: &BindGroupLayout) -> Value {
+    let entries = js_arr();
+    for e in bgl.entries.iter() {
+        let eo = js_obj();
+        eo.set("binding", e.binding as f64);
+        eo.set("visibility", e.visibility.bits() as f64);
+        match e.ty {
+            BindingType::Buffer { ty } | BindingType::BufferArray { ty, .. } => {
+                let bo = js_obj();
+                bo.set("type", to_webgpu_buffer_binding_type(ty));
+                eo.set("buffer", bo);
+            }
+            BindingType::Sampler(st) => {
+                let so = js_obj();
+                so.set("type", to_webgpu_sampler_binding_type(st));
+                eo.set("sampler", so);
+            }
+            BindingType::Texture {
+                sample_type,
+                view_dimension,
+            }
+            | BindingType::TextureArray {
+                sample_type,
+                view_dimension,
+                ..
+            } => {
+                let to = js_obj();
+                to.set("sampleType", to_webgpu_sample_type(sample_type));
+                to.set("viewDimension", to_webgpu_view_dimension(view_dimension));
+                eo.set("texture", to);
+            }
+            BindingType::StorageTexture {
+                access,
+                format,
+                view_dimension,
+            } => {
+                let sto = js_obj();
+                sto.set("access", to_webgpu_storage_access(access));
+                sto.set("format", to_webgpu_format(format));
+                sto.set("viewDimension", to_webgpu_view_dimension(view_dimension));
+                eo.set("storageTexture", sto);
+            }
+            BindingType::AccelerationStructure => {}
+        }
+        let _ = entries.call("push", &[eo]);
+    }
+    let desc = js_obj();
+    desc.set("entries", entries);
+    device.call("createBindGroupLayout", &[desc])
+}
+
+fn create_webgpu_pipeline_layout(device: &Value, pl: &PipelineLayout) -> (Value, Vec<Value>) {
+    let bgl_arr = js_arr();
+    let mut bgls = Vec::with_capacity(pl.layouts.len());
+    for l in pl.layouts.iter() {
+        let bgl_js = create_webgpu_bgl(device, l);
+        let _ = bgl_arr.call("push", &[bgl_js.clone()]);
+        bgls.push(bgl_js);
+    }
+    let desc = js_obj();
+    desc.set("bindGroupLayouts", bgl_arr);
+    let layout = device.call("createPipelineLayout", &[desc]);
+    (layout, bgls)
+}
+
 #[derive(Clone)]
 pub(crate) struct HalInstance {
     gpu: Option<Value>,
@@ -271,11 +392,13 @@ pub(crate) struct HalShaderModule {
 #[derive(Clone)]
 pub(crate) struct HalRenderPipeline {
     pipeline: Value,
+    bgls: Option<Vec<Value>>,
 }
 
 #[derive(Clone)]
 pub(crate) struct HalComputePipeline {
     pipeline: Value,
+    bgls: Option<Vec<Value>>,
 }
 
 pub(crate) struct HalSurface {
@@ -470,7 +593,15 @@ impl HalDevice {
         obj.set("mipmapFilter", to_webgpu_filter(desc.mipmap_filter));
         obj.set("lodMinClamp", desc.lod_min_clamp as f64);
         obj.set("lodMaxClamp", desc.lod_max_clamp as f64);
-        obj.set("maxAnisotropy", desc.anisotropy_clamp.max(1) as f64);
+        let max_aniso = if desc.mag_filter == FilterMode::Linear
+            && desc.min_filter == FilterMode::Linear
+            && desc.mipmap_filter == FilterMode::Linear
+        {
+            desc.anisotropy_clamp.max(1)
+        } else {
+            1
+        };
+        obj.set("maxAnisotropy", max_aniso as f64);
         if let Some(cmp) = desc.compare {
             obj.set("compare", to_webgpu_compare(cmp));
         }
@@ -532,7 +663,14 @@ impl HalDevice {
         desc: &RenderPipelineDescriptor,
     ) -> GpuResult<HalRenderPipeline> {
         let rpd = js_obj();
-        rpd.set("layout", "auto");
+        let bgls = if let Some(pl) = desc.layout {
+            let (layout_js, group_layouts) = create_webgpu_pipeline_layout(&self.device, pl);
+            rpd.set("layout", layout_js);
+            Some(group_layouts)
+        } else {
+            rpd.set("layout", "auto");
+            None
+        };
 
         // Vertex state
         let vs = js_obj();
@@ -645,7 +783,7 @@ impl HalDevice {
         }
 
         let pipeline = self.device.call("createRenderPipeline", &[rpd]);
-        Ok(HalRenderPipeline { pipeline })
+        Ok(HalRenderPipeline { pipeline, bgls })
     }
 
     pub(crate) fn create_compute_pipeline(
@@ -653,13 +791,20 @@ impl HalDevice {
         desc: &ComputePipelineDescriptor,
     ) -> GpuResult<HalComputePipeline> {
         let cpd = js_obj();
-        cpd.set("layout", "auto");
+        let bgls = if let Some(pl) = desc.layout {
+            let (layout_js, group_layouts) = create_webgpu_pipeline_layout(&self.device, pl);
+            cpd.set("layout", layout_js);
+            Some(group_layouts)
+        } else {
+            cpd.set("layout", "auto");
+            None
+        };
         let comp = js_obj();
         comp.set("module", desc.module.inner.as_webgpu()?.module.clone());
         comp.set("entryPoint", desc.entry_point);
         cpd.set("compute", comp);
         let pipeline = self.device.call("createComputePipeline", &[cpd]);
-        Ok(HalComputePipeline { pipeline })
+        Ok(HalComputePipeline { pipeline, bgls })
     }
 
     pub(crate) fn write_buffer(
@@ -768,11 +913,19 @@ impl HalDevice {
         &self,
         pass: &Value,
         pipeline: &Value,
+        explicit_bgls: Option<&[Value]>,
         group: u32,
         entries: &[BoundEntry],
         dynamic_offsets: &[u32],
     ) {
-        let layout = pipeline.call("getBindGroupLayout", &[Value::from(group as f64)]);
+        let layout = if let Some(bgls) = explicit_bgls {
+            let Some(bgl) = bgls.get(group as usize) else {
+                return;
+            };
+            bgl.clone()
+        } else {
+            pipeline.call("getBindGroupLayout", &[Value::from(group as f64)])
+        };
         let bg_entries = js_arr();
         for e in entries.iter() {
             let eo = js_obj();
@@ -957,23 +1110,24 @@ impl HalDevice {
                     }
                     RecordedCommand::ComputePass { commands } => {
                         let pass = enc.call("beginComputePass", &[]);
-                        let mut cur_pipe: Option<Value> = None;
+                        let mut cur_pipe: Option<(Value, Option<Vec<Value>>)> = None;
                         for c in commands.iter() {
                             match c {
                                 ComputeCmd::SetPipeline(p) => {
                                     let wp = p.as_webgpu()?;
                                     let _ = pass.call("setPipeline", &[wp.pipeline.clone()]);
-                                    cur_pipe = Some(wp.pipeline.clone());
+                                    cur_pipe = Some((wp.pipeline.clone(), wp.bgls.clone()));
                                 }
                                 ComputeCmd::SetBindGroup {
                                     group,
                                     entries,
                                     dynamic_offsets,
                                 } => {
-                                    if let Some(ref p) = cur_pipe {
+                                    if let Some((ref p, ref bgls)) = cur_pipe {
                                         self.bind_webgpu_group(
                                             &pass,
                                             p,
+                                            bgls.as_deref(),
                                             *group,
                                             entries,
                                             dynamic_offsets,
@@ -1093,23 +1247,24 @@ impl HalDevice {
                         }
 
                         let pass = enc.call("beginRenderPass", &[rpd]);
-                        let mut cur_pipe: Option<Value> = None;
+                        let mut cur_pipe: Option<(Value, Option<Vec<Value>>)> = None;
                         for rc in commands.iter() {
                             match rc {
                                 RenderCmd::SetPipeline(p) => {
                                     let wp = p.as_webgpu()?;
                                     let _ = pass.call("setPipeline", &[wp.pipeline.clone()]);
-                                    cur_pipe = Some(wp.pipeline.clone());
+                                    cur_pipe = Some((wp.pipeline.clone(), wp.bgls.clone()));
                                 }
                                 RenderCmd::SetBindGroup {
                                     group,
                                     entries,
                                     dynamic_offsets,
                                 } => {
-                                    if let Some(ref p) = cur_pipe {
+                                    if let Some((ref p, ref bgls)) = cur_pipe {
                                         self.bind_webgpu_group(
                                             &pass,
                                             p,
+                                            bgls.as_deref(),
                                             *group,
                                             entries,
                                             dynamic_offsets,
@@ -1345,6 +1500,18 @@ impl HalTexture {
             "format",
             to_webgpu_format(desc.format.unwrap_or(self.format)),
         );
+        if let Some(dim) = desc.dimension {
+            obj.set("dimension", to_webgpu_view_dimension(dim));
+        }
+        obj.set("aspect", to_webgpu_aspect(desc.aspect));
+        obj.set("baseMipLevel", desc.base_mip_level as f64);
+        if let Some(cnt) = desc.mip_level_count {
+            obj.set("mipLevelCount", cnt as f64);
+        }
+        obj.set("baseArrayLayer", desc.base_array_layer as f64);
+        if let Some(cnt) = desc.array_layer_count {
+            obj.set("arrayLayerCount", cnt as f64);
+        }
         let view = self.texture.call("createView", &[obj]);
         Ok(HalTextureView { view })
     }

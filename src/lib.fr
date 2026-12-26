@@ -906,7 +906,7 @@ pub struct BindGroup {
 /// Layout describing the bind groups accessible to a render or compute pipeline.
 #[derive(Clone)]
 pub struct PipelineLayout {
-    // Read by Vulkan and DX12 backends; unused on Metal/WebGPU.
+    // Read by Vulkan, DX12, and WebGPU backends; unused on Metal/WebGL-only/noop builds.
     #[allow(dead_code)]
     pub(crate) layouts: Vec<BindGroupLayout>,
 }
