@@ -1,5 +1,18 @@
 //! Internal Hardware Abstraction Layer (HAL) dispatching to native OS GPU backends.
 
+#[cfg(any(
+    all(target_os = "macos", not(feature = "metal")),
+    all(
+        any(target_os = "linux", target_os = "android"),
+        not(feature = "vulkan")
+    ),
+    all(target_os = "windows", not(feature = "dx12"), not(feature = "vulkan")),
+    all(
+        target_arch = "wasm32",
+        not(feature = "webgpu"),
+        not(feature = "webgl")
+    )
+))]
 mod noop;
 
 #[cfg(all(target_os = "macos", feature = "metal"))]

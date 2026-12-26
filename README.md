@@ -10,7 +10,7 @@ Cross-platform, safe, WebGPU-inspired GPU compute and rendering library for Fero
   - **macOS**: Native `Metal.framework` + `QuartzCore.framework` (`CAMetalLayer`) via Objective-C runtime.
   - **Windows**: Native Direct3D 12 (`d3d12.dll` / `dxgi.dll` / `d3dcompiler_47.dll`) and dynamic Vulkan 1.1 (`vulkan-1.dll`) with runtime backend selection (`Backends::DX12`, `Backends::VULKAN`).
   - **Linux / Android**: Dynamic Vulkan 1.1 (`libvulkan.so.1`) loader.
-  - **Web (`js-wasm32`)**: Browser WebGPU (`navigator.gpu`) backend.
+  - **Web (`js-wasm32`)**: Browser WebGPU (`navigator.gpu`) and WebGL2 (`canvas.getContext("webgl2")`) backends.
 - **Modern GPU capabilities**: MSAA resolve, depth & stencil testing, blend constants, dynamic uniform offsets, indirect draw/dispatch, BC1–BC7 / ETC2 / ASTC 4×4 block-compressed textures, occlusion & timestamp `QuerySet`s, reusable `RenderBundle`s, async `Future` buffer readback (`Buffer::read_async`), compute shader subgroups (`enable subgroups;`), bindless resource arrays (`binding_array<...>`), and hardware ray tracing (`Blas`, `Tlas`, `build_acceleration_structures`).
 - **Window-agnostic surfaces**: Decoupled from any windowing crate via `SurfaceTarget` raw handles (pairs seamlessly with `window`, `math`, and `image`).
 

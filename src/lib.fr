@@ -7,16 +7,60 @@
 //! * **Windows**: Native Direct3D 12 (`d3d12.dll` / `dxgi.dll` / `d3dcompiler_47.dll`) and dynamic
 //!   Vulkan 1.1 (`vulkan-1.dll`).
 //! * **Linux / Android**: Dynamic Vulkan 1.1 (`libvulkan.so.1`) loader.
-//! * **Web (`js-wasm32`)**: Browser WebGPU (`navigator.gpu`).
+//! * **Web (`js-wasm32`)**: Browser WebGPU (`navigator.gpu`) and WebGL2
+//!   (`canvas.getContext("webgl2")`) backends.
+//!
+//! # Feature Flags
+//!
+//! All backends and the WGSL compiler are enabled by default:
+//!
+//! * `wgsl` — Pure-Fero WGSL parser, validator, and translator to MSL, SPIR-V, HLSL, and GLSL ES
+//!   3.00.
+//! * `metal` — Apple Metal backend on macOS.
+//! * `dx12` — Direct3D 12 backend on Windows.
+//! * `vulkan` — Dynamic Vulkan 1.1 backend on Linux, Windows, and Android.
+//! * `webgpu` — Browser WebGPU backend on `js-wasm32`.
+//! * `webgl` — Browser WebGL2 backend on `js-wasm32` (enables `wgsl`).
 //!
 //! # Examples
 //!
-//! ```
-//! use gpu::{Backends, Instance, RequestAdapterOptions};
+//! ```fero,no_run
+//! use gpu::{
+//!     Backends, BufferDescriptor, BufferUsages, CommandEncoderDescriptor, DeviceDescriptor,
+//!     Instance, PowerPreference, RequestAdapterOptions,
+//! };
 //!
 //! let instance = Instance::new(Backends::PRIMARY);
-//! let _adapters = instance.enumerate_adapters();
-//! let _opts = RequestAdapterOptions::default();
+//! let adapter = instance
+//!     .request_adapter(&RequestAdapterOptions {
+//!         power_preference: PowerPreference::HighPerformance,
+//!     })
+//!     .unwrap();
+//! let (device, queue) = adapter
+//!     .request_device(&DeviceDescriptor::default())
+//!     .unwrap();
+//!
+//! let src = device
+//!     .create_buffer(&BufferDescriptor {
+//!         label: Some("src"),
+//!         size: 256,
+//!         usage: BufferUsages::COPY_SRC | BufferUsages::COPY_DST,
+//!         mapped_at_creation: false,
+//!     })
+//!     .unwrap();
+//! let dst = device
+//!     .create_buffer(&BufferDescriptor {
+//!         label: Some("dst"),
+//!         size: 256,
+//!         usage: BufferUsages::COPY_DST | BufferUsages::MAP_READ,
+//!         mapped_at_creation: false,
+//!     })
+//!     .unwrap();
+//!
+//! queue.write_buffer(&src, 0, &[1u8; 256]).unwrap();
+//! let mut encoder = device.create_command_encoder(&CommandEncoderDescriptor::default());
+//! encoder.copy_buffer_to_buffer(&src, 0, &dst, 0, 256);
+//! queue.submit(vec![encoder.finish()]).unwrap();
 //! ```
 
 #![deny(missing_docs)]

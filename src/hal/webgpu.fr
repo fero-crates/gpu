@@ -475,11 +475,34 @@ impl HalInstance {
 
     pub(crate) fn create_surface(&self, target: SurfaceTarget) -> GpuResult<HalSurface> {
         match target {
-            SurfaceTarget::WebCanvas(_) => {
-                let mut canvas = global().get("__fero_webgpu_canvas");
+            SurfaceTarget::WebCanvas(id) => {
+                let mut canvas = Value::undefined();
+                if id != 0 {
+                    let registry = global().get("__fero_canvases");
+                    if registry.type_of() == Type::Object {
+                        canvas = registry.get(id.to_string().as_str());
+                    }
+                    if canvas.type_of() != Type::Object {
+                        let doc = global().get("document");
+                        if doc.type_of() == Type::Object {
+                            let selector = format!("canvas[data-fero-canvas=\"{}\"]", id);
+                            canvas = doc.call("querySelector", &[Value::from(selector.as_str())]);
+                            if canvas.type_of() != Type::Object {
+                                let elem_id = format!("fero-canvas-{}", id);
+                                canvas =
+                                    doc.call("getElementById", &[Value::from(elem_id.as_str())]);
+                            }
+                        }
+                    }
+                }
+                if canvas.type_of() != Type::Object {
+                    canvas = global().get("__fero_webgpu_canvas");
+                }
                 if canvas.type_of() != Type::Object {
                     let doc = global().get("document");
-                    canvas = doc.call("querySelector", &[Value::from("canvas")]);
+                    if doc.type_of() == Type::Object {
+                        canvas = doc.call("querySelector", &[Value::from("canvas")]);
+                    }
                 }
                 if canvas.type_of() != Type::Object {
                     return Err(GpuError::SurfaceError(

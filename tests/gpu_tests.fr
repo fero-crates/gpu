@@ -2690,7 +2690,7 @@ fn fs_main() -> @location(0) vec4<f32> {
 }
 
 #[test]
-fn gpu_render_bundle_and_async_readback() {
+async fn gpu_render_bundle_and_async_readback() {
     let Some((device, queue)) = try_request_gpu() else {
         return;
     };
@@ -2818,8 +2818,8 @@ fn fs_main() -> @location(0) vec4<f32> {
     );
     queue.submit(vec![enc.finish()]).unwrap();
 
-    // Read back asynchronously using std::future::Future + std::task::block_on!
-    let px = std::task::block_on(rb.read_async(&device, 0, 64)).unwrap();
+    // Read back asynchronously using std::future::Future + .await!
+    let px = rb.read_async(&device, 0, 64).await.unwrap();
     assert_eq!(&px[0..4], &[0, 255, 0, 255]);
 }
 

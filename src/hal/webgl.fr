@@ -90,6 +90,7 @@ const GL_UNSIGNED_SHORT: f64 = 0x1403 as f64;
 const GL_INT: f64 = 0x1404 as f64;
 const GL_UNSIGNED_INT: f64 = 0x1405 as f64;
 const GL_FLOAT: f64 = 0x1406 as f64;
+const GL_HALF_FLOAT: f64 = 0x140B as f64;
 const GL_UNSIGNED_INT_24_8: f64 = 0x84FA as f64;
 
 const GL_RED: f64 = 0x1903 as f64;
@@ -122,6 +123,33 @@ fn js_arr() -> Value {
     global().get("Array").new(&[])
 }
 
+fn find_webgl_canvas_by_id(id: u32) -> Option<Value> {
+    if id == 0 {
+        return None;
+    }
+    let registry = global().get("__fero_canvases");
+    if registry.type_of() == Type::Object {
+        let c = registry.get(id.to_string().as_str());
+        if c.type_of() == Type::Object {
+            return Some(c);
+        }
+    }
+    let doc = global().get("document");
+    if doc.type_of() == Type::Object {
+        let selector = format!("canvas[data-fero-canvas=\"{}\"]", id);
+        let c1 = doc.call("querySelector", &[Value::from(selector.as_str())]);
+        if c1.type_of() == Type::Object {
+            return Some(c1);
+        }
+        let elem_id = format!("fero-canvas-{}", id);
+        let c2 = doc.call("getElementById", &[Value::from(elem_id.as_str())]);
+        if c2.type_of() == Type::Object {
+            return Some(c2);
+        }
+    }
+    None
+}
+
 fn find_webgl_canvas() -> Option<Value> {
     let c1 = global().get("__fero_webgl_canvas");
     if c1.type_of() == Type::Object {
@@ -141,12 +169,7 @@ fn find_webgl_canvas() -> Option<Value> {
     None
 }
 
-fn acquire_webgl2_context() -> Option<Value> {
-    let pre = global().get("__fero_webgl2_ctx");
-    if pre.type_of() == Type::Object {
-        return Some(pre);
-    }
-    let canvas = find_webgl_canvas()?;
+fn get_webgl2_context_for_canvas(canvas: &Value) -> Option<Value> {
     let opts = js_obj();
     opts.set("alpha", false);
     opts.set("antialias", true);
@@ -162,6 +185,15 @@ fn acquire_webgl2_context() -> Option<Value> {
     }
 }
 
+fn acquire_webgl2_context() -> Option<Value> {
+    let pre = global().get("__fero_webgl2_ctx");
+    if pre.type_of() == Type::Object {
+        return Some(pre);
+    }
+    let canvas = find_webgl_canvas()?;
+    get_webgl2_context_for_canvas(&canvas)
+}
+
 /// Returns `(internal_format, pixel_format, pixel_type, bytes_per_pixel)`.
 fn gl_tex_format(fmt: TextureFormat) -> (f64, f64, f64, u32) {
     match fmt {
@@ -173,9 +205,9 @@ fn gl_tex_format(fmt: TextureFormat) -> (f64, f64, f64, u32) {
         TextureFormat::Rgba8UnormSrgb | TextureFormat::Bgra8UnormSrgb => {
             (GL_SRGB8_ALPHA8, GL_RGBA, GL_UNSIGNED_BYTE, 4)
         }
-        TextureFormat::R16Float => (GL_R16F, GL_RED, GL_FLOAT, 2),
-        TextureFormat::Rg16Float => (GL_RG16F, GL_RG, GL_FLOAT, 4),
-        TextureFormat::Rgba16Float => (GL_RGBA16F, GL_RGBA, GL_FLOAT, 8),
+        TextureFormat::R16Float => (GL_R16F, GL_RED, GL_HALF_FLOAT, 2),
+        TextureFormat::Rg16Float => (GL_RG16F, GL_RG, GL_HALF_FLOAT, 4),
+        TextureFormat::Rgba16Float => (GL_RGBA16F, GL_RGBA, GL_HALF_FLOAT, 8),
         TextureFormat::R32Float => (GL_R32F, GL_RED, GL_FLOAT, 4),
         TextureFormat::Rg32Float => (GL_RG32F, GL_RG, GL_FLOAT, 8),
         TextureFormat::Rgba32Float => (GL_RGBA32F, GL_RGBA, GL_FLOAT, 16),
@@ -440,10 +472,10 @@ impl HalInstance {
 
     pub(crate) fn create_surface(&self, target: SurfaceTarget) -> GpuResult<HalSurface> {
         match target {
-            SurfaceTarget::WebCanvas(_) => {
-                let gl = self
-                    .gl
-                    .clone()
+            SurfaceTarget::WebCanvas(id) => {
+                let gl = find_webgl_canvas_by_id(id)
+                    .and_then(|canvas| get_webgl2_context_for_canvas(&canvas))
+                    .or_else(|| self.gl.clone())
                     .or_else(acquire_webgl2_context)
                     .ok_or_else(|| {
                         GpuError::SurfaceError(
@@ -1027,6 +1059,14 @@ impl HalDevice {
             .get("Uint8Array")
             .new(&[Value::from(slice.len() as f64)]);
         let _ = copy_bytes_to_js(&arr, slice);
+        let upload_arr = if (ty == GL_HALF_FLOAT || ty == GL_UNSIGNED_SHORT) && slice.len() % 2 == 0
+        {
+            global().get("Uint16Array").new(&[arr.get("buffer")])
+        } else if ty == GL_FLOAT && slice.len() % 4 == 0 {
+            global().get("Float32Array").new(&[arr.get("buffer")])
+        } else {
+            arr
+        };
 
         let row_pixels = layout.bytes_per_row.map_or(0, |bpr| bpr / bpp.max(1));
 
@@ -1056,7 +1096,7 @@ impl HalDevice {
                 Value::from(size.height as f64),
                 Value::from(fmt),
                 Value::from(ty),
-                arr,
+                upload_arr,
             ],
         );
         let _ = self.gl.call(

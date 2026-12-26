@@ -71,13 +71,16 @@ jobs:
           fero doc --no-deps --all-features -D warnings
           fero doc --show-coverage --show-missing
 
-      - name: Check cross-platform targets
+      - name: Check cross-platform targets and feature matrix
         if: runner.os == 'Linux'
         run: |
           fero check -D warnings --target linux-x64
           fero check -D warnings --target windows-x64
+          fero check -D warnings --target macos-arm64
           fero check -D warnings --target js-wasm32
           fero check -D warnings --no-default-features --target linux-x64
           fero check -D warnings --no-default-features -F dx12 --target windows-x64
           fero check -D warnings --no-default-features -F vulkan --target windows-x64
+          fero check -D warnings --no-default-features -F metal --target macos-arm64
           fero check -D warnings --no-default-features -F webgpu --target js-wasm32
+          fero test --lib --no-default-features

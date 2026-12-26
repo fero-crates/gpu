@@ -1,36 +1,91 @@
-//! Pure-Fero WGSL shader compiler targeting Apple MSL, Khronos SPIR-V, and Direct3D HLSL.
+//! Pure-Fero WGSL shader compiler targeting Apple MSL, Khronos SPIR-V, Direct3D HLSL, and
+//! WebGL2 GLSL ES 3.00.
 
 #[cfg(all(
     feature = "wgsl",
     any(all(target_arch = "wasm32", feature = "webgl"), test)
 ))]
 mod glsl;
-#[cfg(all(feature = "wgsl", any(target_os = "windows", test)))]
+#[cfg(all(
+    feature = "wgsl",
+    any(all(target_os = "windows", feature = "dx12"), test)
+))]
 mod hlsl;
-#[cfg(feature = "wgsl")]
+#[cfg(all(
+    feature = "wgsl",
+    any(
+        all(target_os = "macos", feature = "metal"),
+        all(target_os = "windows", feature = "dx12"),
+        all(
+            any(target_os = "linux", target_os = "windows", target_os = "android"),
+            feature = "vulkan"
+        ),
+        all(target_arch = "wasm32", feature = "webgl"),
+        test
+    )
+))]
 mod lexer;
-#[cfg(all(feature = "wgsl", any(target_os = "macos", test)))]
+#[cfg(all(
+    feature = "wgsl",
+    any(all(target_os = "macos", feature = "metal"), test)
+))]
 mod msl;
-#[cfg(feature = "wgsl")]
+#[cfg(all(
+    feature = "wgsl",
+    any(
+        all(target_os = "macos", feature = "metal"),
+        all(target_os = "windows", feature = "dx12"),
+        all(
+            any(target_os = "linux", target_os = "windows", target_os = "android"),
+            feature = "vulkan"
+        ),
+        all(target_arch = "wasm32", feature = "webgl"),
+        test
+    )
+))]
 mod parser;
 #[cfg(all(
     feature = "wgsl",
     any(
-        target_os = "linux",
-        target_os = "windows",
-        target_os = "android",
+        all(
+            any(target_os = "linux", target_os = "windows", target_os = "android"),
+            feature = "vulkan"
+        ),
         test
     )
 ))]
 mod spirv;
 #[cfg(all(test, feature = "wgsl"))]
 mod tests;
-#[cfg(feature = "wgsl")]
+#[cfg(all(
+    feature = "wgsl",
+    any(
+        all(target_os = "macos", feature = "metal"),
+        all(target_os = "windows", feature = "dx12"),
+        all(
+            any(target_os = "linux", target_os = "windows", target_os = "android"),
+            feature = "vulkan"
+        ),
+        all(target_arch = "wasm32", feature = "webgl"),
+        test
+    )
+))]
 mod validate;
-#[cfg(all(feature = "wgsl", any(not(target_arch = "wasm32"), test)))]
+#[cfg(all(
+    feature = "wgsl",
+    any(
+        all(target_os = "macos", feature = "metal"),
+        all(target_os = "windows", feature = "dx12"),
+        all(
+            any(target_os = "linux", target_os = "windows", target_os = "android"),
+            feature = "vulkan"
+        ),
+        test
+    )
+))]
 mod zero;
 
-#[cfg(not(all(feature = "wgsl", any(target_os = "macos", test))))]
+#[cfg(all(not(feature = "wgsl"), target_os = "macos", feature = "metal"))]
 use std::collections::HashMap;
 
 #[cfg(all(
@@ -38,36 +93,60 @@ use std::collections::HashMap;
     any(all(target_arch = "wasm32", feature = "webgl"), test)
 ))]
 pub(crate) use glsl::GlslStageTranslation;
-#[cfg(all(feature = "wgsl", all(target_arch = "wasm32", feature = "webgl")))]
+#[cfg(all(feature = "wgsl", target_arch = "wasm32", feature = "webgl"))]
 pub(crate) use glsl::{GlslSamplerBinding, GlslUniformBlock};
-#[cfg(all(feature = "wgsl", any(target_os = "macos", test)))]
-pub(crate) use msl::MslTranslation;
+#[cfg(all(feature = "wgsl", target_os = "macos", feature = "metal"))]
+pub(crate) use msl::{MslTranslation, SIZES_SLOT, entry_name};
 
-// Used by the macOS Metal backend when `wgsl` is disabled.
-#[cfg(not(all(feature = "wgsl", any(target_os = "macos", test))))]
-#[allow(dead_code)]
+#[cfg(any(
+    all(not(feature = "wgsl"), target_os = "macos", feature = "metal"),
+    all(
+        not(feature = "wgsl"),
+        any(target_os = "linux", target_os = "windows", target_os = "android"),
+        feature = "vulkan"
+    ),
+    all(not(feature = "wgsl"), target_os = "windows", feature = "dx12")
+))]
+use crate::error::GpuError;
+#[cfg(any(
+    all(target_os = "macos", feature = "metal"),
+    all(
+        any(target_os = "linux", target_os = "windows", target_os = "android"),
+        feature = "vulkan"
+    ),
+    all(target_os = "windows", feature = "dx12"),
+    all(feature = "wgsl", target_arch = "wasm32", feature = "webgl"),
+    all(test, feature = "wgsl")
+))]
+use crate::error::GpuResult;
+#[cfg(all(
+    feature = "wgsl",
+    any(target_os = "linux", target_os = "windows", target_os = "android"),
+    feature = "vulkan"
+))]
+use crate::shader::parser::{AddressSpace, parse_u32_lit};
+
+// Stubs for the macOS Metal backend when `wgsl` is disabled.
+#[cfg(all(not(feature = "wgsl"), target_os = "macos", feature = "metal"))]
 pub(crate) struct MslTranslation {
     pub(crate) source: String,
     pub(crate) workgroup_sizes: HashMap<String, [u32; 3]>,
     pub(crate) uses_sizes: bool,
 }
 
-#[allow(unused_imports)]
-use crate::error::{GpuError, GpuResult};
-#[cfg(all(
-    feature = "wgsl",
-    any(
-        target_os = "linux",
-        target_os = "windows",
-        target_os = "android",
-        test
-    )
-))]
-use crate::shader::parser::{AddressSpace, parse_u32_lit};
+#[cfg(all(not(feature = "wgsl"), target_os = "macos", feature = "metal"))]
+pub(crate) const SIZES_SLOT: u32 = 30;
+
+#[cfg(all(not(feature = "wgsl"), target_os = "macos", feature = "metal"))]
+pub(crate) fn entry_name(name: &str) -> &str {
+    name
+}
 
 /// Reflected resource binding extracted from WGSL `@group/@binding` declarations.
-// Used by the Vulkan backend; unused on macOS/WebGPU.
-#[allow(dead_code)]
+#[cfg(all(
+    any(target_os = "linux", target_os = "windows", target_os = "android"),
+    feature = "vulkan"
+))]
 #[derive(Copy, Clone, Debug)]
 pub(crate) struct ReflectedBinding {
     pub(crate) group: u32,
@@ -84,33 +163,14 @@ pub(crate) fn wgsl_to_msl(wgsl: &str) -> GpuResult<String> {
     Ok(msl::emit_msl(&module)?.source)
 }
 
-// Used by the macOS Metal backend; unused on other platforms.
-#[cfg(all(feature = "wgsl", any(target_os = "macos", test)))]
-#[allow(unused_imports)]
-pub(crate) use msl::{SIZES_SLOT, entry_name};
-
-#[cfg(not(all(feature = "wgsl", any(target_os = "macos", test))))]
-#[allow(dead_code)]
-pub(crate) const SIZES_SLOT: u32 = 30;
-
-#[cfg(not(all(feature = "wgsl", any(target_os = "macos", test))))]
-#[allow(dead_code)]
-pub(crate) fn entry_name(name: &str) -> &str {
-    name
-}
-
 /// Parses WGSL source code and returns both MSL source and `@workgroup_size` metadata.
-// Used by the macOS Metal backend; unused on other platforms.
-#[cfg(all(feature = "wgsl", any(target_os = "macos", test)))]
-#[allow(dead_code)]
+#[cfg(all(feature = "wgsl", target_os = "macos", feature = "metal"))]
 pub(crate) fn compile_wgsl_to_msl(wgsl: &str) -> GpuResult<MslTranslation> {
     let module = parser::parse_wgsl_for(wgsl, msl::MSL_RESERVED)?;
     msl::emit_msl(&module)
 }
 
-// Used by the macOS Metal backend when `wgsl` is disabled.
-#[cfg(not(all(feature = "wgsl", any(target_os = "macos", test))))]
-#[allow(dead_code)]
+#[cfg(all(not(feature = "wgsl"), target_os = "macos", feature = "metal"))]
 pub(crate) fn compile_wgsl_to_msl(_wgsl: &str) -> GpuResult<MslTranslation> {
     Err(GpuError::Unsupported(
         "WGSL compiler is disabled (enable the `wgsl` feature)".to_string(),
@@ -126,17 +186,11 @@ pub(crate) fn wgsl_to_spirv(wgsl: &str) -> GpuResult<Vec<u32>> {
 
 /// Parses WGSL source code and returns both SPIR-V 1.3 words and reflected `@group/@binding`
 /// layout metadata for automatic Vulkan pipeline layout synthesis.
-// Used by the Vulkan backend; unused on macOS/WebGPU.
 #[cfg(all(
     feature = "wgsl",
-    any(
-        target_os = "linux",
-        target_os = "windows",
-        target_os = "android",
-        test
-    )
+    any(target_os = "linux", target_os = "windows", target_os = "android"),
+    feature = "vulkan"
 ))]
-#[allow(dead_code)]
 pub(crate) fn compile_wgsl_to_spirv_with_bindings(
     wgsl: &str,
 ) -> GpuResult<(Vec<u32>, Vec<ReflectedBinding>)> {
@@ -178,17 +232,11 @@ pub(crate) fn compile_wgsl_to_spirv_with_bindings(
     Ok((words, bindings))
 }
 
-// Used by the Vulkan backend when `wgsl` is disabled.
-#[cfg(not(all(
-    feature = "wgsl",
-    any(
-        target_os = "linux",
-        target_os = "windows",
-        target_os = "android",
-        test
-    )
-)))]
-#[allow(dead_code)]
+#[cfg(all(
+    not(feature = "wgsl"),
+    any(target_os = "linux", target_os = "windows", target_os = "android"),
+    feature = "vulkan"
+))]
 pub(crate) fn compile_wgsl_to_spirv_with_bindings(
     _wgsl: &str,
 ) -> GpuResult<(Vec<u32>, Vec<ReflectedBinding>)> {
@@ -198,17 +246,16 @@ pub(crate) fn compile_wgsl_to_spirv_with_bindings(
 }
 
 /// Parses WGSL source code and compiles it to Microsoft HLSL (Shader Model 5.1) for Direct3D 12.
-// Used by the Windows Direct3D 12 backend; unused on other platforms.
-#[cfg(all(feature = "wgsl", any(target_os = "windows", test)))]
-#[allow(dead_code)]
+#[cfg(all(
+    feature = "wgsl",
+    any(all(target_os = "windows", feature = "dx12"), test)
+))]
 pub(crate) fn wgsl_to_hlsl(wgsl: &str) -> GpuResult<String> {
     let module = parser::parse_wgsl_for(wgsl, hlsl::HLSL_RESERVED)?;
     hlsl::emit_hlsl(&module)
 }
 
-// Used by the Windows Direct3D 12 backend when `wgsl` is disabled.
-#[cfg(not(all(feature = "wgsl", any(target_os = "windows", test))))]
-#[allow(dead_code)]
+#[cfg(all(not(feature = "wgsl"), target_os = "windows", feature = "dx12"))]
 pub(crate) fn wgsl_to_hlsl(_wgsl: &str) -> GpuResult<String> {
     Err(GpuError::Unsupported(
         "WGSL compiler is disabled (enable the `wgsl` feature)".to_string(),
