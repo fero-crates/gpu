@@ -1,461 +1,168 @@
 //! WebGPU-inspired enums, bitflags, and descriptors shared across all backends.
 
-use std::ops::{BitAnd, BitOr, BitOrAssign};
+use bitflags::bitflags;
 
 // ---------------------------------------------------------------------------
 // Bitflag types
 // ---------------------------------------------------------------------------
 
-/// Bitmask of enabled GPU backends.
-#[derive(Copy, Clone, Debug, Default, PartialEq, Eq, Hash)]
-pub struct Backends(u32);
-
-impl Backends {
-    /// No backends selected.
-    pub const NONE: Backends = Backends(0);
-    /// Apple Metal backend (macOS / iOS).
-    pub const METAL: Backends = Backends(1 << 0);
-    /// Vulkan backend (Linux / Windows / Android).
-    pub const VULKAN: Backends = Backends(1 << 1);
-    /// Browser WebGPU backend (`js-wasm32`).
-    pub const BROWSER_WEBGPU: Backends = Backends(1 << 2);
-    /// DirectX 12 backend (Windows).
-    pub const DX12: Backends = Backends(1 << 3);
-    /// Browser WebGL2 backend (`js-wasm32`).
-    pub const BROWSER_WEBGL: Backends = Backends(1 << 4);
-    /// All primary native and web backends.
-    pub const PRIMARY: Backends = Backends(0b11111);
-    /// All supported backends.
-    pub const ALL: Backends = Backends(0b11111);
-
-    /// Returns the raw bit representation.
-    #[inline]
-    pub const fn bits(self) -> u32 {
-        self.0
+bitflags! {
+    /// Bitmask of enabled GPU backends.
+    #[derive(Copy, Clone, Debug, Default, PartialEq, Eq, Hash)]
+    pub struct Backends: u32 {
+        /// No backends selected.
+        const NONE = 0;
+        /// Apple Metal backend (macOS / iOS).
+        const METAL = 1 << 0;
+        /// Vulkan backend (Linux / Windows / Android).
+        const VULKAN = 1 << 1;
+        /// Browser WebGPU backend (`js-wasm32`).
+        const BROWSER_WEBGPU = 1 << 2;
+        /// DirectX 12 backend (Windows).
+        const DX12 = 1 << 3;
+        /// Browser WebGL2 backend (`js-wasm32`).
+        const BROWSER_WEBGL = 1 << 4;
+        /// All primary native and web backends.
+        const PRIMARY = 0b11111;
+        /// All supported backends.
+        const ALL = 0b11111;
     }
 
-    /// Returns `true` if all bits in `other` are set in `self`.
-    #[inline]
-    pub const fn contains(self, other: Backends) -> bool {
-        (self.0 & other.0) == other.0
+    /// Bitmask describing how a [`crate::Buffer`] may be used.
+    #[derive(Copy, Clone, Debug, Default, PartialEq, Eq, Hash)]
+    pub struct BufferUsages: u32 {
+        /// Empty usage mask.
+        const NONE = 0;
+        /// Buffer can be mapped/read by the CPU.
+        const MAP_READ = 1 << 0;
+        /// Buffer can be mapped/written by the CPU.
+        const MAP_WRITE = 1 << 1;
+        /// Buffer can be used as the source of a copy command.
+        const COPY_SRC = 1 << 2;
+        /// Buffer can be used as the destination of a copy or queue write.
+        const COPY_DST = 1 << 3;
+        /// Buffer can be bound as an index buffer.
+        const INDEX = 1 << 4;
+        /// Buffer can be bound as a vertex buffer.
+        const VERTEX = 1 << 5;
+        /// Buffer can be bound as a uniform buffer.
+        const UNIFORM = 1 << 6;
+        /// Buffer can be bound as a storage buffer.
+        const STORAGE = 1 << 7;
+        /// Buffer can be used for indirect draw/dispatch commands.
+        const INDIRECT = 1 << 8;
     }
 
-    /// Returns the union of `self` and `other`.
-    #[inline]
-    pub const fn union(self, other: Backends) -> Backends {
-        Backends(self.0 | other.0)
-    }
-}
-
-impl BitOr for Backends {
-    type Output = Backends;
-    #[inline]
-    fn bitor(self, rhs: Backends) -> Backends {
-        Backends(self.0 | rhs.0)
-    }
-}
-
-impl BitAnd for Backends {
-    type Output = Backends;
-    #[inline]
-    fn bitand(self, rhs: Backends) -> Backends {
-        Backends(self.0 & rhs.0)
-    }
-}
-
-impl BitOrAssign for Backends {
-    #[inline]
-    fn bitor_assign(&mut self, rhs: Backends) {
-        self.0 |= rhs.0;
-    }
-}
-
-/// Bitmask describing how a [`crate::Buffer`] may be used.
-#[derive(Copy, Clone, Debug, Default, PartialEq, Eq, Hash)]
-pub struct BufferUsages(u32);
-
-impl BufferUsages {
-    /// Empty usage mask.
-    pub const NONE: BufferUsages = BufferUsages(0);
-    /// Buffer can be mapped/read by the CPU.
-    pub const MAP_READ: BufferUsages = BufferUsages(1 << 0);
-    /// Buffer can be mapped/written by the CPU.
-    pub const MAP_WRITE: BufferUsages = BufferUsages(1 << 1);
-    /// Buffer can be used as the source of a copy command.
-    pub const COPY_SRC: BufferUsages = BufferUsages(1 << 2);
-    /// Buffer can be used as the destination of a copy or queue write.
-    pub const COPY_DST: BufferUsages = BufferUsages(1 << 3);
-    /// Buffer can be bound as an index buffer.
-    pub const INDEX: BufferUsages = BufferUsages(1 << 4);
-    /// Buffer can be bound as a vertex buffer.
-    pub const VERTEX: BufferUsages = BufferUsages(1 << 5);
-    /// Buffer can be bound as a uniform buffer.
-    pub const UNIFORM: BufferUsages = BufferUsages(1 << 6);
-    /// Buffer can be bound as a storage buffer.
-    pub const STORAGE: BufferUsages = BufferUsages(1 << 7);
-    /// Buffer can be used for indirect draw/dispatch commands.
-    pub const INDIRECT: BufferUsages = BufferUsages(1 << 8);
-
-    /// Returns the raw bit representation.
-    #[inline]
-    pub const fn bits(self) -> u32 {
-        self.0
+    /// Bitmask describing how a [`crate::Texture`] may be used.
+    #[derive(Copy, Clone, Debug, Default, PartialEq, Eq, Hash)]
+    pub struct TextureUsages: u32 {
+        /// Empty usage mask.
+        const NONE = 0;
+        /// Texture can be used as the source of a copy command.
+        const COPY_SRC = 1 << 0;
+        /// Texture can be used as the destination of a copy or queue write.
+        const COPY_DST = 1 << 1;
+        /// Texture can be sampled in shaders.
+        const TEXTURE_BINDING = 1 << 2;
+        /// Texture can be bound as a storage texture in shaders.
+        const STORAGE_BINDING = 1 << 3;
+        /// Texture can be used as a render pass color or depth-stencil attachment.
+        const RENDER_ATTACHMENT = 1 << 4;
     }
 
-    /// Returns `true` if all bits in `other` are set in `self`.
-    #[inline]
-    pub const fn contains(self, other: BufferUsages) -> bool {
-        (self.0 & other.0) == other.0
+    /// Bitmask of shader pipeline stages where a binding is visible.
+    #[derive(Copy, Clone, Debug, Default, PartialEq, Eq, Hash)]
+    pub struct ShaderStages: u32 {
+        /// Visible to no stages.
+        const NONE = 0;
+        /// Visible to the vertex stage.
+        const VERTEX = 1 << 0;
+        /// Visible to the fragment stage.
+        const FRAGMENT = 1 << 1;
+        /// Visible to the compute stage.
+        const COMPUTE = 1 << 2;
+        /// Visible to both vertex and fragment stages.
+        const VERTEX_FRAGMENT = 0b011;
+        /// Visible to all shader stages.
+        const ALL = 0b111;
     }
 
-    /// Returns `true` if any bit in `other` is set in `self`.
-    #[inline]
-    pub const fn intersects(self, other: BufferUsages) -> bool {
-        (self.0 & other.0) != 0
+    /// Bitmask of optional GPU hardware features supported by an [`crate::Adapter`] or
+    /// [`crate::Device`].
+    #[derive(Copy, Clone, Debug, Default, PartialEq, Eq, Hash)]
+    pub struct Features: u64 {
+        /// No optional features enabled.
+        const NONE = 0;
+        /// GPU timestamp queries via [`crate::CommandEncoder::write_timestamp`].
+        const TIMESTAMP_QUERY = 1 << 0;
+        /// BC1–BC7 block-compressed texture formats.
+        const TEXTURE_COMPRESSION_BC = 1 << 1;
+        /// ETC2/EAC block-compressed texture formats.
+        const TEXTURE_COMPRESSION_ETC2 = 1 << 2;
+        /// ASTC block-compressed texture formats.
+        const TEXTURE_COMPRESSION_ASTC = 1 << 3;
+        /// Compute shader subgroup / SIMD-group / wave intrinsics.
+        const SUBGROUPS = 1 << 4;
+        /// Bindless texture and buffer binding arrays (`binding_array<...>`).
+        const TEXTURE_BINDING_ARRAY = 1 << 5;
+        /// Hardware ray tracing acceleration structures (BLAS / TLAS).
+        const RAY_TRACING = 1 << 6;
+        /// Inline ray queries in compute and fragment shaders.
+        const RAY_QUERY = 1 << 7;
     }
 
-    /// Returns the union of `self` and `other`.
-    #[inline]
-    pub const fn union(self, other: BufferUsages) -> BufferUsages {
-        BufferUsages(self.0 | other.0)
-    }
-}
-
-impl BitOr for BufferUsages {
-    type Output = BufferUsages;
-    #[inline]
-    fn bitor(self, rhs: BufferUsages) -> BufferUsages {
-        BufferUsages(self.0 | rhs.0)
-    }
-}
-
-impl BitAnd for BufferUsages {
-    type Output = BufferUsages;
-    #[inline]
-    fn bitand(self, rhs: BufferUsages) -> BufferUsages {
-        BufferUsages(self.0 & rhs.0)
-    }
-}
-
-impl BitOrAssign for BufferUsages {
-    #[inline]
-    fn bitor_assign(&mut self, rhs: BufferUsages) {
-        self.0 |= rhs.0;
-    }
-}
-
-/// Bitmask describing how a [`crate::Texture`] may be used.
-#[derive(Copy, Clone, Debug, Default, PartialEq, Eq, Hash)]
-pub struct TextureUsages(u32);
-
-impl TextureUsages {
-    /// Empty usage mask.
-    pub const NONE: TextureUsages = TextureUsages(0);
-    /// Texture can be used as the source of a copy command.
-    pub const COPY_SRC: TextureUsages = TextureUsages(1 << 0);
-    /// Texture can be used as the destination of a copy or queue write.
-    pub const COPY_DST: TextureUsages = TextureUsages(1 << 1);
-    /// Texture can be sampled in shaders.
-    pub const TEXTURE_BINDING: TextureUsages = TextureUsages(1 << 2);
-    /// Texture can be bound as a storage texture in shaders.
-    pub const STORAGE_BINDING: TextureUsages = TextureUsages(1 << 3);
-    /// Texture can be used as a render pass color or depth-stencil attachment.
-    pub const RENDER_ATTACHMENT: TextureUsages = TextureUsages(1 << 4);
-
-    /// Returns the raw bit representation.
-    #[inline]
-    pub const fn bits(self) -> u32 {
-        self.0
+    /// Bitmask controlling how a ray tracing acceleration structure ([`crate::Blas`] / [`crate::Tlas`])
+    /// is built.
+    #[derive(Copy, Clone, Debug, Default, PartialEq, Eq, Hash)]
+    pub struct AccelerationStructureFlags: u32 {
+        /// Default build flags.
+        const NONE = 0;
+        /// Allow in-place refitting / updates after initial build.
+        const ALLOW_UPDATE = 1 << 0;
+        /// Allow post-build compaction to save GPU memory.
+        const ALLOW_COMPACTION = 1 << 1;
+        /// Prioritize ray traversal speed over build time.
+        const PREFER_FAST_TRACE = 1 << 2;
+        /// Prioritize fast rebuild time over traversal speed.
+        const PREFER_FAST_BUILD = 1 << 3;
+        /// Minimize memory footprint during build and storage.
+        const LOW_MEMORY = 1 << 4;
     }
 
-    /// Returns `true` if all bits in `other` are set in `self`.
-    #[inline]
-    pub const fn contains(self, other: TextureUsages) -> bool {
-        (self.0 & other.0) == other.0
+    /// Per-geometry flags for bottom-level acceleration structures ([`crate::Blas`]).
+    #[derive(Copy, Clone, Debug, Default, PartialEq, Eq, Hash)]
+    pub struct AccelerationStructureGeometryFlags: u32 {
+        /// Default geometry flags.
+        const NONE = 0;
+        /// Geometry is opaque and does not invoke any-hit shaders.
+        const OPAQUE = 1 << 0;
+        /// Guarantee any-hit shader is invoked at most once per primitive.
+        const NO_DUPLICATE_ANY_HIT_INVOCATION = 1 << 1;
     }
 
-    /// Returns `true` if any bit in `other` is set in `self`.
-    #[inline]
-    pub const fn intersects(self, other: TextureUsages) -> bool {
-        (self.0 & other.0) != 0
-    }
-
-    /// Returns the union of `self` and `other`.
-    #[inline]
-    pub const fn union(self, other: TextureUsages) -> TextureUsages {
-        TextureUsages(self.0 | other.0)
-    }
-}
-
-impl BitOr for TextureUsages {
-    type Output = TextureUsages;
-    #[inline]
-    fn bitor(self, rhs: TextureUsages) -> TextureUsages {
-        TextureUsages(self.0 | rhs.0)
-    }
-}
-
-impl BitAnd for TextureUsages {
-    type Output = TextureUsages;
-    #[inline]
-    fn bitand(self, rhs: TextureUsages) -> TextureUsages {
-        TextureUsages(self.0 & rhs.0)
-    }
-}
-
-impl BitOrAssign for TextureUsages {
-    #[inline]
-    fn bitor_assign(&mut self, rhs: TextureUsages) {
-        self.0 |= rhs.0;
-    }
-}
-
-/// Bitmask of shader pipeline stages where a binding is visible.
-#[derive(Copy, Clone, Debug, Default, PartialEq, Eq, Hash)]
-pub struct ShaderStages(u32);
-
-impl ShaderStages {
-    /// Visible to no stages.
-    pub const NONE: ShaderStages = ShaderStages(0);
-    /// Visible to the vertex stage.
-    pub const VERTEX: ShaderStages = ShaderStages(1 << 0);
-    /// Visible to the fragment stage.
-    pub const FRAGMENT: ShaderStages = ShaderStages(1 << 1);
-    /// Visible to the compute stage.
-    pub const COMPUTE: ShaderStages = ShaderStages(1 << 2);
-    /// Visible to both vertex and fragment stages.
-    pub const VERTEX_FRAGMENT: ShaderStages = ShaderStages(0b011);
-    /// Visible to all shader stages.
-    pub const ALL: ShaderStages = ShaderStages(0b111);
-
-    /// Returns the raw bit representation.
-    #[inline]
-    pub const fn bits(self) -> u32 {
-        self.0
-    }
-
-    /// Returns `true` if all bits in `other` are set in `self`.
-    #[inline]
-    pub const fn contains(self, other: ShaderStages) -> bool {
-        (self.0 & other.0) == other.0
-    }
-
-    /// Returns `true` if any bit in `other` is set in `self`.
-    #[inline]
-    pub const fn intersects(self, other: ShaderStages) -> bool {
-        (self.0 & other.0) != 0
-    }
-}
-
-impl BitOr for ShaderStages {
-    type Output = ShaderStages;
-    #[inline]
-    fn bitor(self, rhs: ShaderStages) -> ShaderStages {
-        ShaderStages(self.0 | rhs.0)
-    }
-}
-
-impl BitAnd for ShaderStages {
-    type Output = ShaderStages;
-    #[inline]
-    fn bitand(self, rhs: ShaderStages) -> ShaderStages {
-        ShaderStages(self.0 & rhs.0)
-    }
-}
-
-impl BitOrAssign for ShaderStages {
-    #[inline]
-    fn bitor_assign(&mut self, rhs: ShaderStages) {
-        self.0 |= rhs.0;
-    }
-}
-
-/// Bitmask of optional GPU hardware features supported by an [`crate::Adapter`] or
-/// [`crate::Device`].
-#[derive(Copy, Clone, Debug, Default, PartialEq, Eq, Hash)]
-pub struct Features(u64);
-
-impl Features {
-    /// No optional features enabled.
-    pub const NONE: Features = Features(0);
-    /// GPU timestamp queries via [`crate::CommandEncoder::write_timestamp`].
-    pub const TIMESTAMP_QUERY: Features = Features(1 << 0);
-    /// BC1–BC7 block-compressed texture formats.
-    pub const TEXTURE_COMPRESSION_BC: Features = Features(1 << 1);
-    /// ETC2/EAC block-compressed texture formats.
-    pub const TEXTURE_COMPRESSION_ETC2: Features = Features(1 << 2);
-    /// ASTC block-compressed texture formats.
-    pub const TEXTURE_COMPRESSION_ASTC: Features = Features(1 << 3);
-    /// Compute shader subgroup / SIMD-group / wave intrinsics.
-    pub const SUBGROUPS: Features = Features(1 << 4);
-    /// Bindless texture and buffer binding arrays (`binding_array<...>`).
-    pub const TEXTURE_BINDING_ARRAY: Features = Features(1 << 5);
-    /// Hardware ray tracing acceleration structures (BLAS / TLAS).
-    pub const RAY_TRACING: Features = Features(1 << 6);
-    /// Inline ray queries in compute and fragment shaders.
-    pub const RAY_QUERY: Features = Features(1 << 7);
-
-    /// Returns the raw bit representation.
-    #[inline]
-    pub const fn bits(self) -> u64 {
-        self.0
-    }
-
-    /// Returns `true` if all bits in `other` are set in `self`.
-    #[inline]
-    pub const fn contains(self, other: Features) -> bool {
-        (self.0 & other.0) == other.0
-    }
-
-    /// Returns the union of `self` and `other`.
-    #[inline]
-    pub const fn union(self, other: Features) -> Features {
-        Features(self.0 | other.0)
-    }
-}
-
-impl BitOr for Features {
-    type Output = Features;
-    #[inline]
-    fn bitor(self, rhs: Features) -> Features {
-        Features(self.0 | rhs.0)
-    }
-}
-
-impl BitAnd for Features {
-    type Output = Features;
-    #[inline]
-    fn bitand(self, rhs: Features) -> Features {
-        Features(self.0 & rhs.0)
-    }
-}
-
-impl BitOrAssign for Features {
-    #[inline]
-    fn bitor_assign(&mut self, rhs: Features) {
-        self.0 |= rhs.0;
-    }
-}
-
-/// Bitmask controlling how a ray tracing acceleration structure ([`crate::Blas`] / [`crate::Tlas`])
-/// is built.
-#[derive(Copy, Clone, Debug, Default, PartialEq, Eq, Hash)]
-pub struct AccelerationStructureFlags(u32);
-
-impl AccelerationStructureFlags {
-    /// Default build flags.
-    pub const NONE: AccelerationStructureFlags = AccelerationStructureFlags(0);
-    /// Allow in-place refitting / updates after initial build.
-    pub const ALLOW_UPDATE: AccelerationStructureFlags = AccelerationStructureFlags(1 << 0);
-    /// Allow post-build compaction to save GPU memory.
-    pub const ALLOW_COMPACTION: AccelerationStructureFlags = AccelerationStructureFlags(1 << 1);
-    /// Prioritize ray traversal speed over build time.
-    pub const PREFER_FAST_TRACE: AccelerationStructureFlags = AccelerationStructureFlags(1 << 2);
-    /// Prioritize fast rebuild time over traversal speed.
-    pub const PREFER_FAST_BUILD: AccelerationStructureFlags = AccelerationStructureFlags(1 << 3);
-    /// Minimize memory footprint during build and storage.
-    pub const LOW_MEMORY: AccelerationStructureFlags = AccelerationStructureFlags(1 << 4);
-
-    /// Returns the raw bit representation.
-    #[inline]
-    pub const fn bits(self) -> u32 {
-        self.0
-    }
-
-    /// Returns `true` if all bits in `other` are set in `self`.
-    #[inline]
-    pub const fn contains(self, other: AccelerationStructureFlags) -> bool {
-        (self.0 & other.0) == other.0
-    }
-}
-
-impl BitOr for AccelerationStructureFlags {
-    type Output = AccelerationStructureFlags;
-    #[inline]
-    fn bitor(self, rhs: AccelerationStructureFlags) -> AccelerationStructureFlags {
-        AccelerationStructureFlags(self.0 | rhs.0)
-    }
-}
-
-/// Per-geometry flags for bottom-level acceleration structures ([`crate::Blas`]).
-#[derive(Copy, Clone, Debug, Default, PartialEq, Eq, Hash)]
-pub struct AccelerationStructureGeometryFlags(u32);
-
-impl AccelerationStructureGeometryFlags {
-    /// Default geometry flags.
-    pub const NONE: AccelerationStructureGeometryFlags = AccelerationStructureGeometryFlags(0);
-    /// Geometry is opaque and does not invoke any-hit shaders.
-    pub const OPAQUE: AccelerationStructureGeometryFlags =
-        AccelerationStructureGeometryFlags(1 << 0);
-    /// Guarantee any-hit shader is invoked at most once per primitive.
-    pub const NO_DUPLICATE_ANY_HIT_INVOCATION: AccelerationStructureGeometryFlags =
-        AccelerationStructureGeometryFlags(1 << 1);
-
-    /// Returns the raw bit representation.
-    #[inline]
-    pub const fn bits(self) -> u32 {
-        self.0
-    }
-
-    /// Returns `true` if all bits in `other` are set in `self`.
-    #[inline]
-    pub const fn contains(self, other: AccelerationStructureGeometryFlags) -> bool {
-        (self.0 & other.0) == other.0
-    }
-}
-
-impl BitOr for AccelerationStructureGeometryFlags {
-    type Output = AccelerationStructureGeometryFlags;
-    #[inline]
-    fn bitor(self, rhs: AccelerationStructureGeometryFlags) -> AccelerationStructureGeometryFlags {
-        AccelerationStructureGeometryFlags(self.0 | rhs.0)
-    }
-}
-
-/// Bitmask controlling which color channels are written by a fragment shader.
-#[derive(Copy, Clone, Debug, PartialEq, Eq, Hash)]
-pub struct ColorWrites(u32);
-
-impl ColorWrites {
-    /// Disable all color writes.
-    pub const NONE: ColorWrites = ColorWrites(0);
-    /// Enable writes to the red channel.
-    pub const RED: ColorWrites = ColorWrites(1 << 0);
-    /// Enable writes to the green channel.
-    pub const GREEN: ColorWrites = ColorWrites(1 << 1);
-    /// Enable writes to the blue channel.
-    pub const BLUE: ColorWrites = ColorWrites(1 << 2);
-    /// Enable writes to the alpha channel.
-    pub const ALPHA: ColorWrites = ColorWrites(1 << 3);
-    /// Enable writes to RGB channels only.
-    pub const COLOR: ColorWrites = ColorWrites(0b0111);
-    /// Enable writes to all four RGBA channels.
-    pub const ALL: ColorWrites = ColorWrites(0b1111);
-
-    /// Returns the raw bit representation.
-    #[inline]
-    pub const fn bits(self) -> u32 {
-        self.0
-    }
-
-    /// Returns `true` if all bits in `other` are set in `self`.
-    #[inline]
-    pub const fn contains(self, other: ColorWrites) -> bool {
-        (self.0 & other.0) == other.0
+    /// Bitmask controlling which color channels are written by a fragment shader.
+    #[derive(Copy, Clone, Debug, PartialEq, Eq, Hash)]
+    pub struct ColorWrites: u32 {
+        /// Disable all color writes.
+        const NONE = 0;
+        /// Enable writes to the red channel.
+        const RED = 1 << 0;
+        /// Enable writes to the green channel.
+        const GREEN = 1 << 1;
+        /// Enable writes to the blue channel.
+        const BLUE = 1 << 2;
+        /// Enable writes to the alpha channel.
+        const ALPHA = 1 << 3;
+        /// Enable writes to RGB channels only.
+        const COLOR = 0b0111;
+        /// Enable writes to all four RGBA channels.
+        const ALL = 0b1111;
     }
 }
 
 impl Default for ColorWrites {
     fn default() -> ColorWrites {
         ColorWrites::ALL
-    }
-}
-
-impl BitOr for ColorWrites {
-    type Output = ColorWrites;
-    #[inline]
-    fn bitor(self, rhs: ColorWrites) -> ColorWrites {
-        ColorWrites(self.0 | rhs.0)
     }
 }
 

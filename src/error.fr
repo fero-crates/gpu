@@ -1,44 +1,35 @@
 //! Error types for GPU initialization, resource creation, shader compilation, and execution.
 
-use std::{error, fmt};
+use errors::Error;
 
 /// Result alias for GPU operations.
 pub type GpuResult<T> = Result<T, GpuError>;
 
 /// Errors returned by GPU operations.
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq, Error)]
 pub enum GpuError {
     /// No compatible GPU adapter was found for the requested backend or options.
+    #[error("no GPU adapter found: {0}")]
     NoAdapter(String),
     /// The underlying GPU device failed to initialize or was lost.
+    #[error("GPU device error: {0}")]
     DeviceError(String),
     /// Shader compilation or entry-point lookup failed.
+    #[error("shader compilation error: {0}")]
     ShaderCompilation(String),
     /// Pipeline creation failed.
+    #[error("pipeline creation error: {0}")]
     PipelineCreation(String),
     /// Buffer, texture, sampler, or bind group creation failed.
+    #[error("resource creation error: {0}")]
     ResourceCreation(String),
     /// Surface creation, configuration, or drawable acquisition failed.
+    #[error("surface error: {0}")]
     SurfaceError(String),
     /// Invalid API usage, bounds violation, or unsupported combination of flags.
+    #[error("GPU validation error: {0}")]
     Validation(String),
     /// Requested feature or backend is not supported on this platform.
+    #[error("unsupported GPU feature: {0}")]
     Unsupported(String),
 }
-
-impl fmt::Display for GpuError {
-    fn fmt(&self, f: &mut fmt::Formatter) -> fmt::Result {
-        match self {
-            GpuError::NoAdapter(msg) => write!(f, "no GPU adapter found: {}", msg),
-            GpuError::DeviceError(msg) => write!(f, "GPU device error: {}", msg),
-            GpuError::ShaderCompilation(msg) => write!(f, "shader compilation error: {}", msg),
-            GpuError::PipelineCreation(msg) => write!(f, "pipeline creation error: {}", msg),
-            GpuError::ResourceCreation(msg) => write!(f, "resource creation error: {}", msg),
-            GpuError::SurfaceError(msg) => write!(f, "surface error: {}", msg),
-            GpuError::Validation(msg) => write!(f, "GPU validation error: {}", msg),
-            GpuError::Unsupported(msg) => write!(f, "unsupported GPU feature: {}", msg),
-        }
-    }
-}
-
-impl error::Error for GpuError {}
