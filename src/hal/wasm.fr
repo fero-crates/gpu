@@ -2,6 +2,7 @@
 //! (`Backends::BROWSER_WEBGPU`) and Browser WebGL2 (`Backends::BROWSER_WEBGL`).
 
 use crate::{
+    check::ViewRange,
     error::{GpuError, GpuResult},
     hal::{RecordedCommand, webgl, webgpu},
     types::{
@@ -470,10 +471,14 @@ impl HalBuffer {
 }
 
 impl HalTexture {
-    pub(crate) fn create_view(&self, desc: &TextureViewDescriptor) -> GpuResult<HalTextureView> {
+    pub(crate) fn create_view(
+        &self,
+        desc: &TextureViewDescriptor,
+        range: &ViewRange,
+    ) -> GpuResult<HalTextureView> {
         match self {
-            HalTexture::WebGpu(t) => t.create_view(desc).map(HalTextureView::WebGpu),
-            HalTexture::WebGl(t) => t.create_view(desc).map(HalTextureView::WebGl),
+            HalTexture::WebGpu(t) => t.create_view(desc, range).map(HalTextureView::WebGpu),
+            HalTexture::WebGl(t) => t.create_view(desc, range).map(HalTextureView::WebGl),
         }
     }
 }

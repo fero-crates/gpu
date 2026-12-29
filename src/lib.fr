@@ -932,8 +932,8 @@ impl Texture {
     /// than one layer gives a [`TextureViewDimension::D2Array`] view, unless `array_layer_count`
     /// is `Some(1)`.
     pub fn create_view(&self, desc: &TextureViewDescriptor) -> GpuResult<TextureView> {
-        check::view(&self.shape(), desc)?;
-        let inner = self.inner.create_view(desc)?;
+        let range = check::view(&self.shape(), desc)?;
+        let inner = self.inner.create_view(desc, &range)?;
         Ok(TextureView {
             inner,
             usage: self.usage,

@@ -9,7 +9,7 @@ use std::{
 };
 
 use crate::{
-    check,
+    check::{self, ViewRange},
     error::{GpuError, GpuResult},
     hal::{
         BoundEntry, BoundResource, ComputeCmd, RecordedCommand, RenderCmd, VERTEX_BUFFER_SLOT_BASE,
@@ -2818,7 +2818,11 @@ impl HalBuffer {
 }
 
 impl HalTexture {
-    pub(crate) fn create_view(&self, desc: &TextureViewDescriptor) -> GpuResult<HalTextureView> {
+    pub(crate) fn create_view(
+        &self,
+        desc: &TextureViewDescriptor,
+        range: &ViewRange,
+    ) -> GpuResult<HalTextureView> {
         let fmt = desc.format.unwrap_or(self.format);
         if fmt == self.format && desc.base_mip_level == 0 && desc.base_array_layer == 0 {
             return Ok(HalTextureView {

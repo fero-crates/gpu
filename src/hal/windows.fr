@@ -2,6 +2,7 @@
 //! Vulkan 1.1 (`Backends::VULKAN`) on Windows.
 
 use crate::{
+    check::ViewRange,
     error::{GpuError, GpuResult},
     hal::{RecordedCommand, dx12, vulkan},
     types::{
@@ -387,10 +388,14 @@ impl HalBuffer {
 }
 
 impl HalTexture {
-    pub(crate) fn create_view(&self, desc: &TextureViewDescriptor) -> GpuResult<HalTextureView> {
+    pub(crate) fn create_view(
+        &self,
+        desc: &TextureViewDescriptor,
+        range: &ViewRange,
+    ) -> GpuResult<HalTextureView> {
         match self {
-            HalTexture::Dx12(t) => t.create_view(desc).map(HalTextureView::Dx12),
-            HalTexture::Vulkan(t) => t.create_view(desc).map(HalTextureView::Vulkan),
+            HalTexture::Dx12(t) => t.create_view(desc, range).map(HalTextureView::Dx12),
+            HalTexture::Vulkan(t) => t.create_view(desc, range).map(HalTextureView::Vulkan),
         }
     }
 }

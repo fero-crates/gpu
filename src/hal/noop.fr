@@ -1,6 +1,7 @@
 //! Fallback no-op HAL used when a platform GPU backend feature is disabled.
 
 use crate::{
+    check::ViewRange,
     error::{GpuError, GpuResult},
     hal::RecordedCommand,
     types::{
@@ -208,7 +209,11 @@ impl HalBuffer {
 }
 
 impl HalTexture {
-    pub(crate) fn create_view(&self, _desc: &TextureViewDescriptor) -> GpuResult<HalTextureView> {
+    pub(crate) fn create_view(
+        &self,
+        _desc: &TextureViewDescriptor,
+        _range: &ViewRange,
+    ) -> GpuResult<HalTextureView> {
         disabled_err()
     }
 }

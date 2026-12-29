@@ -4,26 +4,34 @@
 //! requiring link-time Vulkan SDK libraries.
 
 use std::{
+    collections::HashMap,
     ffi::{CStr, CString},
     mem::transmute,
     ptr,
-    sync::{Arc, Mutex},
+    sync::{
+        Arc, Mutex,
+        atomic::{AtomicBool, Ordering},
+    },
 };
 
 use crate::{
-    check,
+    check::{self, ViewRange},
     error::{GpuError, GpuResult},
-    hal::{BoundEntry, BoundResource, ComputeCmd, RecordedCommand, RenderCmd},
+    hal::{
+        BoundEntry, BoundResource, ColorAttachmentRecord, ComputeCmd, DepthStencilAttachmentRecord,
+        RecordedCommand, RenderCmd,
+    },
     types::{
         AdapterInfo, AddressMode, Backend, Backends, BindingType, BlasDescriptor, BlendFactor,
         BlendOperation, BufferBindingType, BufferDescriptor, BufferUsages, Color, ColorWrites,
         CompareFunction, CompositeAlphaMode, ComputePipelineDescriptor, DeviceDescriptor,
         DeviceType, Extent3d, Face, Features, FilterMode, FrontFace, IndexFormat, Limits, LoadOp,
-        Origin3d, PresentMode, PrimitiveTopology, QuerySetDescriptor, QueryType,
+        Origin3d, PowerPreference, PresentMode, PrimitiveTopology, QuerySetDescriptor, QueryType,
         RenderPipelineDescriptor, RequestAdapterOptions, SamplerDescriptor, ShaderSource,
         ShaderStages, StencilOperation, StoreOp, SurfaceCapabilities, SurfaceConfiguration,
-        SurfaceTarget, TexelCopyBufferLayout, TextureDescriptor, TextureDimension, TextureFormat,
-        TextureUsages, TextureViewDescriptor, TlasDescriptor, VertexFormat, VertexStepMode,
+        SurfaceTarget, TexelCopyBufferLayout, TextureAspect, TextureDescriptor, TextureDimension,
+        TextureFormat, TextureUsages, TextureViewDescriptor, TextureViewDimension, TlasDescriptor,
+        VertexFormat, VertexStepMode,
     },
 };
 
@@ -129,6 +137,7 @@ type VkCommandBuffer = *mut u8;
 type VkHandle = u64; // non-dispatchable handles (VkBuffer, VkDeviceMemory, VkImage, etc.)
 
 const VK_SUCCESS: VkResult = 0;
+const VK_SUBOPTIMAL_KHR: VkResult = 1000001003;
 
 const VK_STYPE_APPLICATION_INFO: u32 = 0;
 const VK_STYPE_INSTANCE_CREATE_INFO: u32 = 1;
@@ -339,6 +348,7 @@ struct VkComponentMapping {
 }
 
 #[repr(C)]
+#[derive(Clone, Copy)]
 struct VkImageSubresourceRange {
     aspect_mask: u32,
     base_mip_level: u32,
@@ -718,6 +728,7 @@ struct VkDescriptorSetAllocateInfo {
 }
 
 #[repr(C)]
+#[derive(Clone, Copy)]
 struct VkDescriptorBufferInfo {
     buffer: VkHandle,
     offset: u64,
@@ -725,6 +736,7 @@ struct VkDescriptorBufferInfo {
 }
 
 #[repr(C)]
+#[derive(Clone, Copy)]
 struct VkDescriptorImageInfo {
     sampler: VkHandle,
     image_view: VkHandle,
@@ -810,8 +822,6 @@ const VK_STYPE_MEMORY_BARRIER: u32 = 46;
 const VK_SUBPASS_EXTERNAL: u32 = !0u32;
 
 // Pipeline stages / access bits used by the execution dependencies below.
-const STAGE_DRAW_INDIRECT: u32 = 0x0002;
-const STAGE_VERTEX_INPUT: u32 = 0x0004;
 const STAGE_VERTEX_SHADER: u32 = 0x0008;
 const STAGE_FRAGMENT_SHADER: u32 = 0x0080;
 const STAGE_EARLY_FRAGMENT_TESTS: u32 = 0x0100;
@@ -819,9 +829,6 @@ const STAGE_LATE_FRAGMENT_TESTS: u32 = 0x0200;
 const STAGE_COLOR_ATTACHMENT_OUTPUT: u32 = 0x0400;
 const STAGE_COMPUTE_SHADER: u32 = 0x0800;
 const STAGE_TRANSFER: u32 = 0x1000;
-const ACCESS_INDIRECT_COMMAND_READ: u32 = 0x0001;
-const ACCESS_INDEX_READ: u32 = 0x0002;
-const ACCESS_VERTEX_ATTRIBUTE_READ: u32 = 0x0004;
 const ACCESS_UNIFORM_READ: u32 = 0x0008;
 const ACCESS_SHADER_READ: u32 = 0x0020;
 const ACCESS_SHADER_WRITE: u32 = 0x0040;
@@ -829,21 +836,12 @@ const ACCESS_COLOR_ATTACHMENT_WRITE: u32 = 0x0100;
 const ACCESS_DEPTH_STENCIL_ATTACHMENT_WRITE: u32 = 0x0400;
 const ACCESS_TRANSFER_READ: u32 = 0x0800;
 const ACCESS_TRANSFER_WRITE: u32 = 0x1000;
-
-/// Every stage that may read what a compute pass or a copy produced.
-const STAGES_ALL_READERS: u32 = STAGE_DRAW_INDIRECT
-    | STAGE_VERTEX_INPUT
-    | STAGE_VERTEX_SHADER
-    | STAGE_FRAGMENT_SHADER
-    | STAGE_COMPUTE_SHADER
-    | STAGE_TRANSFER;
-const ACCESS_ALL_READS: u32 = ACCESS_INDIRECT_COMMAND_READ
-    | ACCESS_INDEX_READ
-    | ACCESS_VERTEX_ATTRIBUTE_READ
-    | ACCESS_UNIFORM_READ
-    | ACCESS_SHADER_READ
-    | ACCESS_SHADER_WRITE
-    | ACCESS_TRANSFER_READ;
+const ACCESS_HOST_READ: u32 = 0x2000;
+const ACCESS_MEMORY_WRITE: u32 = 0x10000;
+/// MEMORY_READ | MEMORY_WRITE: every kind of access.
+const ACCESS_ANY: u32 = 0x18000;
+const STAGE_HOST: u32 = 0x4000;
+const STAGE_ALL_COMMANDS: u32 = 0x10000;
 
 /// External dependencies every single-subpass render pass carries: earlier shader reads,
 /// attachment writes and copies happen-before this pass, and its attachments are visible to
@@ -917,18 +915,21 @@ struct VkFramebufferCreateInfo {
 }
 
 #[repr(C)]
+#[derive(Clone, Copy)]
 struct VkOffset2D {
     x: i32,
     y: i32,
 }
 
 #[repr(C)]
+#[derive(Clone, Copy)]
 struct VkExtent2D {
     width: u32,
     height: u32,
 }
 
 #[repr(C)]
+#[derive(Clone, Copy)]
 struct VkRect2D {
     offset: VkOffset2D,
     extent: VkExtent2D,
@@ -945,6 +946,7 @@ struct VkViewport {
 }
 
 #[repr(C)]
+#[derive(Clone, Copy)]
 struct VkClearColorValue {
     r: f32,
     g: f32,
@@ -1122,6 +1124,7 @@ type FnAllocCmdBufs =
 type FnFreeCmdBufs = extern "C" fn(VkDevice, VkHandle, u32, *const VkCommandBuffer);
 type FnBeginCmdBuf = extern "C" fn(VkCommandBuffer, *const VkCommandBufferBeginInfo) -> VkResult;
 type FnEndCmdBuf = extern "C" fn(VkCommandBuffer) -> VkResult;
+type FnCmdFillBuffer = extern "C" fn(VkCommandBuffer, VkHandle, u64, u64, u32);
 type FnCmdCopyBuffer = extern "C" fn(VkCommandBuffer, VkHandle, VkHandle, u32, *const VkBufferCopy);
 type FnCmdCopyBufToImg =
     extern "C" fn(VkCommandBuffer, VkHandle, VkHandle, u32, u32, *const VkBufferImageCopy);
@@ -1627,6 +1630,7 @@ struct VkDeviceTable {
     begin_cmd_buf: Option<FnBeginCmdBuf>,
     end_cmd_buf: Option<FnEndCmdBuf>,
     cmd_copy_buffer: Option<FnCmdCopyBuffer>,
+    cmd_fill_buffer: Option<FnCmdFillBuffer>,
     create_pipeline_layout: Option<FnCreatePipelineLayout>,
     destroy_pipeline_layout: Option<FnDestroyPipelineLayout>,
     create_compute_pipelines: Option<FnCreateComputePipelines>,
@@ -1684,9 +1688,12 @@ struct VkDeviceInner {
     queue: VkQueue,
     cmd_pool: VkHandle,
     mem_props: VkPhysicalDeviceMemoryProperties,
-    pending_acquire_sem: Mutex<Option<VkHandle>>,
-    pending_present_sem: Mutex<Option<VkHandle>>,
-    present_sem_signaled: Mutex<bool>,
+    phys: VkPhysicalDevice,
+    /// The occlusionQueryPrecise feature.
+    precise_queries: bool,
+    submit_lock: Mutex<()>,
+    /// Swapchain images that were acquired after the last submit.
+    pending_frames: Mutex<Vec<PendingFrame>>,
     fns: VkDeviceTable,
 }
 
@@ -1758,14 +1765,25 @@ struct VkImageInner {
     width: u32,
     height: u32,
     mip_level_count: u32,
+    array_layers: u32,
+    is_3d: bool,
+    /// Created with RENDER_ATTACHMENT.
+    attachment: bool,
     sample_count: u32,
-    layout: Mutex<u32>,
-    /// Created with VK_IMAGE_USAGE_SAMPLED_BIT (TEXTURE_BINDING).
-    sampled: bool,
+    /// The layout that the whole image has between two commands. Commands that need another
+    /// one change it and change it back.
+    home: u32,
+    /// Whether the image is in its home layout: not before its first use.
+    ready: Mutex<bool>,
+    /// The swapchain that owns the image, if it is not a texture.
+    swapchain: Option<Arc<VkSwapchainInner>>,
 }
 
 impl Drop for VkImageInner {
     fn drop(&mut self) {
+        if self.swapchain.is_some() {
+            return;
+        }
         if self.image != 0 {
             if let Some(f) = self.dev.fns.destroy_image {
                 f(self.dev.device, self.image, ptr::null());
@@ -1786,24 +1804,37 @@ struct VkImageViewInner {
     width: u32,
     height: u32,
     sample_count: u32,
-    is_swapchain: bool,
+    /// View of the first mip level and layer only, as a framebuffer needs it. The same handle
+    /// as `view` if that is one already, 0 for a 3D texture.
+    attachment_view: VkHandle,
     /// Keeps the viewed image (and its memory) alive while bind groups reference the view.
-    _image: Option<Arc<VkImageInner>>,
+    image: Arc<VkImageInner>,
 }
 
 impl Drop for VkImageViewInner {
     fn drop(&mut self) {
-        if self.view != 0 {
-            if let Some(f) = self.dev.fns.destroy_image_view {
+        if let Some(f) = self.dev.fns.destroy_image_view {
+            if self.attachment_view != 0 && self.attachment_view != self.view {
+                f(self.dev.device, self.attachment_view, ptr::null());
+            }
+            if self.view != 0 {
                 f(self.dev.device, self.view, ptr::null());
             }
         }
     }
 }
 
+/// One binding of a descriptor set layout.
+struct SetSlot {
+    binding: u32,
+    ty: u32,
+    count: u32,
+}
+
 struct VkPipelineInner {
     dev: Arc<VkDeviceInner>,
     set_layouts: Vec<VkHandle>,
+    set_slots: Vec<Vec<SetSlot>>,
     layout: VkHandle,
     compat_render_pass: VkHandle,
     pipeline: VkHandle,
@@ -1854,7 +1885,16 @@ impl Drop for VkSamplerInner {
 struct VkQueryPoolInner {
     dev: Arc<VkDeviceInner>,
     pool: VkHandle,
-    _count: u32,
+    /// The queries that have been written; the others cannot be waited for.
+    written: Mutex<Vec<bool>>,
+}
+
+impl VkQueryPoolInner {
+    fn mark_written(&self, index: u32) {
+        if let Some(w) = self.written.lock().unwrap().get_mut(index as usize) {
+            *w = true;
+        }
+    }
 }
 
 impl Drop for VkQueryPoolInner {
@@ -1942,49 +1982,22 @@ pub(crate) struct HalShaderModule {
 
 #[derive(Clone)]
 pub(crate) struct HalRenderPipeline {
-    inner: Option<Arc<VkPipelineInner>>,
+    inner: Arc<VkPipelineInner>,
 }
 
 #[derive(Clone)]
 pub(crate) struct HalComputePipeline {
-    inner: Option<Arc<VkPipelineInner>>,
+    inner: Arc<VkPipelineInner>,
 }
 
-pub(crate) struct HalSurface {
+struct VkSurfaceInner {
     inst: Arc<VkInstanceInner>,
     surface: VkHandle,
     destroy_surface: Option<FnDestroySurfaceKHR>,
-    dev: Option<Arc<VkDeviceInner>>,
-    swapchain: VkHandle,
-    image_available: VkHandle,
-    /// One per swapchain image: a semaphore handed to vkQueuePresentKHR may only be reused
-    /// once that image has been reacquired.
-    render_finished: Vec<VkHandle>,
-    images: Vec<VkHandle>,
-    format: TextureFormat,
-    width: u32,
-    height: u32,
 }
 
-impl Drop for HalSurface {
+impl Drop for VkSurfaceInner {
     fn drop(&mut self) {
-        if let Some(ref d) = self.dev {
-            if let Some(ds) = d.fns.destroy_semaphore {
-                if self.image_available != 0 {
-                    ds(d.device, self.image_available, ptr::null());
-                }
-                for &rf in self.render_finished.iter() {
-                    if rf != 0 {
-                        ds(d.device, rf, ptr::null());
-                    }
-                }
-            }
-            if self.swapchain != 0 {
-                if let Some(f) = d.fns.destroy_swapchain {
-                    f(d.device, self.swapchain, ptr::null());
-                }
-            }
-        }
         if self.surface != 0 {
             if let Some(f) = self.destroy_surface {
                 f(self.inst.instance, self.surface, ptr::null());
@@ -1993,15 +2006,234 @@ impl Drop for HalSurface {
     }
 }
 
-pub(crate) struct HalSurfaceTexture {
+/// A swapchain with its semaphores. Frames, their views and submits that wait hold it, so it
+/// outlives `Surface::configure` and the surface itself.
+struct VkSwapchainInner {
     dev: Arc<VkDeviceInner>,
+    _surface: Arc<VkSurfaceInner>,
     swapchain: VkHandle,
-    image: VkHandle,
+    image_available: VkHandle,
+    /// One per swapchain image: a semaphore handed to vkQueuePresentKHR may only be reused
+    /// once that image has been reacquired.
+    render_finished: Vec<VkHandle>,
+}
+
+impl Drop for VkSwapchainInner {
+    fn drop(&mut self) {
+        // A present that still waits for a semaphore uses it.
+        if let Some(wait) = self.dev.fns.wait_idle {
+            let _ = wait(self.dev.device);
+        }
+        if let Some(ds) = self.dev.fns.destroy_semaphore {
+            for &sem in self.render_finished.iter().chain([&self.image_available]) {
+                if sem != 0 {
+                    ds(self.dev.device, sem, ptr::null());
+                }
+            }
+        }
+        if let Some(f) = self.dev.fns.destroy_swapchain {
+            f(self.dev.device, self.swapchain, ptr::null());
+        }
+    }
+}
+
+/// An acquired swapchain image that no submit has waited for yet.
+struct PendingFrame {
+    image: Arc<VkImageInner>,
+    image_available: VkHandle,
+    render_finished: VkHandle,
+    /// Set when a submit signals `render_finished`.
+    drawn: Arc<AtomicBool>,
+}
+
+pub(crate) struct HalSurface {
+    surface: Arc<VkSurfaceInner>,
+    swapchain: Option<Arc<VkSwapchainInner>>,
+    images: Vec<Arc<VkImageInner>>,
+}
+
+pub(crate) struct HalSurfaceTexture {
+    swapchain: Arc<VkSwapchainInner>,
+    image: Arc<VkImageInner>,
     image_index: u32,
     render_finished: VkHandle,
-    format: TextureFormat,
-    width: u32,
-    height: u32,
+    drawn: Arc<AtomicBool>,
+}
+
+const LAYOUT_GENERAL: u32 = 1;
+const LAYOUT_TRANSFER_SRC: u32 = 6;
+const LAYOUT_TRANSFER_DST: u32 = 7;
+const LAYOUT_PRESENT_SRC: u32 = 1000001002;
+
+/// Objects that live until the end of one submit.
+struct SubmitContext {
+    cb: VkCommandBuffer,
+    render_passes: Vec<VkHandle>,
+    framebuffers: Vec<VkHandle>,
+    desc_pools: Vec<VkHandle>,
+    /// Images whose first layout change is in this submit.
+    made_ready: Vec<Arc<VkImageInner>>,
+    /// Descriptor sets by bind group, set layout and dynamic offsets.
+    sets: HashMap<(usize, VkHandle, Vec<u32>), VkHandle>,
+}
+
+/// The bind groups of a pass. They are applied at the next draw, so they can be set before
+/// the pipeline and stay when a pipeline with fewer groups is used in between.
+struct BindState<'a> {
+    bind_point: u32,
+    pipe: Option<Arc<VkPipelineInner>>,
+    groups: Vec<GroupSlot<'a>>,
+}
+
+#[derive(Clone, Default)]
+struct GroupSlot<'a> {
+    group: Option<(&'a Arc<Vec<BoundEntry>>, &'a Vec<u32>)>,
+    dirty: bool,
+}
+
+impl<'a> BindState<'a> {
+    fn new(bind_point: u32) -> BindState<'a> {
+        BindState {
+            bind_point,
+            pipe: None,
+            groups: Vec::new(),
+        }
+    }
+
+    fn set_pipeline(&mut self, pipe: &Arc<VkPipelineInner>) {
+        self.pipe = Some(pipe.clone());
+        for slot in self.groups.iter_mut() {
+            slot.dirty = true;
+        }
+    }
+
+    fn set_group(&mut self, index: u32, entries: &'a Arc<Vec<BoundEntry>>, offsets: &'a Vec<u32>) {
+        let index = index as usize;
+        if index >= MAX_BIND_GROUPS {
+            return;
+        }
+        if self.groups.len() <= index {
+            self.groups.resize(index + 1, GroupSlot::default());
+        }
+        self.groups[index] = GroupSlot {
+            group: Some((entries, offsets)),
+            dirty: true,
+        };
+    }
+}
+
+/// More groups than any driver has.
+const MAX_BIND_GROUPS: usize = 32;
+
+fn missing(name: &str) -> GpuError {
+    GpuError::DeviceError(format!("{name} unavailable"))
+}
+
+fn failed(name: &str, result: VkResult) -> GpuError {
+    GpuError::DeviceError(format!("{name} failed with VkResult {result}"))
+}
+
+fn mixed_backends() -> GpuError {
+    GpuError::Validation("a resource of another backend was used on a Vulkan device".to_string())
+}
+
+/// All aspects of a format, as layout changes need them.
+fn aspect_mask_of(format: TextureFormat) -> u32 {
+    if format.has_stencil() {
+        0x0006 // DEPTH | STENCIL
+    } else if format.is_depth_stencil() {
+        0x0002 // DEPTH
+    } else {
+        0x0001 // COLOR
+    }
+}
+
+fn image_info(view: &crate::hal::HalTextureView) -> GpuResult<VkDescriptorImageInfo> {
+    let vi = vk_view(view)
+        .and_then(|v| v.inner.as_ref())
+        .ok_or_else(mixed_backends)?;
+    Ok(VkDescriptorImageInfo {
+        sampler: 0,
+        image_view: vi.view,
+        image_layout: vi.image.home,
+    })
+}
+
+/// The part of an image that a copy touches: its layers, its offset and its depth.
+fn image_layers(
+    image: &VkImageInner,
+    mip: u32,
+    origin: Origin3d,
+    size: Extent3d,
+) -> (VkImageSubresourceLayers, VkOffset3D, u32) {
+    let (layer, layers, z, depth) = if image.is_3d {
+        (0, 1, origin.z, size.depth_or_array_layers)
+    } else {
+        (origin.z, size.depth_or_array_layers, 0, 1)
+    };
+    (
+        VkImageSubresourceLayers {
+            // Buffers hold one aspect; for depth-stencil formats that is the depth.
+            aspect_mask: if image.format.is_depth_stencil() {
+                0x0002
+            } else {
+                0x0001
+            },
+            mip_level: mip,
+            base_array_layer: layer,
+            layer_count: layers,
+        },
+        VkOffset3D {
+            x: origin.x as i32,
+            y: origin.y as i32,
+            z: z as i32,
+        },
+        depth,
+    )
+}
+
+fn buffer_image_copy(
+    image: &VkImageInner,
+    mip: u32,
+    origin: Origin3d,
+    size: Extent3d,
+    layout: &TexelCopyBufferLayout,
+) -> VkBufferImageCopy {
+    let (image_subresource, image_offset, depth) = image_layers(image, mip, origin, size);
+    let (block_w, block_h) = image.format.block_dimensions();
+    let block_size = match image.format {
+        // Only the depth is copied.
+        TextureFormat::Depth32FloatStencil8 => 4,
+        format => format.block_copy_size(),
+    };
+    VkBufferImageCopy {
+        buffer_offset: layout.offset,
+        // Both in texels; 0 means tightly packed.
+        buffer_row_length: layout.bytes_per_row.map_or(0, |b| b / block_size * block_w),
+        buffer_image_height: layout.rows_per_image.map_or(0, |r| r * block_h),
+        image_subresource,
+        image_offset,
+        image_extent: VkExtent3D {
+            width: size.width,
+            height: size.height,
+            depth,
+        },
+    }
+}
+
+fn copy_range(image: &VkImageInner, layers: &VkImageSubresourceLayers) -> VkImageSubresourceRange {
+    VkImageSubresourceRange {
+        aspect_mask: aspect_mask_of(image.format),
+        base_mip_level: layers.mip_level,
+        level_count: 1,
+        base_array_layer: layers.base_array_layer,
+        layer_count: layers.layer_count,
+    }
+}
+
+fn ranges_meet(a: &VkImageSubresourceRange, b: &VkImageSubresourceRange) -> bool {
+    a.base_array_layer < b.base_array_layer + b.layer_count
+        && b.base_array_layer < a.base_array_layer + a.layer_count
 }
 
 // ---------------------------------------------------------------------------
@@ -2379,11 +2611,15 @@ impl HalInstance {
         }
     }
 
-    pub(crate) fn request_adapter(
-        &self,
-        _options: &RequestAdapterOptions,
-    ) -> GpuResult<HalAdapter> {
+    pub(crate) fn request_adapter(&self, options: &RequestAdapterOptions) -> GpuResult<HalAdapter> {
         let mut adapters = self.enumerate_adapters();
+        // The sort is stable: the driver's order counts between equals.
+        adapters.sort_by_key(|a| match (options.power_preference, a.info.device_type) {
+            (_, DeviceType::Cpu) => 9,
+            (PowerPreference::HighPerformance, DeviceType::DiscreteGpu) => 0,
+            (PowerPreference::LowPower, DeviceType::IntegratedGpu) => 0,
+            _ => 1,
+        });
         if adapters.is_empty() {
             return Err(GpuError::NoAdapter(
                 "no Vulkan physical devices found".to_string(),
@@ -2506,17 +2742,13 @@ impl HalInstance {
                 None
             };
             Ok(HalSurface {
-                inst: inst.clone(),
-                surface,
-                destroy_surface,
-                dev: None,
-                swapchain: 0,
-                image_available: 0,
-                render_finished: Vec::new(),
+                surface: Arc::new(VkSurfaceInner {
+                    inst: inst.clone(),
+                    surface,
+                    destroy_surface,
+                }),
+                swapchain: None,
                 images: Vec::new(),
-                format: TextureFormat::Bgra8UnormSrgb,
-                width: 1,
-                height: 1,
             })
         }
     }
@@ -2568,14 +2800,14 @@ impl HalAdapter {
                 b"vkGetPhysicalDeviceFeatures\0".as_ptr(),
             );
             // Enable every core feature the device supports (WGSL needs e.g.
-            // vertexPipelineStoresAndAtomics for storage buffers in vertex shaders); only
-            // robustBufferAccess is left off because of its cost.
+            // vertexPipelineStoresAndAtomics for storage buffers in vertex shaders). One of them
+            // is robustBufferAccess: an index out of range in a shader must not reach the memory
+            // of other resources.
             let mut features = VkPhysicalDeviceFeatures { f: [0u32; 55] };
             if !feat_ptr.is_null() {
                 let get_features: extern "C" fn(VkPhysicalDevice, *mut VkPhysicalDeviceFeatures) =
                     transmute(feat_ptr);
                 get_features(self.phys, &mut features as *mut VkPhysicalDeviceFeatures);
-                features.f[0] = 0; // robustBufferAccess
             }
             if cd_ptr.is_null() || gdq_ptr.is_null() || gdpa_ptr.is_null() || mem_ptr.is_null() {
                 return Err(GpuError::DeviceError(
@@ -2702,6 +2934,7 @@ impl HalAdapter {
                 begin_cmd_buf: load_dev_fn(get_dev_proc, dev, b"vkBeginCommandBuffer\0"),
                 end_cmd_buf: load_dev_fn(get_dev_proc, dev, b"vkEndCommandBuffer\0"),
                 cmd_copy_buffer: load_dev_fn(get_dev_proc, dev, b"vkCmdCopyBuffer\0"),
+                cmd_fill_buffer: load_dev_fn(get_dev_proc, dev, b"vkCmdFillBuffer\0"),
                 create_pipeline_layout: load_dev_fn(get_dev_proc, dev, b"vkCreatePipelineLayout\0"),
                 destroy_pipeline_layout: load_dev_fn(
                     get_dev_proc,
@@ -2828,9 +3061,10 @@ impl HalAdapter {
                     queue,
                     cmd_pool,
                     mem_props,
-                    pending_acquire_sem: Mutex::new(None),
-                    pending_present_sem: Mutex::new(None),
-                    present_sem_signaled: Mutex::new(false),
+                    phys: self.phys,
+                    precise_queries: features.f[23] != 0,
+                    submit_lock: Mutex::new(()),
+                    pending_frames: Mutex::new(Vec::new()),
                     fns,
                 }),
             })
@@ -2909,9 +3143,22 @@ impl HalDevice {
         } else {
             VK_MEMORY_PROPERTY_DEVICE_LOCAL
         };
-        let mem_idx = self
+        let mut mem_idx = self
             .inner
-            .find_memory_type(reqs.memory_type_bits, mem_flags)?;
+            .find_memory_type(reqs.memory_type_bits, mem_flags);
+        if !host_visible {
+            // Any type will do if none is device-local.
+            mem_idx = mem_idx.or_else(|_| self.inner.find_memory_type(reqs.memory_type_bits, 0));
+        }
+        let mem_idx = match mem_idx {
+            Ok(i) => i,
+            Err(e) => {
+                if let Some(d) = self.inner.fns.destroy_buffer {
+                    d(self.inner.device, buffer, ptr::null());
+                }
+                return Err(e);
+            }
+        };
 
         let mai = VkMemoryAllocateInfo {
             s_type: VK_STYPE_MEMORY_ALLOCATE_INFO,
@@ -3009,16 +3256,20 @@ impl HalDevice {
             TextureDimension::D2 => (1u32, 1u32, desc.size.depth_or_array_layers),
             TextureDimension::D3 => (2u32, desc.size.depth_or_array_layers, 1u32),
         };
+        let cube = desc.dimension == TextureDimension::D2
+            && layers >= 6
+            && desc.size.width == desc.size.height
+            && desc.sample_count <= 1;
         let ici = VkImageCreateInfo {
             s_type: VK_STYPE_IMAGE_CREATE_INFO,
             p_next: ptr::null(),
             // MUTABLE_FORMAT so views may reinterpret the format (e.g. an sRGB view of a
             // UNORM texture), as TextureViewDescriptor::format allows.
-            flags: if desc.format.is_depth_stencil() {
+            flags: (if desc.format.is_depth_stencil() {
                 0
             } else {
                 0x8
-            },
+            }) | (if cube { 0x10 } else { 0 }), // CUBE_COMPATIBLE
             image_type: img_type,
             format: to_vk_format(desc.format),
             extent: VkExtent3D {
@@ -3063,9 +3314,20 @@ impl HalDevice {
             image,
             &mut reqs as *mut VkMemoryRequirements,
         );
+        // Any type will do if none is device-local.
         let mem_idx = self
             .inner
-            .find_memory_type(reqs.memory_type_bits, VK_MEMORY_PROPERTY_DEVICE_LOCAL)?;
+            .find_memory_type(reqs.memory_type_bits, VK_MEMORY_PROPERTY_DEVICE_LOCAL)
+            .or_else(|_| self.inner.find_memory_type(reqs.memory_type_bits, 0));
+        let mem_idx = match mem_idx {
+            Ok(i) => i,
+            Err(e) => {
+                if let Some(d) = self.inner.fns.destroy_image {
+                    d(self.inner.device, image, ptr::null());
+                }
+                return Err(e);
+            }
+        };
         let mai = VkMemoryAllocateInfo {
             s_type: VK_STYPE_MEMORY_ALLOCATE_INFO,
             p_next: ptr::null(),
@@ -3116,8 +3378,22 @@ impl HalDevice {
                 height: desc.size.height,
                 mip_level_count: desc.mip_level_count.max(1),
                 sample_count: desc.sample_count.max(1),
-                layout: Mutex::new(0),
-                sampled: desc.usage.contains(TextureUsages::TEXTURE_BINDING),
+                array_layers: layers.max(1),
+                is_3d: desc.dimension == TextureDimension::D3,
+                attachment: desc.usage.contains(TextureUsages::RENDER_ATTACHMENT),
+                home: if desc.usage.contains(TextureUsages::STORAGE_BINDING) {
+                    LAYOUT_GENERAL
+                } else if desc.usage.contains(TextureUsages::TEXTURE_BINDING) {
+                    5 // SHADER_READ_ONLY_OPTIMAL
+                } else if !desc.usage.contains(TextureUsages::RENDER_ATTACHMENT) {
+                    LAYOUT_GENERAL
+                } else if desc.format.is_depth_stencil() {
+                    3 // DEPTH_STENCIL_ATTACHMENT_OPTIMAL
+                } else {
+                    2 // COLOR_ATTACHMENT_OPTIMAL
+                },
+                ready: Mutex::new(false),
+                swapchain: None,
             }),
         })
     }
@@ -3211,7 +3487,7 @@ impl HalDevice {
             inner: Arc::new(VkQueryPoolInner {
                 dev: self.inner.clone(),
                 pool,
-                _count: desc.count,
+                written: Mutex::new(vec![false; desc.count as usize]),
             }),
         })
     }
@@ -3302,8 +3578,9 @@ impl HalDevice {
         pl: Option<&crate::PipelineLayout>,
         auto_bindings: &[crate::shader::ReflectedBinding],
         auto_stage_flags: u32,
-    ) -> GpuResult<(Vec<VkHandle>, VkHandle)> {
+    ) -> GpuResult<(Vec<VkHandle>, Vec<Vec<SetSlot>>, VkHandle)> {
         let mut set_layouts = Vec::new();
+        let mut set_slots: Vec<Vec<SetSlot>> = Vec::new();
         if let Some(create_dsl) = self.inner.fns.create_descriptor_set_layout {
             if let Some(pl) = pl {
                 for bgl in pl.layouts.iter() {
@@ -3349,6 +3626,16 @@ impl HalDevice {
                         ));
                     }
                     set_layouts.push(dsl);
+                    set_slots.push(
+                        bindings
+                            .iter()
+                            .map(|b| SetSlot {
+                                binding: b.binding,
+                                ty: b.descriptor_type,
+                                count: b.descriptor_count,
+                            })
+                            .collect(),
+                    );
                 }
             } else if !auto_bindings.is_empty() {
                 let mut max_group = 0u32;
@@ -3402,6 +3689,16 @@ impl HalDevice {
                         ));
                     }
                     set_layouts.push(dsl);
+                    set_slots.push(
+                        bindings
+                            .iter()
+                            .map(|b| SetSlot {
+                                binding: b.binding,
+                                ty: b.descriptor_type,
+                                count: b.descriptor_count,
+                            })
+                            .collect(),
+                    );
                 }
             }
         }
@@ -3441,7 +3738,7 @@ impl HalDevice {
             ),
             ));
         }
-        Ok((set_layouts, layout))
+        Ok((set_layouts, set_slots, layout))
     }
 
     pub(crate) fn create_render_pipeline(
@@ -3459,7 +3756,7 @@ impl HalDevice {
                 }
             }
         }
-        let (set_layouts, layout) =
+        let (set_layouts, set_slots, layout) =
             self.build_pipeline_layout(desc.layout, &auto_bindings, 0x0011)?; // VERTEX | FRAGMENT
 
         // Build a compatible VkRenderPass matching color targets + optional depth-stencil
@@ -3550,17 +3847,11 @@ impl HalDevice {
             );
         }
 
-        let Some(create_gp) = self.inner.fns.create_graphics_pipelines else {
-            return Ok(HalRenderPipeline {
-                inner: Some(Arc::new(VkPipelineInner {
-                    dev: self.inner.clone(),
-                    set_layouts,
-                    layout,
-                    compat_render_pass: compat_rp,
-                    pipeline: 0,
-                })),
-            });
-        };
+        let create_gp = self
+            .inner
+            .fns
+            .create_graphics_pipelines
+            .ok_or_else(|| missing("vkCreateGraphicsPipelines"))?;
 
         let vs_cname = CString::new(desc.vertex.entry_point)
             .unwrap_or_else(|_| CString::new("vs_main").unwrap());
@@ -3823,13 +4114,14 @@ impl HalDevice {
         }
 
         Ok(HalRenderPipeline {
-            inner: Some(Arc::new(VkPipelineInner {
+            inner: Arc::new(VkPipelineInner {
                 dev: self.inner.clone(),
                 set_layouts,
+                set_slots,
                 layout,
                 compat_render_pass: compat_rp,
                 pipeline,
-            })),
+            }),
         })
     }
 
@@ -3837,9 +4129,11 @@ impl HalDevice {
         &self,
         desc: &ComputePipelineDescriptor,
     ) -> GpuResult<HalComputePipeline> {
-        let Some(create_cp) = self.inner.fns.create_compute_pipelines else {
-            return Ok(HalComputePipeline { inner: None });
-        };
+        let create_cp = self
+            .inner
+            .fns
+            .create_compute_pipelines
+            .ok_or_else(|| missing("vkCreateComputePipelines"))?;
         let auto_bindings = if desc.layout.is_none() {
             vk_shader(&desc.module.inner)
                 .map(|s| s.inner.bindings.clone())
@@ -3847,7 +4141,7 @@ impl HalDevice {
         } else {
             Vec::new()
         };
-        let (set_layouts, layout) =
+        let (set_layouts, set_slots, layout) =
             self.build_pipeline_layout(desc.layout, &auto_bindings, 0x0020)?; // COMPUTE
         let cname =
             CString::new(desc.entry_point).unwrap_or_else(|_| CString::new("main").unwrap());
@@ -3900,25 +4194,30 @@ impl HalDevice {
             ));
         }
         Ok(HalComputePipeline {
-            inner: Some(Arc::new(VkPipelineInner {
+            inner: Arc::new(VkPipelineInner {
                 dev: self.inner.clone(),
                 set_layouts,
+                set_slots,
                 layout,
                 compat_render_pass: 0,
                 pipeline,
-            })),
+            }),
         })
     }
 
-    /// Global execution + memory barrier: makes writes of `src_stage`/`src_access`
-    /// visible to `dst_stage`/`dst_access` (buffers and already-transitioned images).
-    fn memory_barrier(
+    /// Execution and memory barrier: everything that `src_stage` wrote is visible to every
+    /// later command (buffers and images that keep their layout).
+    fn memory_barrier(&self, cb: VkCommandBuffer, src_stage: u32) {
+        self.barrier(cb, src_stage, STAGE_ALL_COMMANDS, ACCESS_ANY, None);
+    }
+
+    fn barrier(
         &self,
         cb: VkCommandBuffer,
         src_stage: u32,
-        src_access: u32,
         dst_stage: u32,
         dst_access: u32,
+        image: Option<&VkImageMemoryBarrier>,
     ) {
         let Some(barrier) = self.inner.fns.cmd_pipeline_barrier else {
             return;
@@ -3926,7 +4225,7 @@ impl HalDevice {
         let mb = VkMemoryBarrier {
             s_type: VK_STYPE_MEMORY_BARRIER,
             p_next: ptr::null(),
-            src_access_mask: src_access,
+            src_access_mask: ACCESS_MEMORY_WRITE,
             dst_access_mask: dst_access,
         };
         barrier(
@@ -3934,58 +4233,154 @@ impl HalDevice {
             src_stage,
             dst_stage,
             0,
-            1,
+            if image.is_some() { 0 } else { 1 },
             &mb as *const VkMemoryBarrier as *const u8,
             0,
             ptr::null(),
-            0,
-            ptr::null(),
+            if image.is_some() { 1 } else { 0 },
+            image.map_or(ptr::null(), |i| i as *const VkImageMemoryBarrier),
         );
     }
 
-    fn bind_vk_descriptor_set(
+    /// Moves a part of an image from one layout to another. `old` 0 (UNDEFINED) drops the
+    /// contents.
+    fn image_barrier(
         &self,
         cb: VkCommandBuffer,
-        bind_point: u32,
-        pipe: &VkPipelineInner,
-        group: u32,
-        entries: &[BoundEntry],
-        dynamic_offsets: &[u32],
-        temp_pools: &mut Vec<VkHandle>,
+        image: &VkImageInner,
+        range: VkImageSubresourceRange,
+        old: u32,
+        new: u32,
     ) {
-        let Some(&set_layout) = pipe.set_layouts.get(group as usize) else {
-            return;
+        let imb = VkImageMemoryBarrier {
+            s_type: VK_STYPE_IMAGE_MEMORY_BARRIER,
+            p_next: ptr::null(),
+            src_access_mask: if old == 0 { 0 } else { ACCESS_MEMORY_WRITE },
+            dst_access_mask: ACCESS_ANY,
+            old_layout: old,
+            new_layout: new,
+            src_queue_family_index: !0u32,
+            dst_queue_family_index: !0u32,
+            image: image.image,
+            subresource_range: range,
         };
-        let (Some(create_dp), Some(alloc_ds), Some(update_ds), Some(bind_ds)) = (
+        self.barrier(
+            cb,
+            STAGE_ALL_COMMANDS,
+            STAGE_ALL_COMMANDS,
+            ACCESS_ANY,
+            Some(&imb),
+        );
+    }
+
+    /// Brings a new image (or a swapchain image that was just acquired) into its home layout.
+    fn make_ready(&self, ctx: &mut SubmitContext, image: &Arc<VkImageInner>) {
+        let mut ready = image.ready.lock().unwrap();
+        if *ready {
+            return;
+        }
+        *ready = true;
+        let whole = VkImageSubresourceRange {
+            aspect_mask: aspect_mask_of(image.format),
+            base_mip_level: 0,
+            level_count: image.mip_level_count,
+            base_array_layer: 0,
+            layer_count: image.array_layers,
+        };
+        self.image_barrier(ctx.cb, image, whole, 0, image.home);
+        ctx.made_ready.push(image.clone());
+    }
+
+    /// Makes the images of a bind group ready. Must run outside of a render pass.
+    fn make_group_ready(&self, ctx: &mut SubmitContext, entries: &[BoundEntry]) {
+        for e in entries.iter() {
+            let views = match &e.resource {
+                BoundResource::TextureView(v) => std::slice::from_ref(v),
+                BoundResource::TextureViewArray(views) => &views[..],
+                _ => continue,
+            };
+            for v in views.iter() {
+                if let Some(vi) = vk_view(v).and_then(|v| v.inner.as_ref()) {
+                    self.make_ready(ctx, &vi.image);
+                }
+            }
+        }
+    }
+
+    /// Binds the groups that changed, or all of them after a change of the pipeline.
+    fn flush_bind_groups(&self, ctx: &mut SubmitContext, state: &mut BindState) -> GpuResult<()> {
+        let Some(pipe) = state.pipe.clone() else {
+            return Ok(());
+        };
+        let Some(bind_ds) = self.inner.fns.cmd_bind_descriptor_sets else {
+            return Err(missing("vkCmdBindDescriptorSets"));
+        };
+        for (group, slot) in state.groups.iter_mut().enumerate() {
+            if !slot.dirty || group >= pipe.set_layouts.len() {
+                continue;
+            }
+            let Some((entries, offsets)) = slot.group else {
+                continue;
+            };
+            let set = self.descriptor_set(ctx, &pipe, group, entries, offsets)?;
+            bind_ds(
+                ctx.cb,
+                state.bind_point,
+                pipe.layout,
+                group as u32,
+                1,
+                &set as *const VkHandle,
+                0,
+                ptr::null(),
+            );
+            slot.dirty = false;
+        }
+        Ok(())
+    }
+
+    /// The descriptor set for a bind group, made once in each submit.
+    fn descriptor_set(
+        &self,
+        ctx: &mut SubmitContext,
+        pipe: &VkPipelineInner,
+        group: usize,
+        entries: &Arc<Vec<BoundEntry>>,
+        dynamic_offsets: &[u32],
+    ) -> GpuResult<VkHandle> {
+        let set_layout = pipe.set_layouts[group];
+        let key = (
+            Arc::as_ptr(entries) as usize,
+            set_layout,
+            dynamic_offsets.to_vec(),
+        );
+        if let Some(&set) = ctx.sets.get(&key) {
+            return Ok(set);
+        }
+        let (Some(create_dp), Some(alloc_ds), Some(update_ds)) = (
             self.inner.fns.create_descriptor_pool,
             self.inner.fns.allocate_descriptor_sets,
             self.inner.fns.update_descriptor_sets,
-            self.inner.fns.cmd_bind_descriptor_sets,
         ) else {
-            return;
+            return Err(missing("vkAllocateDescriptorSets"));
         };
-        let pool_sizes: [VkDescriptorPoolSize; 5] = [
-            VkDescriptorPoolSize {
-                ty: 0, // SAMPLER
-                descriptor_count: 16,
-            },
-            VkDescriptorPoolSize {
-                ty: 2, // SAMPLED_IMAGE
-                descriptor_count: 16,
-            },
-            VkDescriptorPoolSize {
-                ty: 3, // STORAGE_IMAGE
-                descriptor_count: 16,
-            },
-            VkDescriptorPoolSize {
-                ty: 6, // UNIFORM_BUFFER
-                descriptor_count: 16,
-            },
-            VkDescriptorPoolSize {
-                ty: 7, // STORAGE_BUFFER
-                descriptor_count: 16,
-            },
-        ];
+        let slots = &pipe.set_slots[group];
+        let mut pool_sizes: Vec<VkDescriptorPoolSize> = Vec::new();
+        for slot in slots.iter() {
+            match pool_sizes.iter_mut().find(|p| p.ty == slot.ty) {
+                Some(p) => p.descriptor_count += slot.count,
+                None => pool_sizes.push(VkDescriptorPoolSize {
+                    ty: slot.ty,
+                    descriptor_count: slot.count,
+                }),
+            }
+        }
+        if pool_sizes.is_empty() {
+            // A pool needs at least one size, also for an empty set.
+            pool_sizes.push(VkDescriptorPoolSize {
+                ty: 0,
+                descriptor_count: 1,
+            });
+        }
         let dpci = VkDescriptorPoolCreateInfo {
             s_type: VK_STYPE_DESCRIPTOR_POOL_CREATE_INFO,
             p_next: ptr::null(),
@@ -3995,17 +4390,16 @@ impl HalDevice {
             p_pool_sizes: pool_sizes.as_ptr(),
         };
         let mut pool: VkHandle = 0;
-        if create_dp(
+        let r = create_dp(
             self.inner.device,
             &dpci as *const VkDescriptorPoolCreateInfo,
             ptr::null(),
             &mut pool as *mut VkHandle,
-        ) != VK_SUCCESS
-            || pool == 0
-        {
-            return;
+        );
+        if r != VK_SUCCESS || pool == 0 {
+            return Err(failed("vkCreateDescriptorPool", r));
         }
-        temp_pools.push(pool);
+        ctx.desc_pools.push(pool);
 
         let dsai = VkDescriptorSetAllocateInfo {
             s_type: VK_STYPE_DESCRIPTOR_SET_ALLOCATE_INFO,
@@ -4015,123 +4409,98 @@ impl HalDevice {
             p_set_layouts: &set_layout as *const VkHandle,
         };
         let mut dset: VkHandle = 0;
-        if alloc_ds(
+        let r = alloc_ds(
             self.inner.device,
             &dsai as *const VkDescriptorSetAllocateInfo,
             &mut dset as *mut VkHandle,
-        ) != VK_SUCCESS
-            || dset == 0
-        {
-            return;
+        );
+        if r != VK_SUCCESS || dset == 0 {
+            return Err(failed("vkAllocateDescriptorSets", r));
         }
 
         let mut buf_infos: Vec<VkDescriptorBufferInfo> = Vec::with_capacity(entries.len());
         let mut img_infos: Vec<VkDescriptorImageInfo> = Vec::with_capacity(entries.len());
-        let mut write_tags: Vec<(u32, u32, bool, usize, u32)> = Vec::with_capacity(entries.len());
-        let mut dyn_idx = 0usize;
+        // (slot, is a buffer, index of the first info, number of infos)
+        let mut tags: Vec<(&SetSlot, bool, usize, usize)> = Vec::with_capacity(entries.len());
+        let mut offsets = dynamic_offsets.iter();
 
         for e in entries.iter() {
-            let dtype = to_vk_descriptor_type(e.ty);
+            let extra = match e.resource {
+                BoundResource::Buffer { .. } => offsets.next().map_or(0, |&o| o as u64),
+                _ => 0,
+            };
+            // The pipeline may have been made from the shader, which can use fewer bindings.
+            let Some(slot) = slots.iter().find(|s| s.binding == e.binding) else {
+                continue;
+            };
+            let first_buf = buf_infos.len();
+            let first_img = img_infos.len();
             match &e.resource {
                 BoundResource::Buffer {
                     buffer,
                     offset,
                     size,
                 } => {
-                    let extra = if dyn_idx < dynamic_offsets.len() {
-                        let v = dynamic_offsets[dyn_idx] as u64;
-                        dyn_idx += 1;
-                        v
-                    } else {
-                        0
-                    };
-                    let Some(vb) = vk_buf(buffer) else {
-                        continue;
-                    };
-                    let idx = buf_infos.len();
+                    let vb = vk_buf(buffer).ok_or_else(mixed_backends)?;
                     buf_infos.push(VkDescriptorBufferInfo {
                         buffer: vb.inner.buffer,
                         offset: *offset + extra,
                         range: size.unwrap_or(!0u64), // VK_WHOLE_SIZE
                     });
-                    write_tags.push((e.binding, dtype, true, idx, 1));
                 }
-                BoundResource::TextureView(tv) => {
-                    if let Some(vtv) = vk_view(tv) {
-                        if let Some(ref vi) = vtv.inner {
-                            let idx = img_infos.len();
-                            let layout = if dtype == 3 { 1 } else { 5 }; // GENERAL vs SHADER_READ_ONLY_OPTIMAL
-                            img_infos.push(VkDescriptorImageInfo {
-                                sampler: 0,
-                                image_view: vi.view,
-                                image_layout: layout,
-                            });
-                            write_tags.push((e.binding, dtype, false, idx, 1));
-                        }
+                BoundResource::BufferArray(bufs) => {
+                    for b in bufs.iter() {
+                        let vb = vk_buf(b).ok_or_else(mixed_backends)?;
+                        buf_infos.push(VkDescriptorBufferInfo {
+                            buffer: vb.inner.buffer,
+                            offset: 0,
+                            range: !0u64,
+                        });
+                    }
+                }
+                BoundResource::TextureView(tv) => img_infos.push(image_info(tv)?),
+                BoundResource::TextureViewArray(views) => {
+                    for tv in views.iter() {
+                        img_infos.push(image_info(tv)?);
                     }
                 }
                 BoundResource::Sampler(s) => {
-                    let Some(vs) = vk_sampler(s) else {
-                        continue;
-                    };
-                    let idx = img_infos.len();
+                    let vs = vk_sampler(s).ok_or_else(mixed_backends)?;
                     img_infos.push(VkDescriptorImageInfo {
                         sampler: vs.inner.sampler,
                         image_view: 0,
                         image_layout: 0,
                     });
-                    write_tags.push((e.binding, dtype, false, idx, 1));
                 }
-                BoundResource::TextureViewArray(views) => {
-                    let start = img_infos.len();
-                    let mut cnt = 0u32;
-                    for tv in views.iter() {
-                        if let Some(vtv) = vk_view(tv) {
-                            if let Some(ref vi) = vtv.inner {
-                                img_infos.push(VkDescriptorImageInfo {
-                                    sampler: 0,
-                                    image_view: vi.view,
-                                    image_layout: 5,
-                                });
-                                cnt += 1;
-                            }
-                        }
-                    }
-                    if cnt > 0 {
-                        write_tags.push((e.binding, dtype, false, start, cnt));
-                    }
+                BoundResource::AccelerationStructure(_) => {
+                    return Err(GpuError::Unsupported(
+                        "acceleration structures on Vulkan".to_string(),
+                    ));
                 }
-                BoundResource::BufferArray(bufs) => {
-                    let start = buf_infos.len();
-                    let mut cnt = 0u32;
-                    for b in bufs.iter() {
-                        if let Some(vb) = vk_buf(b) {
-                            buf_infos.push(VkDescriptorBufferInfo {
-                                buffer: vb.inner.buffer,
-                                offset: 0,
-                                range: !0u64,
-                            });
-                            cnt += 1;
-                        }
-                    }
-                    if cnt > 0 {
-                        write_tags.push((e.binding, dtype, true, start, cnt));
-                    }
-                }
-                BoundResource::AccelerationStructure(_) => {}
+            }
+            // The unused end of an array repeats its last element: every descriptor that the
+            // shader could reach must be valid.
+            let count = slot.count as usize;
+            if let Some(last) = buf_infos[first_buf..].last().copied() {
+                buf_infos.resize(first_buf + count, last);
+                tags.push((slot, true, first_buf, count));
+            }
+            if let Some(last) = img_infos[first_img..].last().copied() {
+                img_infos.resize(first_img + count, last);
+                tags.push((slot, false, first_img, count));
             }
         }
 
-        let mut writes: Vec<VkWriteDescriptorSet> = Vec::with_capacity(write_tags.len());
-        for &(binding, dtype, is_buf, idx, count) in write_tags.iter() {
+        let mut writes: Vec<VkWriteDescriptorSet> = Vec::with_capacity(tags.len());
+        for &(slot, is_buf, idx, count) in tags.iter() {
             writes.push(VkWriteDescriptorSet {
                 s_type: VK_STYPE_WRITE_DESCRIPTOR_SET,
                 p_next: ptr::null(),
                 dst_set: dset,
-                dst_binding: binding,
+                dst_binding: slot.binding,
                 dst_array_element: 0,
-                descriptor_count: count,
-                descriptor_type: dtype,
+                descriptor_count: count as u32,
+                descriptor_type: slot.ty,
                 p_image_info: if is_buf {
                     ptr::null()
                 } else {
@@ -4154,16 +4523,8 @@ impl HalDevice {
                 ptr::null(),
             );
         }
-        bind_ds(
-            cb,
-            bind_point,
-            pipe.layout,
-            group,
-            1,
-            &dset as *const VkHandle,
-            0,
-            ptr::null(),
-        );
+        ctx.sets.insert(key, dset);
+        Ok(dset)
     }
 
     pub(crate) fn write_buffer(
@@ -4276,9 +4637,6 @@ impl HalDevice {
     }
 
     pub(crate) fn submit(&self, command_buffers: &[Vec<RecordedCommand>]) -> GpuResult<()> {
-        if self.inner.cmd_pool == 0 {
-            return Ok(());
-        }
         let (
             Some(alloc_cb),
             Some(free_cb),
@@ -4294,8 +4652,10 @@ impl HalDevice {
             self.inner.fns.queue_submit,
             self.inner.fns.queue_wait_idle,
         ) else {
-            return Ok(());
+            return Err(missing("vkQueueSubmit"));
         };
+        // One submit at a time: the command pool and the queue need outside synchronization.
+        let _guard = self.inner.submit_lock.lock().unwrap();
 
         let ai = VkCommandBufferAllocateInfo {
             s_type: VK_STYPE_COMMAND_BUFFER_ALLOCATE_INFO,
@@ -4311,12 +4671,7 @@ impl HalDevice {
             &mut cb as *mut VkCommandBuffer,
         );
         if r != VK_SUCCESS || cb.is_null() {
-            return Err(GpuError::DeviceError(
-                format!(
-                "vkAllocateCommandBuffers failed with VkResult {}",
-                r
-            ),
-            ));
+            return Err(failed("vkAllocateCommandBuffers", r));
         }
 
         let bi = VkCommandBufferBeginInfo {
@@ -4325,1104 +4680,84 @@ impl HalDevice {
             flags: 0x0001, // ONE_TIME_SUBMIT_BIT
             p_inheritance_info: ptr::null(),
         };
-        let _ = begin_cb(cb, &bi as *const VkCommandBufferBeginInfo);
+        let mut ctx = SubmitContext {
+            cb,
+            render_passes: Vec::new(),
+            framebuffers: Vec::new(),
+            desc_pools: Vec::new(),
+            made_ready: Vec::new(),
+            sets: HashMap::new(),
+        };
+        // Swapchain images acquired since the last submit: wait until they are free, and
+        // signal that they are drawn.
+        let frames: Vec<PendingFrame> =
+            std::mem::take(&mut *self.inner.pending_frames.lock().unwrap());
 
-        let mut temp_render_passes: Vec<VkHandle> = Vec::new();
-        let mut temp_framebuffers: Vec<VkHandle> = Vec::new();
-        let mut temp_desc_pools: Vec<VkHandle> = Vec::new();
-
-        for batch in command_buffers.iter() {
-            for cmd in batch.iter() {
-                match cmd {
-                    RecordedCommand::CopyBufferToBuffer {
-                        src,
-                        src_offset,
-                        dst,
-                        dst_offset,
-                        size,
-                    } => {
-                        if let (Some(copy_buf), Some(s), Some(d)) =
-                            (self.inner.fns.cmd_copy_buffer, vk_buf(src), vk_buf(dst))
-                        {
-                            let region = VkBufferCopy {
-                                src_offset: *src_offset,
-                                dst_offset: *dst_offset,
-                                size: *size,
-                            };
-                            copy_buf(
-                                cb,
-                                s.inner.buffer,
-                                d.inner.buffer,
-                                1,
-                                &region as *const VkBufferCopy,
-                            );
-                            self.memory_barrier(
-                                cb,
-                                STAGE_TRANSFER,
-                                ACCESS_TRANSFER_WRITE,
-                                STAGES_ALL_READERS,
-                                ACCESS_ALL_READS,
-                            );
-                        }
-                    }
-                    RecordedCommand::CopyBufferToTexture {
-                        src,
-                        src_layout,
-                        dst,
-                        dst_mip,
-                        dst_origin,
-                        size,
-                    } => {
-                        let (Some(s), Some(d)) = (vk_buf(src), vk_tex(dst)) else {
-                            continue;
-                        };
-                        let prev_layout = *d.inner.layout.lock().unwrap();
-                        if let Some(barrier) = self.inner.fns.cmd_pipeline_barrier {
-                            let src_access = if prev_layout == 5 { 0x0020 } else { 0 };
-                            let src_stage = if prev_layout == 5 { 0x0080 } else { 0x0001 };
-                            let imb = VkImageMemoryBarrier {
-                                s_type: VK_STYPE_IMAGE_MEMORY_BARRIER,
-                                p_next: ptr::null(),
-                                src_access_mask: src_access,
-                                dst_access_mask: 0x1000, // TRANSFER_WRITE
-                                old_layout: prev_layout,
-                                new_layout: 7, // TRANSFER_DST_OPTIMAL
-                                src_queue_family_index: !0u32,
-                                dst_queue_family_index: !0u32,
-                                image: d.inner.image,
-                                subresource_range: VkImageSubresourceRange {
-                                    aspect_mask: 1,
-                                    base_mip_level: *dst_mip,
-                                    level_count: 1,
-                                    base_array_layer: dst_origin.z,
-                                    layer_count: size.depth_or_array_layers,
-                                },
-                            };
-                            barrier(
-                                cb,
-                                src_stage,
-                                0x1000,
-                                0,
-                                0,
-                                ptr::null(),
-                                0,
-                                ptr::null(),
-                                1,
-                                &imb as *const VkImageMemoryBarrier,
-                            );
-                        }
-                        if let Some(copy_bi) = self.inner.fns.cmd_copy_buf_to_img {
-                            let region = VkBufferImageCopy {
-                                buffer_offset: src_layout.offset,
-                                buffer_row_length: 0,
-                                buffer_image_height: 0,
-                                image_subresource: VkImageSubresourceLayers {
-                                    aspect_mask: 1,
-                                    mip_level: *dst_mip,
-                                    base_array_layer: dst_origin.z,
-                                    layer_count: size.depth_or_array_layers,
-                                },
-                                image_offset: VkOffset3D {
-                                    x: dst_origin.x as i32,
-                                    y: dst_origin.y as i32,
-                                    z: 0,
-                                },
-                                image_extent: VkExtent3D {
-                                    width: size.width,
-                                    height: size.height,
-                                    depth: 1,
-                                },
-                            };
-                            copy_bi(
-                                cb,
-                                s.inner.buffer,
-                                d.inner.image,
-                                7, // TRANSFER_DST_OPTIMAL
-                                1,
-                                &region as *const VkBufferImageCopy,
-                            );
-                        }
-                        if let Some(barrier) = self.inner.fns.cmd_pipeline_barrier {
-                            let imb = VkImageMemoryBarrier {
-                                s_type: VK_STYPE_IMAGE_MEMORY_BARRIER,
-                                p_next: ptr::null(),
-                                src_access_mask: 0x1000, // TRANSFER_WRITE
-                                dst_access_mask: 0x0020, // SHADER_READ
-                                old_layout: 7,           // TRANSFER_DST_OPTIMAL
-                                new_layout: 5,           // SHADER_READ_ONLY_OPTIMAL
-                                src_queue_family_index: !0u32,
-                                dst_queue_family_index: !0u32,
-                                image: d.inner.image,
-                                subresource_range: VkImageSubresourceRange {
-                                    aspect_mask: 1,
-                                    base_mip_level: *dst_mip,
-                                    level_count: 1,
-                                    base_array_layer: dst_origin.z,
-                                    layer_count: size.depth_or_array_layers,
-                                },
-                            };
-                            barrier(
-                                cb,
-                                0x1000, // TRANSFER_BIT
-                                0x0080, // FRAGMENT_SHADER_BIT
-                                0,
-                                0,
-                                ptr::null(),
-                                0,
-                                ptr::null(),
-                                1,
-                                &imb as *const VkImageMemoryBarrier,
-                            );
-                            *d.inner.layout.lock().unwrap() = 5;
-                        }
-                    }
-                    RecordedCommand::CopyTextureToBuffer {
-                        src,
-                        src_mip,
-                        src_origin,
-                        dst,
-                        dst_layout,
-                        size,
-                    } => {
-                        let (Some(s), Some(d)) = (vk_tex(src), vk_buf(dst)) else {
-                            continue;
-                        };
-                        let prev_layout = *s.inner.layout.lock().unwrap();
-                        if let Some(barrier) = self.inner.fns.cmd_pipeline_barrier {
-                            // Source stage/access depend on where the image comes from:
-                            // SHADER_READ_ONLY (sampled after a pass) vs a bare attachment.
-                            let (src_access, src_stage) = if prev_layout == 5 {
-                                (0x0020u32, 0x0080u32 | 0x0800u32) // SHADER_READ; FRAGMENT | COMPUTE
-                            } else {
-                                (0x0100u32, 0x0400u32) // COLOR_ATTACHMENT_WRITE; COLOR_ATTACHMENT_OUTPUT
-                            };
-                            let imb = VkImageMemoryBarrier {
-                                s_type: VK_STYPE_IMAGE_MEMORY_BARRIER,
-                                p_next: ptr::null(),
-                                src_access_mask: src_access,
-                                dst_access_mask: 0x0800, // TRANSFER_READ
-                                old_layout: prev_layout,
-                                new_layout: 6, // TRANSFER_SRC_OPTIMAL
-                                src_queue_family_index: !0u32,
-                                dst_queue_family_index: !0u32,
-                                image: s.inner.image,
-                                subresource_range: VkImageSubresourceRange {
-                                    aspect_mask: 1,
-                                    base_mip_level: *src_mip,
-                                    level_count: 1,
-                                    base_array_layer: src_origin.z,
-                                    layer_count: size.depth_or_array_layers,
-                                },
-                            };
-                            barrier(
-                                cb,
-                                src_stage,
-                                0x1000,
-                                0,
-                                0,
-                                ptr::null(),
-                                0,
-                                ptr::null(),
-                                1,
-                                &imb as *const VkImageMemoryBarrier,
-                            );
-                        }
-                        if let Some(copy_ib) = self.inner.fns.cmd_copy_img_to_buf {
-                            let region = VkBufferImageCopy {
-                                buffer_offset: dst_layout.offset,
-                                buffer_row_length: 0,
-                                buffer_image_height: 0,
-                                image_subresource: VkImageSubresourceLayers {
-                                    aspect_mask: 1,
-                                    mip_level: *src_mip,
-                                    base_array_layer: src_origin.z,
-                                    layer_count: size.depth_or_array_layers,
-                                },
-                                image_offset: VkOffset3D {
-                                    x: src_origin.x as i32,
-                                    y: src_origin.y as i32,
-                                    z: 0,
-                                },
-                                image_extent: VkExtent3D {
-                                    width: size.width,
-                                    height: size.height,
-                                    depth: 1,
-                                },
-                            };
-                            copy_ib(
-                                cb,
-                                s.inner.image,
-                                6, // TRANSFER_SRC_OPTIMAL
-                                d.inner.buffer,
-                                1,
-                                &region as *const VkBufferImageCopy,
-                            );
-                            // Sampled images go back to SHADER_READ_ONLY so later descriptors
-                            // (which assume that layout) stay valid; others remain TRANSFER_SRC.
-                            if prev_layout == 5 {
-                                if let Some(barrier) = self.inner.fns.cmd_pipeline_barrier {
-                                    let back = VkImageMemoryBarrier {
-                                        s_type: VK_STYPE_IMAGE_MEMORY_BARRIER,
-                                        p_next: ptr::null(),
-                                        src_access_mask: 0x0800, // TRANSFER_READ
-                                        dst_access_mask: 0x0020, // SHADER_READ
-                                        old_layout: 6,
-                                        new_layout: 5,
-                                        src_queue_family_index: !0u32,
-                                        dst_queue_family_index: !0u32,
-                                        image: s.inner.image,
-                                        subresource_range: VkImageSubresourceRange {
-                                            aspect_mask: 1,
-                                            base_mip_level: *src_mip,
-                                            level_count: 1,
-                                            base_array_layer: src_origin.z,
-                                            layer_count: size.depth_or_array_layers,
-                                        },
-                                    };
-                                    barrier(
-                                        cb,
-                                        0x1000,
-                                        0x0080 | 0x0800,
-                                        0,
-                                        0,
-                                        ptr::null(),
-                                        0,
-                                        ptr::null(),
-                                        1,
-                                        &back as *const VkImageMemoryBarrier,
-                                    );
-                                }
-                            } else {
-                                *s.inner.layout.lock().unwrap() = 6;
-                            }
-                        }
-                    }
-                    RecordedCommand::ComputePass { commands } => {
-                        let mut cur_pipe: Option<Arc<VkPipelineInner>> = None;
-                        // Bind groups set before the first pipeline are applied once it is known.
-                        let mut pending_bgs: Vec<(u32, &Vec<BoundEntry>, &Vec<u32>)> = Vec::new();
-                        for c in commands.iter() {
-                            match c {
-                                ComputeCmd::SetPipeline(pipe) => {
-                                    if let (Some(bind), Some(vp)) =
-                                        (self.inner.fns.cmd_bind_pipeline, vk_cpipe(pipe))
-                                    {
-                                        if let Some(ref inner) = vp.inner {
-                                            if inner.pipeline != 0 {
-                                                bind(cb, 1, inner.pipeline); // COMPUTE
-                                            }
-                                            cur_pipe = Some(inner.clone());
-                                            let p = inner.clone();
-                                            for &(g, e, d) in pending_bgs.iter() {
-                                                self.bind_vk_descriptor_set(
-                                                    cb,
-                                                    1, // COMPUTE
-                                                    &p,
-                                                    g,
-                                                    e,
-                                                    d,
-                                                    &mut temp_desc_pools,
-                                                );
-                                            }
-                                            pending_bgs.clear();
-                                        }
-                                    }
-                                }
-                                ComputeCmd::SetBindGroup {
-                                    group,
-                                    entries,
-                                    dynamic_offsets,
-                                } => {
-                                    if let Some(ref p) = cur_pipe {
-                                        self.bind_vk_descriptor_set(
-                                            cb,
-                                            1, // COMPUTE
-                                            p,
-                                            *group,
-                                            entries,
-                                            dynamic_offsets,
-                                            &mut temp_desc_pools,
-                                        );
-                                    } else {
-                                        match pending_bgs.iter().position(|b| b.0 == *group) {
-                                            Some(i) => {
-                                                pending_bgs[i] = (*group, entries, dynamic_offsets)
-                                            }
-                                            None => {
-                                                pending_bgs.push((*group, entries, dynamic_offsets))
-                                            }
-                                        }
-                                    }
-                                }
-                                ComputeCmd::DispatchWorkgroups { x, y, z } => {
-                                    if let Some(disp) = self.inner.fns.cmd_dispatch {
-                                        disp(cb, *x, *y, *z);
-                                    }
-                                }
-                                ComputeCmd::DispatchWorkgroupsIndirect {
-                                    indirect_buffer,
-                                    indirect_offset,
-                                } => {
-                                    if let (Some(di), Some(ib)) = (
-                                        self.inner.fns.cmd_dispatch_indirect,
-                                        vk_buf(indirect_buffer),
-                                    ) {
-                                        di(cb, ib.inner.buffer, *indirect_offset);
-                                    }
-                                }
-                            }
-                        }
-                        self.memory_barrier(
-                            cb,
-                            STAGE_COMPUTE_SHADER,
-                            ACCESS_SHADER_WRITE,
-                            STAGES_ALL_READERS,
-                            ACCESS_ALL_READS,
-                        );
-                    }
-                    RecordedCommand::RenderPass {
-                        color_attachments,
-                        depth_stencil_attachment,
-                        commands,
-                    } => {
-                        if let (Some(create_rp), Some(create_fb), Some(begin_rp), Some(end_rp)) = (
-                            self.inner.fns.create_render_pass,
-                            self.inner.fns.create_framebuffer,
-                            self.inner.fns.cmd_begin_render_pass,
-                            self.inner.fns.cmd_end_render_pass,
-                        ) {
-                            let primary_view = color_attachments
-                                .first()
-                                .and_then(|a| vk_view(&a.view).and_then(|v| v.inner.as_ref()))
-                                .or_else(|| {
-                                    depth_stencil_attachment.as_ref().and_then(|ds| {
-                                        vk_view(&ds.view).and_then(|v| v.inner.as_ref())
-                                    })
-                                });
-                            if let Some(view_inner) = primary_view {
-                                {
-                                    let mut att_descs: Vec<VkAttachmentDescription> = Vec::new();
-                                    let mut color_refs: Vec<VkAttachmentReference> = Vec::new();
-                                    let mut resolve_refs: Vec<VkAttachmentReference> = Vec::new();
-                                    let mut has_resolve = false;
-                                    let mut fb_views: Vec<VkHandle> = Vec::new();
-                                    let mut clears: Vec<VkClearColorValue> = Vec::new();
-                                    // Layouts the attachments end up in, recorded on the images
-                                    // after the pass so later descriptors / loads see them.
-                                    let mut post_layouts: Vec<(Arc<VkImageInner>, u32)> =
-                                        Vec::new();
-
-                                    for ca in color_attachments.iter() {
-                                        let Some(vk_v) = vk_view(&ca.view) else {
-                                            continue;
-                                        };
-                                        let Some(ref vi) = vk_v.inner else {
-                                            continue;
-                                        };
-                                        let c_idx = att_descs.len() as u32;
-                                        let load_op = match ca.load_op {
-                                            LoadOp::Clear(_) => 1u32,
-                                            LoadOp::Load => 0u32,
-                                        };
-                                        // Non-swapchain targets finish in SHADER_READ_ONLY so
-                                        // they can be sampled next (shadow maps, post passes).
-                                        let sampled =
-                                            vi._image.as_ref().map_or(false, |im| im.sampled);
-                                        let final_layout = if vi.is_swapchain {
-                                            1000001002u32 // VK_IMAGE_LAYOUT_PRESENT_SRC_KHR
-                                        } else if sampled {
-                                            5u32 // SHADER_READ_ONLY_OPTIMAL
-                                        } else {
-                                            2u32 // COLOR_ATTACHMENT_OPTIMAL
-                                        };
-                                        let tracked = vi
-                                            ._image
-                                            .as_ref()
-                                            .map_or(0, |im| *im.layout.lock().unwrap());
-                                        let initial_layout = if load_op == 0 { tracked } else { 0 };
-                                        if let Some(ref im) = vi._image {
-                                            post_layouts.push((im.clone(), final_layout));
-                                        }
-                                        att_descs.push(VkAttachmentDescription {
-                                            flags: 0,
-                                            format: to_vk_format(vi.format),
-                                            samples: vi.sample_count.max(1),
-                                            load_op,
-                                            store_op: match ca.store_op {
-                                                StoreOp::Store => 0,
-                                                StoreOp::Discard => 1,
-                                            },
-                                            stencil_load_op: 2,
-                                            stencil_store_op: 1,
-                                            initial_layout,
-                                            final_layout,
-                                        });
-                                        fb_views.push(vi.view);
-                                        clears.push(match ca.load_op {
-                                            LoadOp::Clear(Color { r, g, b, a }) => {
-                                                VkClearColorValue {
-                                                    r: r as f32,
-                                                    g: g as f32,
-                                                    b: b as f32,
-                                                    a: a as f32,
-                                                }
-                                            }
-                                            LoadOp::Load => VkClearColorValue {
-                                                r: 0.0,
-                                                g: 0.0,
-                                                b: 0.0,
-                                                a: 1.0,
-                                            },
-                                        });
-                                        color_refs.push(VkAttachmentReference {
-                                            attachment: c_idx,
-                                            layout: 2,
-                                        });
-
-                                        if let Some(ref rt) = ca.resolve_target {
-                                            if let Some(vk_rv) = vk_view(rt) {
-                                                if let Some(ref rvi) = vk_rv.inner {
-                                                    let r_idx = att_descs.len() as u32;
-                                                    let r_sampled = rvi
-                                                        ._image
-                                                        .as_ref()
-                                                        .map_or(false, |im| im.sampled);
-                                                    let r_final = if rvi.is_swapchain {
-                                                        1000001002u32
-                                                    } else if r_sampled {
-                                                        5u32
-                                                    } else {
-                                                        2u32
-                                                    };
-                                                    if let Some(ref im) = rvi._image {
-                                                        post_layouts.push((im.clone(), r_final));
-                                                    }
-                                                    att_descs.push(VkAttachmentDescription {
-                                                        flags: 0,
-                                                        format: to_vk_format(rvi.format),
-                                                        samples: 1,
-                                                        load_op: 2,  // DONT_CARE
-                                                        store_op: 0, // STORE
-                                                        stencil_load_op: 2,
-                                                        stencil_store_op: 1,
-                                                        initial_layout: 0,
-                                                        final_layout: r_final,
-                                                    });
-                                                    fb_views.push(rvi.view);
-                                                    clears.push(VkClearColorValue {
-                                                        r: 0.0,
-                                                        g: 0.0,
-                                                        b: 0.0,
-                                                        a: 1.0,
-                                                    });
-                                                    resolve_refs.push(VkAttachmentReference {
-                                                        attachment: r_idx,
-                                                        layout: 2,
-                                                    });
-                                                    has_resolve = true;
-                                                }
-                                            }
-                                        } else {
-                                            resolve_refs.push(VkAttachmentReference {
-                                                attachment: !0u32, // VK_ATTACHMENT_UNUSED
-                                                layout: 0,
-                                            });
-                                        }
-                                    }
-
-                                    let mut ds_ref: Option<VkAttachmentReference> = None;
-                                    if let Some(ref ds) = *depth_stencil_attachment {
-                                        if let Some(ref ds_vi) =
-                                            vk_view(&ds.view).and_then(|v| v.inner.as_ref())
-                                        {
-                                            let ds_idx = att_descs.len() as u32;
-                                            let dload = match ds.depth_load_op {
-                                                Some(LoadOp::Clear(_)) => 1u32,
-                                                Some(LoadOp::Load) => 0u32,
-                                                None => 2u32,
-                                            };
-                                            let dstore = match ds.depth_store_op {
-                                                Some(StoreOp::Store) => 0u32,
-                                                _ => 1u32,
-                                            };
-                                            let sload = match ds.stencil_load_op {
-                                                Some(LoadOp::Clear(_)) => 1u32,
-                                                Some(LoadOp::Load) => 0u32,
-                                                None => 2u32,
-                                            };
-                                            let sstore = match ds.stencil_store_op {
-                                                Some(StoreOp::Store) => 0u32,
-                                                _ => 1u32,
-                                            };
-                                            let ds_sampled = ds_vi
-                                                ._image
-                                                .as_ref()
-                                                .map_or(false, |im| im.sampled);
-                                            let ds_final_layout = if ds_sampled {
-                                                5u32 // SHADER_READ_ONLY_OPTIMAL
-                                            } else {
-                                                3u32 // DEPTH_STENCIL_ATTACHMENT_OPTIMAL
-                                            };
-                                            let ds_tracked = ds_vi
-                                                ._image
-                                                .as_ref()
-                                                .map_or(0, |im| *im.layout.lock().unwrap());
-                                            let ds_initial =
-                                                if dload == 0 { ds_tracked } else { 0 };
-                                            if let Some(ref im) = ds_vi._image {
-                                                post_layouts.push((im.clone(), ds_final_layout));
-                                            }
-                                            att_descs.push(VkAttachmentDescription {
-                                                flags: 0,
-                                                format: to_vk_format(ds_vi.format),
-                                                samples: ds_vi.sample_count.max(1),
-                                                load_op: dload,
-                                                store_op: dstore,
-                                                stencil_load_op: sload,
-                                                stencil_store_op: sstore,
-                                                initial_layout: ds_initial,
-                                                final_layout: ds_final_layout,
-                                            });
-                                            fb_views.push(ds_vi.view);
-                                            let dclear = match ds.depth_load_op {
-                                                Some(LoadOp::Clear(v)) => v,
-                                                _ => 1.0,
-                                            };
-                                            let sclear = match ds.stencil_load_op {
-                                                Some(LoadOp::Clear(v)) => v,
-                                                _ => 0,
-                                            };
-                                            clears.push(VkClearColorValue {
-                                                r: dclear,
-                                                g: f32::from_bits(sclear),
-                                                b: 0.0,
-                                                a: 0.0,
-                                            });
-                                            ds_ref = Some(VkAttachmentReference {
-                                                attachment: ds_idx,
-                                                layout: 3,
-                                            });
-                                        }
-                                    }
-                                    let subpass = VkSubpassDescription {
-                                        flags: 0,
-                                        pipeline_bind_point: 0, // GRAPHICS
-                                        input_attachment_count: 0,
-                                        p_input_attachments: ptr::null(),
-                                        color_attachment_count: color_refs.len() as u32,
-                                        p_color_attachments: if color_refs.is_empty() {
-                                            ptr::null()
-                                        } else {
-                                            color_refs.as_ptr()
-                                        },
-                                        p_resolve_attachments: if has_resolve {
-                                            resolve_refs.as_ptr()
-                                        } else {
-                                            ptr::null()
-                                        },
-                                        p_depth_stencil_attachment: match ds_ref {
-                                            Some(ref r) => r as *const VkAttachmentReference,
-                                            None => ptr::null(),
-                                        },
-                                        preserve_attachment_count: 0,
-                                        p_preserve_attachments: ptr::null(),
-                                    };
-                                    let deps = subpass_dependencies();
-                                    let rpci = VkRenderPassCreateInfo {
-                                        s_type: VK_STYPE_RENDER_PASS_CREATE_INFO,
-                                        p_next: ptr::null(),
-                                        flags: 0,
-                                        attachment_count: att_descs.len() as u32,
-                                        p_attachments: att_descs.as_ptr(),
-                                        subpass_count: 1,
-                                        p_subpasses: &subpass as *const VkSubpassDescription,
-                                        dependency_count: deps.len() as u32,
-                                        p_dependencies: deps.as_ptr() as *const u8,
-                                    };
-                                    let mut rp: VkHandle = 0;
-                                    let _ = create_rp(
-                                        self.inner.device,
-                                        &rpci as *const VkRenderPassCreateInfo,
-                                        ptr::null(),
-                                        &mut rp as *mut VkHandle,
-                                    );
-                                    let fbci = VkFramebufferCreateInfo {
-                                        s_type: VK_STYPE_FRAMEBUFFER_CREATE_INFO,
-                                        p_next: ptr::null(),
-                                        flags: 0,
-                                        render_pass: rp,
-                                        attachment_count: fb_views.len() as u32,
-                                        p_attachments: fb_views.as_ptr(),
-                                        width: view_inner.width.max(1),
-                                        height: view_inner.height.max(1),
-                                        layers: 1,
-                                    };
-                                    let mut fb: VkHandle = 0;
-                                    let _ = create_fb(
-                                        self.inner.device,
-                                        &fbci as *const VkFramebufferCreateInfo,
-                                        ptr::null(),
-                                        &mut fb as *mut VkHandle,
-                                    );
-                                    if rp != 0 && fb != 0 {
-                                        temp_render_passes.push(rp);
-                                        temp_framebuffers.push(fb);
-                                        if let Some(reset_qp) = self.inner.fns.cmd_reset_query_pool
-                                        {
-                                            for rc in commands.iter() {
-                                                if let RenderCmd::BeginOcclusionQuery {
-                                                    query_set,
-                                                    query_index,
-                                                } = rc
-                                                {
-                                                    if let Some(q) = vk_query(query_set) {
-                                                        reset_qp(cb, q.inner.pool, *query_index, 1);
-                                                    }
-                                                }
-                                            }
-                                        }
-                                        let rpbi = VkRenderPassBeginInfo {
-                                            s_type: VK_STYPE_RENDER_PASS_BEGIN_INFO,
-                                            p_next: ptr::null(),
-                                            render_pass: rp,
-                                            framebuffer: fb,
-                                            render_area: VkRect2D {
-                                                offset: VkOffset2D { x: 0, y: 0 },
-                                                extent: VkExtent2D {
-                                                    width: view_inner.width.max(1),
-                                                    height: view_inner.height.max(1),
-                                                },
-                                            },
-                                            clear_value_count: clears.len() as u32,
-                                            p_clear_values: clears.as_ptr(),
-                                        };
-                                        begin_rp(cb, &rpbi as *const VkRenderPassBeginInfo, 0);
-                                        // Default full-framebuffer viewport & scissor
-                                        // Use Vulkan 1.1 negative-height viewport so NDC +Y points
-                                        // upward, matching WebGPU, Metal, and Direct3D 12.
-                                        if let Some(svp) = self.inner.fns.cmd_set_viewport {
-                                            let fh = view_inner.height.max(1) as f32;
-                                            let vp = VkViewport {
-                                                x: 0.0,
-                                                y: fh,
-                                                width: view_inner.width.max(1) as f32,
-                                                height: -fh,
-                                                min_depth: 0.0,
-                                                max_depth: 1.0,
-                                            };
-                                            svp(cb, 0, 1, &vp as *const VkViewport);
-                                        }
-                                        if let Some(ssc) = self.inner.fns.cmd_set_scissor {
-                                            let sc = VkRect2D {
-                                                offset: VkOffset2D { x: 0, y: 0 },
-                                                extent: VkExtent2D {
-                                                    width: view_inner.width.max(1),
-                                                    height: view_inner.height.max(1),
-                                                },
-                                            };
-                                            ssc(cb, 0, 1, &sc as *const VkRect2D);
-                                        }
-                                        let mut cur_pipe: Option<Arc<VkPipelineInner>> = None;
-                                        let mut active_occ_query: Option<(VkHandle, u32)> = None;
-                                        let mut pending_bgs: Vec<(
-                                            u32,
-                                            &Vec<BoundEntry>,
-                                            &Vec<u32>,
-                                        )> = Vec::new();
-                                        for rc in commands.iter() {
-                                            match rc {
-                                                RenderCmd::SetPipeline(pipe) => {
-                                                    if let (Some(bind), Some(vp)) = (
-                                                        self.inner.fns.cmd_bind_pipeline,
-                                                        vk_rpipe(pipe),
-                                                    ) {
-                                                        if let Some(ref inner) = vp.inner {
-                                                            if inner.pipeline != 0 {
-                                                                bind(cb, 0, inner.pipeline);
-                                                            }
-                                                            cur_pipe = Some(inner.clone());
-                                                            let p = inner.clone();
-                                                            for &(g, e, d) in pending_bgs.iter() {
-                                                                self.bind_vk_descriptor_set(
-                                                                    cb,
-                                                                    0, // GRAPHICS
-                                                                    &p,
-                                                                    g,
-                                                                    e,
-                                                                    d,
-                                                                    &mut temp_desc_pools,
-                                                                );
-                                                            }
-                                                            pending_bgs.clear();
-                                                        }
-                                                    }
-                                                }
-                                                RenderCmd::SetBindGroup {
-                                                    group,
-                                                    entries,
-                                                    dynamic_offsets,
-                                                } => {
-                                                    if let Some(ref p) = cur_pipe {
-                                                        self.bind_vk_descriptor_set(
-                                                            cb,
-                                                            0, // GRAPHICS
-                                                            p,
-                                                            *group,
-                                                            entries,
-                                                            dynamic_offsets,
-                                                            &mut temp_desc_pools,
-                                                        );
-                                                    } else {
-                                                        match pending_bgs
-                                                            .iter()
-                                                            .position(|b| b.0 == *group)
-                                                        {
-                                                            Some(i) => {
-                                                                pending_bgs[i] = (
-                                                                    *group,
-                                                                    entries,
-                                                                    dynamic_offsets,
-                                                                )
-                                                            }
-                                                            None => pending_bgs.push((
-                                                                *group,
-                                                                entries,
-                                                                dynamic_offsets,
-                                                            )),
-                                                        }
-                                                    }
-                                                }
-                                                RenderCmd::SetVertexBuffer {
-                                                    slot,
-                                                    buffer,
-                                                    offset,
-                                                } => {
-                                                    if let (Some(bvb), Some(vb)) = (
-                                                        self.inner.fns.cmd_bind_vertex_buffers,
-                                                        vk_buf(buffer),
-                                                    ) {
-                                                        let b = vb.inner.buffer;
-                                                        let o = *offset;
-                                                        bvb(
-                                                            cb,
-                                                            *slot,
-                                                            1,
-                                                            &b as *const VkHandle,
-                                                            &o as *const u64,
-                                                        );
-                                                    }
-                                                }
-                                                RenderCmd::SetIndexBuffer {
-                                                    buffer,
-                                                    format,
-                                                    offset,
-                                                } => {
-                                                    if let (Some(bib), Some(vb)) = (
-                                                        self.inner.fns.cmd_bind_index_buffer,
-                                                        vk_buf(buffer),
-                                                    ) {
-                                                        let ty = match format {
-                                                            IndexFormat::Uint16 => 0u32,
-                                                            IndexFormat::Uint32 => 1u32,
-                                                        };
-                                                        bib(cb, vb.inner.buffer, *offset, ty);
-                                                    }
-                                                }
-                                                RenderCmd::SetViewport {
-                                                    x,
-                                                    y,
-                                                    width,
-                                                    height,
-                                                    min_depth,
-                                                    max_depth,
-                                                } => {
-                                                    if let Some(svp) =
-                                                        self.inner.fns.cmd_set_viewport
-                                                    {
-                                                        let vp = VkViewport {
-                                                            x: *x,
-                                                            y: *y + *height,
-                                                            width: *width,
-                                                            height: -*height,
-                                                            min_depth: *min_depth,
-                                                            max_depth: *max_depth,
-                                                        };
-                                                        svp(cb, 0, 1, &vp as *const VkViewport);
-                                                    }
-                                                }
-                                                RenderCmd::SetScissorRect {
-                                                    x,
-                                                    y,
-                                                    width,
-                                                    height,
-                                                } => {
-                                                    if let Some(ssc) =
-                                                        self.inner.fns.cmd_set_scissor
-                                                    {
-                                                        let sc = VkRect2D {
-                                                            offset: VkOffset2D {
-                                                                x: *x as i32,
-                                                                y: *y as i32,
-                                                            },
-                                                            extent: VkExtent2D {
-                                                                width: *width,
-                                                                height: *height,
-                                                            },
-                                                        };
-                                                        ssc(cb, 0, 1, &sc as *const VkRect2D);
-                                                    }
-                                                }
-                                                RenderCmd::SetStencilReference(ref_val) => {
-                                                    if let Some(ssr) =
-                                                        self.inner.fns.cmd_set_stencil_reference
-                                                    {
-                                                        ssr(cb, 3, *ref_val); // FRONT_AND_BACK
-                                                    }
-                                                }
-                                                RenderCmd::SetBlendConstant(c) => {
-                                                    if let Some(sbc) =
-                                                        self.inner.fns.cmd_set_blend_constants
-                                                    {
-                                                        let vals = [
-                                                            c.r as f32, c.g as f32, c.b as f32,
-                                                            c.a as f32,
-                                                        ];
-                                                        sbc(cb, vals.as_ptr());
-                                                    }
-                                                }
-                                                RenderCmd::BeginOcclusionQuery {
-                                                    query_set,
-                                                    query_index,
-                                                } => {
-                                                    if let (Some(bq), Some(q)) = (
-                                                        self.inner.fns.cmd_begin_query,
-                                                        vk_query(query_set),
-                                                    ) {
-                                                        bq(cb, q.inner.pool, *query_index, 0);
-                                                        active_occ_query =
-                                                            Some((q.inner.pool, *query_index));
-                                                    }
-                                                }
-                                                RenderCmd::EndOcclusionQuery => {
-                                                    if let (Some(eq), Some((pool, idx))) = (
-                                                        self.inner.fns.cmd_end_query,
-                                                        active_occ_query.take(),
-                                                    ) {
-                                                        eq(cb, pool, idx);
-                                                    }
-                                                }
-                                                RenderCmd::Draw {
-                                                    vertex_count,
-                                                    instance_count,
-                                                    first_vertex,
-                                                    first_instance,
-                                                } => {
-                                                    if let Some(draw) = self.inner.fns.cmd_draw {
-                                                        draw(
-                                                            cb,
-                                                            *vertex_count,
-                                                            *instance_count,
-                                                            *first_vertex,
-                                                            *first_instance,
-                                                        );
-                                                    }
-                                                }
-                                                RenderCmd::DrawIndexed {
-                                                    index_count,
-                                                    instance_count,
-                                                    first_index,
-                                                    base_vertex,
-                                                    first_instance,
-                                                } => {
-                                                    if let Some(di) =
-                                                        self.inner.fns.cmd_draw_indexed
-                                                    {
-                                                        di(
-                                                            cb,
-                                                            *index_count,
-                                                            *instance_count,
-                                                            *first_index,
-                                                            *base_vertex,
-                                                            *first_instance,
-                                                        );
-                                                    }
-                                                }
-                                                RenderCmd::DrawIndirect {
-                                                    indirect_buffer,
-                                                    indirect_offset,
-                                                } => {
-                                                    if let (Some(di), Some(ib)) = (
-                                                        self.inner.fns.cmd_draw_indirect,
-                                                        vk_buf(indirect_buffer),
-                                                    ) {
-                                                        di(
-                                                            cb,
-                                                            ib.inner.buffer,
-                                                            *indirect_offset,
-                                                            1,
-                                                            16,
-                                                        );
-                                                    }
-                                                }
-                                                RenderCmd::DrawIndexedIndirect {
-                                                    indirect_buffer,
-                                                    indirect_offset,
-                                                } => {
-                                                    if let (Some(di), Some(ib)) = (
-                                                        self.inner.fns.cmd_draw_indexed_indirect,
-                                                        vk_buf(indirect_buffer),
-                                                    ) {
-                                                        di(
-                                                            cb,
-                                                            ib.inner.buffer,
-                                                            *indirect_offset,
-                                                            1,
-                                                            20,
-                                                        );
-                                                    }
-                                                }
-                                            }
-                                        }
-                                        end_rp(cb);
-                                        for (im, layout) in post_layouts.iter() {
-                                            *im.layout.lock().unwrap() = *layout;
-                                        }
-                                    }
-                                }
-                            }
-                        }
-                    }
-                    RecordedCommand::CopyTextureToTexture {
-                        src,
-                        src_mip,
-                        src_origin,
-                        dst,
-                        dst_mip,
-                        dst_origin,
-                        size,
-                    } => {
-                        if let (Some(copy_img), Some(s), Some(d)) =
-                            (self.inner.fns.cmd_copy_image, vk_tex(src), vk_tex(dst))
-                        {
-                            let region = VkImageCopy {
-                                src_subresource: VkImageSubresourceLayers {
-                                    aspect_mask: 1,
-                                    mip_level: *src_mip,
-                                    base_array_layer: src_origin.z,
-                                    layer_count: size.depth_or_array_layers,
-                                },
-                                src_offset: VkOffset3D {
-                                    x: src_origin.x as i32,
-                                    y: src_origin.y as i32,
-                                    z: 0,
-                                },
-                                dst_subresource: VkImageSubresourceLayers {
-                                    aspect_mask: 1,
-                                    mip_level: *dst_mip,
-                                    base_array_layer: dst_origin.z,
-                                    layer_count: size.depth_or_array_layers,
-                                },
-                                dst_offset: VkOffset3D {
-                                    x: dst_origin.x as i32,
-                                    y: dst_origin.y as i32,
-                                    z: 0,
-                                },
-                                extent: VkExtent3D {
-                                    width: size.width,
-                                    height: size.height,
-                                    depth: 1,
-                                },
-                            };
-                            copy_img(
-                                cb,
-                                s.inner.image,
-                                6, // TRANSFER_SRC_OPTIMAL
-                                d.inner.image,
-                                7, // TRANSFER_DST_OPTIMAL
-                                1,
-                                &region as *const VkImageCopy,
-                            );
-                        }
-                    }
-                    RecordedCommand::WriteTimestamp {
-                        query_set,
-                        query_index,
-                    } => {
-                        if let Some(q) = vk_query(query_set) {
-                            if let Some(reset_qp) = self.inner.fns.cmd_reset_query_pool {
-                                reset_qp(cb, q.inner.pool, *query_index, 1);
-                            }
-                            if let Some(wt) = self.inner.fns.cmd_write_timestamp {
-                                // VK_PIPELINE_STAGE_BOTTOM_OF_PIPE_BIT = 0x2000
-                                wt(cb, 0x2000, q.inner.pool, *query_index);
-                            }
-                        }
-                    }
-                    RecordedCommand::ResolveQuerySet {
-                        query_set,
-                        first_query,
-                        query_count,
-                        destination,
-                        destination_offset,
-                    } => {
-                        if let (Some(copy_q), Some(q), Some(dst)) = (
-                            self.inner.fns.cmd_copy_query_pool_results,
-                            vk_query(query_set),
-                            vk_buf(destination),
-                        ) {
-                            // VK_QUERY_RESULT_64_BIT (1) | VK_QUERY_RESULT_WAIT_BIT (2)
-                            copy_q(
-                                cb,
-                                q.inner.pool,
-                                *first_query,
-                                *query_count,
-                                dst.inner.buffer,
-                                *destination_offset,
-                                8,
-                                0x0003,
-                            );
-                        }
-                    }
-                    RecordedCommand::BuildAccelerationStructures { .. } => {}
-                }
+        let mut result = match begin_cb(cb, &bi as *const VkCommandBufferBeginInfo) {
+            VK_SUCCESS => Ok(()),
+            r => Err(failed("vkBeginCommandBuffer", r)),
+        };
+        if result.is_ok() {
+            for f in frames.iter() {
+                self.make_ready(&mut ctx, &f.image);
+            }
+            result = self.encode(&mut ctx, command_buffers);
+            // Make the results visible to the CPU.
+            self.barrier(cb, STAGE_ALL_COMMANDS, STAGE_HOST, ACCESS_HOST_READ, None);
+            let r = end_cb(cb);
+            if result.is_ok() && r != VK_SUCCESS {
+                result = Err(failed("vkEndCommandBuffer", r));
             }
         }
 
-        let _ = end_cb(cb);
-
-        let wait_sem = self.inner.pending_acquire_sem.lock().unwrap().take();
-        let sig_sem = self.inner.pending_present_sem.lock().unwrap().take();
-        let wait_stage: u32 = 0x0400; // COLOR_ATTACHMENT_OUTPUT_BIT
-        let wait_sem_val = wait_sem.unwrap_or(0);
-        let sig_sem_val = sig_sem.unwrap_or(0);
-        let si = VkSubmitInfo {
-            s_type: VK_STYPE_SUBMIT_INFO,
-            p_next: ptr::null(),
-            wait_semaphore_count: if wait_sem.is_some() { 1 } else { 0 },
-            p_wait_semaphores: if wait_sem.is_some() {
-                &wait_sem_val as *const VkHandle
+        if result.is_ok() {
+            let wait: Vec<VkHandle> = frames
+                .iter()
+                .map(|f| f.image_available)
+                .filter(|&s| s != 0)
+                .collect();
+            let stages = vec![STAGE_ALL_COMMANDS; wait.len()];
+            let signal: Vec<VkHandle> = frames
+                .iter()
+                .map(|f| f.render_finished)
+                .filter(|&s| s != 0)
+                .collect();
+            let si = VkSubmitInfo {
+                s_type: VK_STYPE_SUBMIT_INFO,
+                p_next: ptr::null(),
+                wait_semaphore_count: wait.len() as u32,
+                p_wait_semaphores: wait.as_ptr(),
+                p_wait_dst_stage_mask: stages.as_ptr(),
+                command_buffer_count: 1,
+                p_command_buffers: &cb as *const VkCommandBuffer,
+                signal_semaphore_count: signal.len() as u32,
+                p_signal_semaphores: signal.as_ptr(),
+            };
+            let r = q_submit(self.inner.queue, 1, &si as *const VkSubmitInfo, 0);
+            if r == VK_SUCCESS {
+                for f in frames.iter() {
+                    f.drawn.store(true, Ordering::Release);
+                }
+                // VK_ERROR_DEVICE_LOST is reported here.
+                let r = q_wait(self.inner.queue);
+                if r != VK_SUCCESS {
+                    result = Err(failed("vkQueueWaitIdle", r));
+                }
             } else {
-                ptr::null()
-            },
-            p_wait_dst_stage_mask: if wait_sem.is_some() {
-                &wait_stage as *const u32
-            } else {
-                ptr::null()
-            },
-            command_buffer_count: 1,
-            p_command_buffers: &cb as *const VkCommandBuffer,
-            signal_semaphore_count: if sig_sem.is_some() { 1 } else { 0 },
-            p_signal_semaphores: if sig_sem.is_some() {
-                &sig_sem_val as *const VkHandle
-            } else {
-                ptr::null()
-            },
-        };
-        let sr = q_submit(self.inner.queue, 1, &si as *const VkSubmitInfo, 0);
-        if sig_sem.is_some() && sr == VK_SUCCESS {
-            *self.inner.present_sem_signaled.lock().unwrap() = true;
+                result = Err(failed("vkQueueSubmit", r));
+            }
         }
-        let _ = q_wait(self.inner.queue);
+        if result.is_err() {
+            // Nothing ran: the images are as they were before.
+            for im in ctx.made_ready.iter() {
+                *im.ready.lock().unwrap() = false;
+            }
+            let undrawn = frames
+                .into_iter()
+                .filter(|f| !f.drawn.load(Ordering::Acquire));
+            self.inner.pending_frames.lock().unwrap().extend(undrawn);
+        }
+
         free_cb(
             self.inner.device,
             self.inner.cmd_pool,
@@ -5430,28 +4765,784 @@ impl HalDevice {
             &cb as *const VkCommandBuffer,
         );
         if let Some(ddp) = self.inner.fns.destroy_descriptor_pool {
-            for dp in temp_desc_pools.into_iter() {
+            for &dp in ctx.desc_pools.iter() {
                 ddp(self.inner.device, dp, ptr::null());
             }
         }
         if let Some(dfb) = self.inner.fns.destroy_framebuffer {
-            for fb in temp_framebuffers.into_iter() {
+            for &fb in ctx.framebuffers.iter() {
                 dfb(self.inner.device, fb, ptr::null());
             }
         }
         if let Some(drp) = self.inner.fns.destroy_render_pass {
-            for rp in temp_render_passes.into_iter() {
+            for &rp in ctx.render_passes.iter() {
                 drp(self.inner.device, rp, ptr::null());
             }
         }
+        result
+    }
 
-        if sr != VK_SUCCESS {
-            return Err(GpuError::DeviceError(
-                format!(
-                "vkQueueSubmit failed with VkResult {}",
-                sr
-            ),
+    fn encode(
+        &self,
+        ctx: &mut SubmitContext,
+        command_buffers: &[Vec<RecordedCommand>],
+    ) -> GpuResult<()> {
+        let cb = ctx.cb;
+        for cmd in command_buffers.iter().flat_map(|b| b.iter()) {
+            match cmd {
+                RecordedCommand::CopyBufferToBuffer {
+                    src,
+                    src_offset,
+                    dst,
+                    dst_offset,
+                    size,
+                } => {
+                    if *size == 0 {
+                        continue;
+                    }
+                    let copy_buf = self
+                        .inner
+                        .fns
+                        .cmd_copy_buffer
+                        .ok_or_else(|| missing("vkCmdCopyBuffer"))?;
+                    let s = vk_buf(src).ok_or_else(mixed_backends)?;
+                    let d = vk_buf(dst).ok_or_else(mixed_backends)?;
+                    let region = VkBufferCopy {
+                        src_offset: *src_offset,
+                        dst_offset: *dst_offset,
+                        size: *size,
+                    };
+                    copy_buf(
+                        cb,
+                        s.inner.buffer,
+                        d.inner.buffer,
+                        1,
+                        &region as *const VkBufferCopy,
+                    );
+                    self.memory_barrier(cb, STAGE_TRANSFER);
+                }
+                RecordedCommand::CopyBufferToTexture {
+                    src,
+                    src_layout,
+                    dst,
+                    dst_mip,
+                    dst_origin,
+                    size,
+                } => {
+                    let copy = self
+                        .inner
+                        .fns
+                        .cmd_copy_buf_to_img
+                        .ok_or_else(|| missing("vkCmdCopyBufferToImage"))?;
+                    let s = vk_buf(src).ok_or_else(mixed_backends)?;
+                    let d = vk_tex(dst).ok_or_else(mixed_backends)?;
+                    self.make_ready(ctx, &d.inner);
+                    let region =
+                        buffer_image_copy(&d.inner, *dst_mip, *dst_origin, *size, src_layout);
+                    let range = copy_range(&d.inner, &region.image_subresource);
+                    self.image_barrier(cb, &d.inner, range, d.inner.home, LAYOUT_TRANSFER_DST);
+                    copy(
+                        cb,
+                        s.inner.buffer,
+                        d.inner.image,
+                        LAYOUT_TRANSFER_DST,
+                        1,
+                        &region as *const VkBufferImageCopy,
+                    );
+                    self.image_barrier(cb, &d.inner, range, LAYOUT_TRANSFER_DST, d.inner.home);
+                }
+                RecordedCommand::CopyTextureToBuffer {
+                    src,
+                    src_mip,
+                    src_origin,
+                    dst,
+                    dst_layout,
+                    size,
+                } => {
+                    let copy = self
+                        .inner
+                        .fns
+                        .cmd_copy_img_to_buf
+                        .ok_or_else(|| missing("vkCmdCopyImageToBuffer"))?;
+                    let s = vk_tex(src).ok_or_else(mixed_backends)?;
+                    let d = vk_buf(dst).ok_or_else(mixed_backends)?;
+                    self.make_ready(ctx, &s.inner);
+                    let region =
+                        buffer_image_copy(&s.inner, *src_mip, *src_origin, *size, dst_layout);
+                    let range = copy_range(&s.inner, &region.image_subresource);
+                    self.image_barrier(cb, &s.inner, range, s.inner.home, LAYOUT_TRANSFER_SRC);
+                    copy(
+                        cb,
+                        s.inner.image,
+                        LAYOUT_TRANSFER_SRC,
+                        d.inner.buffer,
+                        1,
+                        &region as *const VkBufferImageCopy,
+                    );
+                    self.image_barrier(cb, &s.inner, range, LAYOUT_TRANSFER_SRC, s.inner.home);
+                    self.memory_barrier(cb, STAGE_TRANSFER);
+                }
+                RecordedCommand::CopyTextureToTexture {
+                    src,
+                    src_mip,
+                    src_origin,
+                    dst,
+                    dst_mip,
+                    dst_origin,
+                    size,
+                } => {
+                    let copy_img = self
+                        .inner
+                        .fns
+                        .cmd_copy_image
+                        .ok_or_else(|| missing("vkCmdCopyImage"))?;
+                    let s = vk_tex(src).ok_or_else(mixed_backends)?;
+                    let d = vk_tex(dst).ok_or_else(mixed_backends)?;
+                    self.make_ready(ctx, &s.inner);
+                    self.make_ready(ctx, &d.inner);
+                    let (src_subresource, src_offset, src_depth) =
+                        image_layers(&s.inner, *src_mip, *src_origin, *size);
+                    let (dst_subresource, dst_offset, dst_depth) =
+                        image_layers(&d.inner, *dst_mip, *dst_origin, *size);
+                    let region = VkImageCopy {
+                        src_subresource,
+                        src_offset,
+                        dst_subresource,
+                        dst_offset,
+                        extent: VkExtent3D {
+                            width: size.width,
+                            height: size.height,
+                            // Slices of a 3D image and layers of an array can be mixed.
+                            depth: src_depth.max(dst_depth),
+                        },
+                    };
+                    let src_range = copy_range(&s.inner, &region.src_subresource);
+                    let dst_range = copy_range(&d.inner, &region.dst_subresource);
+                    let same = s.inner.image == d.inner.image
+                        && *src_mip == *dst_mip
+                        && ranges_meet(&src_range, &dst_range);
+                    // A copy inside one subresource needs a layout that allows both.
+                    let (from, to) = if same {
+                        (LAYOUT_GENERAL, LAYOUT_GENERAL)
+                    } else {
+                        (LAYOUT_TRANSFER_SRC, LAYOUT_TRANSFER_DST)
+                    };
+                    if same && src_range.base_array_layer != dst_range.base_array_layer {
+                        return Err(GpuError::Validation(
+                            "copy_texture_to_texture: the layers overlap".to_string(),
+                        ));
+                    }
+                    self.image_barrier(cb, &s.inner, src_range, s.inner.home, from);
+                    if !same {
+                        self.image_barrier(cb, &d.inner, dst_range, d.inner.home, to);
+                    }
+                    copy_img(
+                        cb,
+                        s.inner.image,
+                        from,
+                        d.inner.image,
+                        to,
+                        1,
+                        &region as *const VkImageCopy,
+                    );
+                    self.image_barrier(cb, &s.inner, src_range, from, s.inner.home);
+                    if !same {
+                        self.image_barrier(cb, &d.inner, dst_range, to, d.inner.home);
+                    }
+                }
+                RecordedCommand::ComputePass { commands } => {
+                    self.encode_compute_pass(ctx, commands)?;
+                }
+                RecordedCommand::RenderPass {
+                    color_attachments,
+                    depth_stencil_attachment,
+                    commands,
+                } => {
+                    self.encode_render_pass(
+                        ctx,
+                        color_attachments,
+                        depth_stencil_attachment.as_ref(),
+                        commands,
+                    )?;
+                }
+                RecordedCommand::WriteTimestamp {
+                    query_set,
+                    query_index,
+                } => {
+                    let q = vk_query(query_set).ok_or_else(mixed_backends)?;
+                    if let Some(reset_qp) = self.inner.fns.cmd_reset_query_pool {
+                        reset_qp(cb, q.inner.pool, *query_index, 1);
+                    }
+                    if let Some(wt) = self.inner.fns.cmd_write_timestamp {
+                        // VK_PIPELINE_STAGE_BOTTOM_OF_PIPE_BIT = 0x2000
+                        wt(cb, 0x2000, q.inner.pool, *query_index);
+                        q.inner.mark_written(*query_index);
+                    }
+                }
+                RecordedCommand::ResolveQuerySet {
+                    query_set,
+                    first_query,
+                    query_count,
+                    destination,
+                    destination_offset,
+                } => {
+                    let q = vk_query(query_set).ok_or_else(mixed_backends)?;
+                    let dst = vk_buf(destination).ok_or_else(mixed_backends)?;
+                    let (Some(copy_q), Some(fill)) = (
+                        self.inner.fns.cmd_copy_query_pool_results,
+                        self.inner.fns.cmd_fill_buffer,
+                    ) else {
+                        return Err(missing("vkCmdCopyQueryPoolResults"));
+                    };
+                    let written = q.inner.written.lock().unwrap();
+                    for i in 0..*query_count {
+                        let query = *first_query + i;
+                        let at = *destination_offset + i as u64 * 8;
+                        if written.get(query as usize) == Some(&true) {
+                            // VK_QUERY_RESULT_64_BIT (1) | VK_QUERY_RESULT_WAIT_BIT (2)
+                            copy_q(cb, q.inner.pool, query, 1, dst.inner.buffer, at, 8, 0x0003);
+                        } else {
+                            // Waiting for a query that was never written would hang.
+                            fill(cb, dst.inner.buffer, at, 8, 0);
+                        }
+                    }
+                    self.memory_barrier(cb, STAGE_TRANSFER);
+                }
+                RecordedCommand::BuildAccelerationStructures { .. } => {
+                    return Err(GpuError::Unsupported(
+                        "acceleration structures on Vulkan".to_string(),
+                    ));
+                }
+            }
+        }
+        Ok(())
+    }
+
+    fn encode_compute_pass(
+        &self,
+        ctx: &mut SubmitContext,
+        commands: &[ComputeCmd],
+    ) -> GpuResult<()> {
+        let cb = ctx.cb;
+        let mut state = BindState::new(1); // COMPUTE
+        let mut first = true;
+        for c in commands.iter() {
+            match c {
+                ComputeCmd::SetPipeline(pipe) => {
+                    let p = vk_cpipe(pipe).ok_or_else(mixed_backends)?;
+                    let bind = self
+                        .inner
+                        .fns
+                        .cmd_bind_pipeline
+                        .ok_or_else(|| missing("vkCmdBindPipeline"))?;
+                    bind(cb, 1, p.inner.pipeline); // COMPUTE
+                    state.set_pipeline(&p.inner);
+                }
+                ComputeCmd::SetBindGroup {
+                    group,
+                    entries,
+                    dynamic_offsets,
+                } => {
+                    self.make_group_ready(ctx, entries);
+                    state.set_group(*group, entries, dynamic_offsets);
+                }
+                ComputeCmd::DispatchWorkgroups { .. }
+                | ComputeCmd::DispatchWorkgroupsIndirect { .. } => {
+                    // A dispatch sees what the one before has written.
+                    if !first {
+                        self.memory_barrier(cb, STAGE_COMPUTE_SHADER);
+                    }
+                    first = false;
+                    self.flush_bind_groups(ctx, &mut state)?;
+                    match c {
+                        ComputeCmd::DispatchWorkgroups { x, y, z } => {
+                            if let Some(disp) = self.inner.fns.cmd_dispatch {
+                                disp(cb, *x, *y, *z);
+                            }
+                        }
+                        ComputeCmd::DispatchWorkgroupsIndirect {
+                            indirect_buffer,
+                            indirect_offset,
+                        } => {
+                            let ib = vk_buf(indirect_buffer).ok_or_else(mixed_backends)?;
+                            if let Some(di) = self.inner.fns.cmd_dispatch_indirect {
+                                di(cb, ib.inner.buffer, *indirect_offset);
+                            }
+                        }
+                        _ => {}
+                    }
+                }
+            }
+        }
+        self.memory_barrier(cb, STAGE_COMPUTE_SHADER);
+        Ok(())
+    }
+
+    fn encode_render_pass(
+        &self,
+        ctx: &mut SubmitContext,
+        color_attachments: &[ColorAttachmentRecord],
+        depth_stencil_attachment: Option<&DepthStencilAttachmentRecord>,
+        commands: &[RenderCmd],
+    ) -> GpuResult<()> {
+        let cb = ctx.cb;
+        let (Some(create_rp), Some(create_fb), Some(begin_rp), Some(end_rp)) = (
+            self.inner.fns.create_render_pass,
+            self.inner.fns.create_framebuffer,
+            self.inner.fns.cmd_begin_render_pass,
+            self.inner.fns.cmd_end_render_pass,
+        ) else {
+            return Err(missing("vkCreateRenderPass"));
+        };
+        // Layout changes are not allowed inside of the pass.
+        for rc in commands.iter() {
+            if let RenderCmd::SetBindGroup { entries, .. } = rc {
+                self.make_group_ready(ctx, entries);
+            }
+        }
+
+        let mut att_descs: Vec<VkAttachmentDescription> = Vec::new();
+        let mut color_refs: Vec<VkAttachmentReference> = Vec::new();
+        let mut resolve_refs: Vec<VkAttachmentReference> = Vec::new();
+        let mut has_resolve = false;
+        let mut fb_views: Vec<VkHandle> = Vec::new();
+        let mut clears: Vec<VkClearColorValue> = Vec::new();
+        let mut width = u32::MAX;
+        let mut height = u32::MAX;
+        let black = VkClearColorValue {
+            r: 0.0,
+            g: 0.0,
+            b: 0.0,
+            a: 1.0,
+        };
+        let mut attach = |ctx: &mut SubmitContext,
+        view: &crate::hal::HalTextureView|
+         -> GpuResult<Arc<VkImageViewInner>> {
+            let vi = vk_view(view)
+                .and_then(|v| v.inner.clone())
+                .ok_or_else(mixed_backends)?;
+            if vi.attachment_view == 0 {
+                return Err(GpuError::Unsupported(
+                    "rendering to a 3D texture on Vulkan".to_string(),
+                ));
+            }
+            self.make_ready(ctx, &vi.image);
+            fb_views.push(vi.attachment_view);
+            // The area that all attachments have in common.
+            width = width.min(vi.width);
+            height = height.min(vi.height);
+            Ok(vi)
+        };
+
+        for ca in color_attachments.iter() {
+            let vi = attach(ctx, &ca.view)?;
+            let (load_op, clear) = match ca.load_op {
+                LoadOp::Clear(Color { r, g, b, a }) => (
+                    1u32,
+                    VkClearColorValue {
+                        r: r as f32,
+                        g: g as f32,
+                        b: b as f32,
+                        a: a as f32,
+                    },
+                ),
+                LoadOp::Load => (0u32, black),
+            };
+            color_refs.push(VkAttachmentReference {
+                attachment: att_descs.len() as u32,
+                layout: 2,
+            });
+            att_descs.push(VkAttachmentDescription {
+                flags: 0,
+                format: to_vk_format(vi.format),
+                samples: vi.sample_count.max(1),
+                load_op,
+                store_op: match ca.store_op {
+                    StoreOp::Store => 0,
+                    StoreOp::Discard => 1,
+                },
+                stencil_load_op: 2,
+                stencil_store_op: 1,
+                initial_layout: if load_op == 0 { vi.image.home } else { 0 },
+                final_layout: vi.image.home,
+            });
+            clears.push(clear);
+
+            let mut resolve = VkAttachmentReference {
+                attachment: !0u32, // VK_ATTACHMENT_UNUSED
+                layout: 0,
+            };
+            if let Some(ref rt) = ca.resolve_target {
+                let rvi = attach(ctx, rt)?;
+                resolve = VkAttachmentReference {
+                    attachment: att_descs.len() as u32,
+                    layout: 2,
+                };
+                att_descs.push(VkAttachmentDescription {
+                    flags: 0,
+                    format: to_vk_format(rvi.format),
+                    samples: 1,
+                    load_op: 2,  // DONT_CARE
+                    store_op: 0, // STORE
+                    stencil_load_op: 2,
+                    stencil_store_op: 1,
+                    initial_layout: 0,
+                    final_layout: rvi.image.home,
+                });
+                clears.push(black);
+                has_resolve = true;
+            }
+            resolve_refs.push(resolve);
+        }
+
+        let mut ds_ref: Option<VkAttachmentReference> = None;
+        if let Some(ds) = depth_stencil_attachment {
+            let vi = attach(ctx, &ds.view)?;
+            let load = |op: Option<bool>| match op {
+                Some(true) => 1u32,
+                Some(false) => 0u32,
+                None => 2u32,
+            };
+            let store = |op: Option<StoreOp>| match op {
+                Some(StoreOp::Store) => 0u32,
+                _ => 1u32,
+            };
+            let dload = load(ds.depth_load_op.map(|op| matches!(op, LoadOp::Clear(_))));
+            let sload = load(ds.stencil_load_op.map(|op| matches!(op, LoadOp::Clear(_))));
+            ds_ref = Some(VkAttachmentReference {
+                attachment: att_descs.len() as u32,
+                layout: 3,
+            });
+            att_descs.push(VkAttachmentDescription {
+                flags: 0,
+                format: to_vk_format(vi.format),
+                samples: vi.sample_count.max(1),
+                load_op: dload,
+                store_op: store(ds.depth_store_op),
+                stencil_load_op: sload,
+                stencil_store_op: store(ds.stencil_store_op),
+                initial_layout: if dload == 0 || sload == 0 {
+                    vi.image.home
+                } else {
+                    0
+                },
+                final_layout: vi.image.home,
+            });
+            clears.push(VkClearColorValue {
+                r: match ds.depth_load_op {
+                    Some(LoadOp::Clear(v)) => v,
+                    _ => 1.0,
+                },
+                g: f32::from_bits(match ds.stencil_load_op {
+                    Some(LoadOp::Clear(v)) => v,
+                    _ => 0,
+                }),
+                b: 0.0,
+                a: 0.0,
+            });
+        }
+        if att_descs.is_empty() {
+            return Err(GpuError::Validation(
+                "a render pass needs at least one attachment".to_string(),
             ));
+        }
+
+        let subpass = VkSubpassDescription {
+            flags: 0,
+            pipeline_bind_point: 0, // GRAPHICS
+            input_attachment_count: 0,
+            p_input_attachments: ptr::null(),
+            color_attachment_count: color_refs.len() as u32,
+            p_color_attachments: if color_refs.is_empty() {
+                ptr::null()
+            } else {
+                color_refs.as_ptr()
+            },
+            p_resolve_attachments: if has_resolve {
+                resolve_refs.as_ptr()
+            } else {
+                ptr::null()
+            },
+            p_depth_stencil_attachment: match ds_ref {
+                Some(ref r) => r as *const VkAttachmentReference,
+                None => ptr::null(),
+            },
+            preserve_attachment_count: 0,
+            p_preserve_attachments: ptr::null(),
+        };
+        let deps = subpass_dependencies();
+        let rpci = VkRenderPassCreateInfo {
+            s_type: VK_STYPE_RENDER_PASS_CREATE_INFO,
+            p_next: ptr::null(),
+            flags: 0,
+            attachment_count: att_descs.len() as u32,
+            p_attachments: att_descs.as_ptr(),
+            subpass_count: 1,
+            p_subpasses: &subpass as *const VkSubpassDescription,
+            dependency_count: deps.len() as u32,
+            p_dependencies: deps.as_ptr() as *const u8,
+        };
+        let mut rp: VkHandle = 0;
+        let r = create_rp(
+            self.inner.device,
+            &rpci as *const VkRenderPassCreateInfo,
+            ptr::null(),
+            &mut rp as *mut VkHandle,
+        );
+        if r != VK_SUCCESS || rp == 0 {
+            return Err(failed("vkCreateRenderPass", r));
+        }
+        ctx.render_passes.push(rp);
+        let fbci = VkFramebufferCreateInfo {
+            s_type: VK_STYPE_FRAMEBUFFER_CREATE_INFO,
+            p_next: ptr::null(),
+            flags: 0,
+            render_pass: rp,
+            attachment_count: fb_views.len() as u32,
+            p_attachments: fb_views.as_ptr(),
+            width,
+            height,
+            layers: 1,
+        };
+        let mut fb: VkHandle = 0;
+        let r = create_fb(
+            self.inner.device,
+            &fbci as *const VkFramebufferCreateInfo,
+            ptr::null(),
+            &mut fb as *mut VkHandle,
+        );
+        if r != VK_SUCCESS || fb == 0 {
+            return Err(failed("vkCreateFramebuffer", r));
+        }
+        ctx.framebuffers.push(fb);
+
+        if let Some(reset_qp) = self.inner.fns.cmd_reset_query_pool {
+            for rc in commands.iter() {
+                if let RenderCmd::BeginOcclusionQuery {
+                    query_set,
+                    query_index,
+                } = rc
+                {
+                    let q = vk_query(query_set).ok_or_else(mixed_backends)?;
+                    reset_qp(cb, q.inner.pool, *query_index, 1);
+                }
+            }
+        }
+        let area = VkRect2D {
+            offset: VkOffset2D { x: 0, y: 0 },
+            extent: VkExtent2D { width, height },
+        };
+        let rpbi = VkRenderPassBeginInfo {
+            s_type: VK_STYPE_RENDER_PASS_BEGIN_INFO,
+            p_next: ptr::null(),
+            render_pass: rp,
+            framebuffer: fb,
+            render_area: area,
+            clear_value_count: clears.len() as u32,
+            p_clear_values: clears.as_ptr(),
+        };
+        begin_rp(cb, &rpbi as *const VkRenderPassBeginInfo, 0);
+        // The viewport and the scissor start as the whole frame. The negative height of
+        // Vulkan 1.1 makes +Y point up, as in WebGPU, Metal and Direct3D 12.
+        if let Some(svp) = self.inner.fns.cmd_set_viewport {
+            let vp = VkViewport {
+                x: 0.0,
+                y: height as f32,
+                width: width as f32,
+                height: -(height as f32),
+                min_depth: 0.0,
+                max_depth: 1.0,
+            };
+            svp(cb, 0, 1, &vp as *const VkViewport);
+        }
+        if let Some(ssc) = self.inner.fns.cmd_set_scissor {
+            ssc(cb, 0, 1, &area as *const VkRect2D);
+        }
+        let result = self.encode_draws(ctx, commands);
+        end_rp(cb);
+        // Storage buffers and images can be written in a render pass, too.
+        self.memory_barrier(cb, STAGE_VERTEX_SHADER | STAGE_FRAGMENT_SHADER);
+        result
+    }
+
+    fn encode_draws(&self, ctx: &mut SubmitContext, commands: &[RenderCmd]) -> GpuResult<()> {
+        let cb = ctx.cb;
+        let fns = &self.inner.fns;
+        let mut state = BindState::new(0); // GRAPHICS
+        let mut active_occ_query: Option<(VkHandle, u32)> = None;
+        for rc in commands.iter() {
+            match rc {
+                RenderCmd::SetPipeline(pipe) => {
+                    let p = vk_rpipe(pipe).ok_or_else(mixed_backends)?;
+                    let bind = fns
+                        .cmd_bind_pipeline
+                        .ok_or_else(|| missing("vkCmdBindPipeline"))?;
+                    bind(cb, 0, p.inner.pipeline);
+                    state.set_pipeline(&p.inner);
+                }
+                RenderCmd::SetBindGroup {
+                    group,
+                    entries,
+                    dynamic_offsets,
+                } => state.set_group(*group, entries, dynamic_offsets),
+                RenderCmd::SetVertexBuffer {
+                    slot,
+                    buffer,
+                    offset,
+                } => {
+                    let b = vk_buf(buffer).ok_or_else(mixed_backends)?.inner.buffer;
+                    if let Some(bvb) = fns.cmd_bind_vertex_buffers {
+                        bvb(cb, *slot, 1, &b as *const VkHandle, offset as *const u64);
+                    }
+                }
+                RenderCmd::SetIndexBuffer {
+                    buffer,
+                    format,
+                    offset,
+                } => {
+                    let vb = vk_buf(buffer).ok_or_else(mixed_backends)?;
+                    let ty = match format {
+                        IndexFormat::Uint16 => 0u32,
+                        IndexFormat::Uint32 => 1u32,
+                    };
+                    if let Some(bib) = fns.cmd_bind_index_buffer {
+                        bib(cb, vb.inner.buffer, *offset, ty);
+                    }
+                }
+                RenderCmd::SetViewport {
+                    x,
+                    y,
+                    width,
+                    height,
+                    min_depth,
+                    max_depth,
+                } => {
+                    let vp = VkViewport {
+                        x: *x,
+                        y: *y + *height,
+                        width: *width,
+                        height: -*height,
+                        min_depth: *min_depth,
+                        max_depth: *max_depth,
+                    };
+                    if let Some(svp) = fns.cmd_set_viewport {
+                        svp(cb, 0, 1, &vp as *const VkViewport);
+                    }
+                }
+                RenderCmd::SetScissorRect {
+                    x,
+                    y,
+                    width,
+                    height,
+                } => {
+                    // offset + extent must fit in an i32.
+                    let limit = i32::MAX as u32;
+                    let (x, y) = ((*x).min(limit), (*y).min(limit));
+                    let sc = VkRect2D {
+                        offset: VkOffset2D {
+                            x: x as i32,
+                            y: y as i32,
+                        },
+                        extent: VkExtent2D {
+                            width: (*width).min(limit - x),
+                            height: (*height).min(limit - y),
+                        },
+                    };
+                    if let Some(ssc) = fns.cmd_set_scissor {
+                        ssc(cb, 0, 1, &sc as *const VkRect2D);
+                    }
+                }
+                RenderCmd::SetStencilReference(ref_val) => {
+                    if let Some(ssr) = fns.cmd_set_stencil_reference {
+                        ssr(cb, 3, *ref_val); // FRONT_AND_BACK
+                    }
+                }
+                RenderCmd::SetBlendConstant(c) => {
+                    let vals = [c.r as f32, c.g as f32, c.b as f32, c.a as f32];
+                    if let Some(sbc) = fns.cmd_set_blend_constants {
+                        sbc(cb, vals.as_ptr());
+                    }
+                }
+                RenderCmd::BeginOcclusionQuery {
+                    query_set,
+                    query_index,
+                } => {
+                    let q = vk_query(query_set).ok_or_else(mixed_backends)?;
+                    if let Some(bq) = fns.cmd_begin_query {
+                        let precise = if self.inner.precise_queries { 1 } else { 0 };
+                        bq(cb, q.inner.pool, *query_index, precise);
+                        q.inner.mark_written(*query_index);
+                        active_occ_query = Some((q.inner.pool, *query_index));
+                    }
+                }
+                RenderCmd::EndOcclusionQuery => {
+                    if let (Some(eq), Some((pool, idx))) =
+                        (fns.cmd_end_query, active_occ_query.take())
+                    {
+                        eq(cb, pool, idx);
+                    }
+                }
+                RenderCmd::Draw {
+                    vertex_count,
+                    instance_count,
+                    first_vertex,
+                    first_instance,
+                } => {
+                    self.flush_bind_groups(ctx, &mut state)?;
+                    if let Some(draw) = fns.cmd_draw {
+                        draw(
+                            cb,
+                            *vertex_count,
+                            *instance_count,
+                            *first_vertex,
+                            *first_instance,
+                        );
+                    }
+                }
+                RenderCmd::DrawIndexed {
+                    index_count,
+                    instance_count,
+                    first_index,
+                    base_vertex,
+                    first_instance,
+                } => {
+                    self.flush_bind_groups(ctx, &mut state)?;
+                    if let Some(di) = fns.cmd_draw_indexed {
+                        di(
+                            cb,
+                            *index_count,
+                            *instance_count,
+                            *first_index,
+                            *base_vertex,
+                            *first_instance,
+                        );
+                    }
+                }
+                RenderCmd::DrawIndirect {
+                    indirect_buffer,
+                    indirect_offset,
+                } => {
+                    self.flush_bind_groups(ctx, &mut state)?;
+                    let ib = vk_buf(indirect_buffer).ok_or_else(mixed_backends)?;
+                    if let Some(di) = fns.cmd_draw_indirect {
+                        di(cb, ib.inner.buffer, *indirect_offset, 1, 16);
+                    }
+                }
+                RenderCmd::DrawIndexedIndirect {
+                    indirect_buffer,
+                    indirect_offset,
+                } => {
+                    self.flush_bind_groups(ctx, &mut state)?;
+                    let ib = vk_buf(indirect_buffer).ok_or_else(mixed_backends)?;
+                    if let Some(di) = fns.cmd_draw_indexed_indirect {
+                        di(cb, ib.inner.buffer, *indirect_offset, 1, 20);
+                    }
+                }
+            }
+        }
+        // A query must end in the pass that began it.
+        if let (Some(eq), Some((pool, idx))) = (fns.cmd_end_query, active_occ_query) {
+            eq(cb, pool, idx);
         }
         Ok(())
     }
@@ -5511,81 +5602,221 @@ impl HalBuffer {
     }
 }
 
-impl HalTexture {
-    pub(crate) fn create_view(&self, desc: &TextureViewDescriptor) -> GpuResult<HalTextureView> {
-        let create_iv =
-            self.inner.dev.fns.create_image_view.ok_or_else(|| {
-                GpuError::DeviceError("vkCreateImageView unavailable".to_string())
-            })?;
-        let fmt = desc.format.unwrap_or(self.inner.format);
-        let aspect_mask: u32 = if fmt.is_depth_stencil() {
-            0x0002
+/// Creates a view of one image.
+fn make_image_view(
+    image: &VkImageInner,
+    format: TextureFormat,
+    aspect_mask: u32,
+    range: &ViewRange,
+) -> GpuResult<VkHandle> {
+    let dev = &image.dev;
+    let create_iv = dev
+        .fns
+        .create_image_view
+        .ok_or_else(|| missing("vkCreateImageView"))?;
+    let ivci = VkImageViewCreateInfo {
+        s_type: VK_STYPE_IMAGE_VIEW_CREATE_INFO,
+        p_next: ptr::null(),
+        flags: 0,
+        image: image.image,
+        view_type: match range.dimension {
+            TextureViewDimension::D1 => 0,
+            TextureViewDimension::D2 => 1,
+            TextureViewDimension::D3 => 2,
+            TextureViewDimension::Cube => 3,
+            TextureViewDimension::D2Array => 5,
+            TextureViewDimension::CubeArray => 6,
+        },
+        format: to_vk_format(format),
+        components: VkComponentMapping {
+            r: 0,
+            g: 0,
+            b: 0,
+            a: 0,
+        },
+        subresource_range: VkImageSubresourceRange {
+            aspect_mask,
+            base_mip_level: range.base_mip,
+            level_count: range.mips,
+            base_array_layer: range.base_layer,
+            layer_count: range.layers,
+        },
+    };
+    let mut view: VkHandle = 0;
+    let r = create_iv(
+        dev.device,
+        &ivci as *const VkImageViewCreateInfo,
+        ptr::null(),
+        &mut view as *mut VkHandle,
+    );
+    if r != VK_SUCCESS || view == 0 {
+        return Err(GpuError::ResourceCreation(
+            format!(
+            "vkCreateImageView failed with VkResult {}",
+            r
+        ),
+        ));
+    }
+    Ok(view)
+}
+
+/// Creates a view, and a second one for use as an attachment if the first covers more than one
+/// mip level or layer.
+fn image_view(
+    image: &Arc<VkImageInner>,
+    format: TextureFormat,
+    aspect: TextureAspect,
+    range: &ViewRange,
+) -> GpuResult<HalTextureView> {
+    let aspect_mask = if !format.is_depth_stencil() {
+        0x0001 // COLOR
+    } else if aspect == TextureAspect::StencilOnly && format.has_stencil() {
+        0x0004 // STENCIL
+    } else {
+        0x0002 // DEPTH
+    };
+    let view = make_image_view(image, format, aspect_mask, range)?;
+    let mut inner = VkImageViewInner {
+        dev: image.dev.clone(),
+        view,
+        format,
+        width: image.width.checked_shr(range.base_mip).unwrap_or(0).max(1),
+        height: image.height.checked_shr(range.base_mip).unwrap_or(0).max(1),
+        sample_count: image.sample_count,
+        attachment_view: 0,
+        image: image.clone(),
+    };
+    if image.attachment && !image.is_3d {
+        inner.attachment_view = if range.mips == 1 && range.layers == 1 {
+            view
         } else {
-            0x0001
+            let first = ViewRange {
+                dimension: TextureViewDimension::D2,
+                mips: 1,
+                layers: 1,
+                ..*range
+            };
+            make_image_view(image, format, aspect_mask, &first)?
         };
-        let ivci = VkImageViewCreateInfo {
-            s_type: VK_STYPE_IMAGE_VIEW_CREATE_INFO,
-            p_next: ptr::null(),
-            flags: 0,
-            image: self.inner.image,
-            view_type: 1, // 2D
-            format: to_vk_format(fmt),
-            components: VkComponentMapping {
-                r: 0,
-                g: 0,
-                b: 0,
-                a: 0,
-            },
-            subresource_range: VkImageSubresourceRange {
-                aspect_mask,
-                base_mip_level: desc.base_mip_level,
-                level_count: desc.mip_level_count.unwrap_or_else(|| {
-                    self.inner
-                        .mip_level_count
-                        .saturating_sub(desc.base_mip_level)
-                        .max(1)
-                }),
-                base_array_layer: desc.base_array_layer,
-                layer_count: desc.array_layer_count.unwrap_or(1),
-            },
-        };
-        let mut view: VkHandle = 0;
-        let r = create_iv(
-            self.inner.dev.device,
-            &ivci as *const VkImageViewCreateInfo,
-            ptr::null(),
-            &mut view as *mut VkHandle,
-        );
-        if r != VK_SUCCESS || view == 0 {
-            return Err(GpuError::ResourceCreation(
-                format!(
-                "vkCreateImageView failed with VkResult {}",
-                r
-            ),
-            ));
-        }
-        Ok(HalTextureView {
-            inner: Some(Arc::new(VkImageViewInner {
-                dev: self.inner.dev.clone(),
-                view,
-                format: fmt,
-                width: self.inner.width,
-                height: self.inner.height,
-                sample_count: self.inner.sample_count,
-                is_swapchain: false,
-                _image: Some(self.inner.clone()),
-            })),
-        })
+    }
+    Ok(HalTextureView {
+        inner: Some(Arc::new(inner)),
+    })
+}
+
+impl HalTexture {
+    pub(crate) fn create_view(
+        &self,
+        desc: &TextureViewDescriptor,
+        range: &ViewRange,
+    ) -> GpuResult<HalTextureView> {
+        let format = desc.format.unwrap_or(self.inner.format);
+        image_view(&self.inner, format, desc.aspect, range)
     }
 }
 
+/// What the driver says about a surface.
+struct SurfaceInfo {
+    /// VkSurfaceCapabilitiesKHR, 13 `u32`s.
+    caps: [u32; 13],
+    /// (VkFormat, VkColorSpaceKHR)
+    formats: Vec<[u32; 2]>,
+    present_modes: Vec<u32>,
+}
+
 impl HalSurface {
-    pub(crate) fn get_capabilities(&self, _adapter: &HalAdapter) -> SurfaceCapabilities {
-        SurfaceCapabilities {
-            formats: vec![TextureFormat::Bgra8UnormSrgb, TextureFormat::Rgba8UnormSrgb],
-            present_modes: vec![PresentMode::Fifo, PresentMode::Immediate],
-            alpha_modes: vec![CompositeAlphaMode::Opaque],
+    unsafe fn query(&self, phys: VkPhysicalDevice) -> GpuResult<SurfaceInfo> {
+        unsafe {
+            let inst = &self.surface.inst;
+            let surface = self.surface.surface;
+            let load = |name: &[u8]| {
+                let p = (inst.get_proc)(inst.instance, name.as_ptr());
+                if p.is_null() {
+                    Err(missing("VK_KHR_surface"))
+                } else {
+                    Ok(p)
+                }
+            };
+            let support: extern "C" fn(VkPhysicalDevice, u32, VkHandle, *mut u32) -> VkResult =
+                transmute(load(b"vkGetPhysicalDeviceSurfaceSupportKHR\0")?);
+            let get_caps: extern "C" fn(VkPhysicalDevice, VkHandle, *mut u32) -> VkResult =
+                transmute(load(b"vkGetPhysicalDeviceSurfaceCapabilitiesKHR\0")?);
+            let get_formats: extern "C" fn(
+                VkPhysicalDevice,
+                VkHandle,
+                *mut u32,
+                *mut [u32; 2],
+            ) -> VkResult = transmute(load(b"vkGetPhysicalDeviceSurfaceFormatsKHR\0")?);
+            let get_modes: extern "C" fn(
+                VkPhysicalDevice,
+                VkHandle,
+                *mut u32,
+                *mut u32,
+            ) -> VkResult = transmute(load(b"vkGetPhysicalDeviceSurfacePresentModesKHR\0")?);
+
+            let mut can_present: u32 = 0;
+            let r = support(phys, 0, surface, &mut can_present as *mut u32);
+            if r != VK_SUCCESS || can_present == 0 {
+                return Err(GpuError::SurfaceError(
+                    "this Vulkan device cannot present to the surface".to_string(),
+                ));
+            }
+            let mut caps = [0u32; 13];
+            let r = get_caps(phys, surface, caps.as_mut_ptr());
+            if r != VK_SUCCESS {
+                return Err(failed("vkGetPhysicalDeviceSurfaceCapabilitiesKHR", r));
+            }
+            let mut n: u32 = 0;
+            let _ = get_formats(phys, surface, &mut n as *mut u32, ptr::null_mut());
+            let mut formats = vec![[0u32; 2]; n as usize];
+            let _ = get_formats(phys, surface, &mut n as *mut u32, formats.as_mut_ptr());
+            formats.truncate(n as usize);
+            let mut n: u32 = 0;
+            let _ = get_modes(phys, surface, &mut n as *mut u32, ptr::null_mut());
+            let mut present_modes = vec![0u32; n as usize];
+            let _ = get_modes(
+                phys,
+                surface,
+                &mut n as *mut u32,
+                present_modes.as_mut_ptr(),
+            );
+            present_modes.truncate(n as usize);
+            Ok(SurfaceInfo {
+                caps,
+                formats,
+                present_modes,
+            })
         }
+    }
+
+    pub(crate) fn get_capabilities(&self, adapter: &HalAdapter) -> SurfaceCapabilities {
+        let mut result = SurfaceCapabilities {
+            formats: Vec::new(),
+            present_modes: Vec::new(),
+            alpha_modes: vec![CompositeAlphaMode::Opaque],
+        };
+        if let Ok(info) = unsafe { self.query(adapter.phys) } {
+            for format in [
+                TextureFormat::Bgra8UnormSrgb,
+                TextureFormat::Rgba8UnormSrgb,
+                TextureFormat::Bgra8Unorm,
+                TextureFormat::Rgba8Unorm,
+            ] {
+                if info.has_format(format) {
+                    result.formats.push(format);
+                }
+            }
+            for mode in [
+                PresentMode::Fifo,
+                PresentMode::Mailbox,
+                PresentMode::Immediate,
+            ] {
+                if info.present_modes.contains(&to_vk_present_mode(mode)) {
+                    result.present_modes.push(mode);
+                }
+            }
+        }
+        result
     }
 
     pub(crate) fn configure(
@@ -5603,33 +5834,59 @@ impl HalSurface {
                 "VK_KHR_swapchain extension not available on this Vulkan device".to_string(),
             ));
         };
-        let old = self.swapchain;
+        let info = unsafe { self.query(device.inner.phys)? };
+        if !info.has_format(config.format) {
+            return Err(GpuError::SurfaceError(
+                format!(
+                "the surface has no format {:?}, see Surface::get_capabilities",
+                config.format
+            ),
+            ));
+        }
+        let caps = &info.caps;
+        let mut image_count = caps[0].max(2);
+        if caps[1] != 0 {
+            image_count = image_count.min(caps[1]);
+        }
+        // The window system can prescribe the size; then minimum and maximum are the same.
+        let width = config.width.min(caps[6]).max(caps[4]);
+        let height = config.height.min(caps[7]).max(caps[5]);
+        if width == 0 || height == 0 {
+            return Err(GpuError::SurfaceError(
+                "the window has no visible area".to_string(),
+            ));
+        }
+        let mode = to_vk_present_mode(config.present_mode);
+        let old = self.swapchain.take();
+        self.images.clear();
         let sci = VkSwapchainCreateInfoKHR {
             s_type: VK_STYPE_SWAPCHAIN_CREATE_INFO_KHR,
             p_next: ptr::null(),
             flags: 0,
-            surface: self.surface,
-            min_image_count: 2,
+            surface: self.surface.surface,
+            min_image_count: image_count,
             image_format: to_vk_format(config.format),
             image_color_space: 0, // SRGB_NONLINEAR_KHR
-            image_extent: VkExtent2D {
-                width: config.width,
-                height: config.height,
-            },
+            image_extent: VkExtent2D { width, height },
             image_array_layers: 1,
-            image_usage: 0x0010, // COLOR_ATTACHMENT_BIT
+            image_usage: (to_vk_image_usage(config.usage, false) & caps[12]) | 0x0010, // COLOR_ATTACHMENT_BIT
             image_sharing_mode: 0,
             queue_family_index_count: 0,
             p_queue_family_indices: ptr::null(),
-            pre_transform: 0x0001,   // IDENTITY_BIT_KHR
-            composite_alpha: 0x0001, // OPAQUE_BIT_KHR
-            present_mode: match config.present_mode {
-                PresentMode::Immediate => 0,
-                PresentMode::Mailbox => 1,
-                PresentMode::Fifo => 2,
+            pre_transform: if caps[9] & 1 != 0 { 1 } else { caps[10] }, // IDENTITY or current
+            // OPAQUE, or the first mode that there is.
+            composite_alpha: if caps[11] & 1 != 0 {
+                1
+            } else {
+                caps[11] & caps[11].wrapping_neg()
+            },
+            present_mode: if info.present_modes.contains(&mode) {
+                mode
+            } else {
+                to_vk_present_mode(PresentMode::Fifo)
             },
             clipped: 1,
-            old_swapchain: old,
+            old_swapchain: old.as_ref().map_or(0, |o| o.swapchain),
         };
         let mut sc: VkHandle = 0;
         let r = create_sc(
@@ -5638,11 +5895,8 @@ impl HalSurface {
             ptr::null(),
             &mut sc as *mut VkHandle,
         );
-        if old != 0 {
-            if let Some(dsc) = device.inner.fns.destroy_swapchain {
-                dsc(device.inner.device, old, ptr::null());
-            }
-        }
+        // The old one is retired now, also after an error. Frames may still hold it.
+        drop(old);
         if r != VK_SUCCESS || sc == 0 {
             return Err(GpuError::SurfaceError(
                 format!(
@@ -5651,82 +5905,115 @@ impl HalSurface {
             ),
             ));
         }
-        let mut images = Vec::new();
-        if let Some(get_imgs) = device.inner.fns.get_swapchain_images {
-            let mut count: u32 = 0;
-            if get_imgs(
+        let mut swapchain = VkSwapchainInner {
+            dev: device.inner.clone(),
+            _surface: self.surface.clone(),
+            swapchain: sc,
+            image_available: 0,
+            render_finished: Vec::new(),
+        };
+        let get_imgs = device
+            .inner
+            .fns
+            .get_swapchain_images
+            .ok_or_else(|| missing("vkGetSwapchainImagesKHR"))?;
+        let mut count: u32 = 0;
+        let r = get_imgs(
+            device.inner.device,
+            sc,
+            &mut count as *mut u32,
+            ptr::null_mut(),
+        );
+        let mut images = vec![0u64; count as usize];
+        if r != VK_SUCCESS
+            || count == 0
+            || get_imgs(
                 device.inner.device,
                 sc,
                 &mut count as *mut u32,
-                ptr::null_mut(),
-            ) == VK_SUCCESS
-                && count > 0
-            {
-                images = vec![0u64; count as usize];
-                let _ = get_imgs(
-                    device.inner.device,
-                    sc,
-                    &mut count as *mut u32,
-                    images.as_mut_ptr(),
-                );
+                images.as_mut_ptr(),
+            ) != VK_SUCCESS
+        {
+            return Err(GpuError::SurfaceError(
+                "vkGetSwapchainImagesKHR gave no images".to_string(),
+            ));
+        }
+        let create_sem = device
+            .inner
+            .fns
+            .create_semaphore
+            .ok_or_else(|| missing("vkCreateSemaphore"))?;
+        let sem_ci = VkSemaphoreCreateInfo {
+            s_type: VK_STYPE_SEMAPHORE_CREATE_INFO,
+            p_next: ptr::null(),
+            flags: 0,
+        };
+        for i in 0..=images.len() {
+            let mut sem: VkHandle = 0;
+            let r = create_sem(
+                device.inner.device,
+                &sem_ci as *const VkSemaphoreCreateInfo,
+                ptr::null(),
+                &mut sem as *mut VkHandle,
+            );
+            if r != VK_SUCCESS {
+                return Err(failed("vkCreateSemaphore", r));
+            }
+            if i == 0 {
+                swapchain.image_available = sem;
+            } else {
+                swapchain.render_finished.push(sem);
             }
         }
-        // Create presentation semaphores if not yet allocated
-        if self.image_available == 0 || self.render_finished.len() < images.len() {
-            if let Some(create_sem) = device.inner.fns.create_semaphore {
-                let sem_ci = VkSemaphoreCreateInfo {
-                    s_type: VK_STYPE_SEMAPHORE_CREATE_INFO,
-                    p_next: ptr::null(),
-                    flags: 0,
-                };
-                if self.image_available == 0 {
-                    let _ = create_sem(
-                        device.inner.device,
-                        &sem_ci as *const VkSemaphoreCreateInfo,
-                        ptr::null(),
-                        &mut self.image_available as *mut VkHandle,
-                    );
-                }
-                while self.render_finished.len() < images.len() {
-                    let mut sem: VkHandle = 0;
-                    let _ = create_sem(
-                        device.inner.device,
-                        &sem_ci as *const VkSemaphoreCreateInfo,
-                        ptr::null(),
-                        &mut sem as *mut VkHandle,
-                    );
-                    self.render_finished.push(sem);
-                }
-            }
-        }
-        self.dev = Some(device.inner.clone());
-        self.swapchain = sc;
-        self.images = images;
-        self.format = config.format;
-        self.width = config.width;
-        self.height = config.height;
+        let swapchain = Arc::new(swapchain);
+        self.images = images
+            .iter()
+            .map(|&image| {
+                Arc::new(VkImageInner {
+                    dev: device.inner.clone(),
+                    image,
+                    memory: 0,
+                    format: config.format,
+                    width,
+                    height,
+                    mip_level_count: 1,
+                    array_layers: 1,
+                    is_3d: false,
+                    attachment: true,
+                    sample_count: 1,
+                    home: LAYOUT_PRESENT_SRC,
+                    ready: Mutex::new(false),
+                    swapchain: Some(swapchain.clone()),
+                })
+            })
+            .collect();
+        self.swapchain = Some(swapchain);
         Ok(())
     }
 
     pub(crate) fn get_current_texture(&self) -> GpuResult<HalSurfaceTexture> {
-        let dev = self.dev.as_ref().ok_or_else(|| {
+        let swapchain = self.swapchain.as_ref().ok_or_else(|| {
             GpuError::SurfaceError(
                 "surface must be configured before acquiring a frame".to_string(),
             )
         })?;
+        let dev = &swapchain.dev;
         let acq = dev.fns.acquire_next_image.ok_or_else(|| {
             GpuError::Unsupported("vkAcquireNextImageKHR unavailable".to_string())
         })?;
+        // A frame that was dropped before a submit has left its semaphore signaled.
+        flush_frames(dev, swapchain.image_available)?;
         let mut idx: u32 = 0;
         let r = acq(
             dev.device,
-            self.swapchain,
-            !0u64,
-            self.image_available,
+            swapchain.swapchain,
+            ACQUIRE_TIMEOUT_NS,
+            swapchain.image_available,
             0,
             &mut idx as *mut u32,
         );
-        if r != VK_SUCCESS {
+        // Suboptimal: the image was acquired and can be shown, but the size is not the best.
+        if r != VK_SUCCESS && r != VK_SUBOPTIMAL_KHR {
             return Err(GpuError::SurfaceError(
                 format!(
                 "vkAcquireNextImageKHR failed with VkResult {}",
@@ -5734,105 +6021,105 @@ impl HalSurface {
             ),
             ));
         }
-        if self.image_available != 0 {
-            *dev.pending_acquire_sem.lock().unwrap() = Some(self.image_available);
-        }
-        let render_finished = self.render_finished.get(idx as usize).copied().unwrap_or(0);
-        if render_finished != 0 {
-            *dev.pending_present_sem.lock().unwrap() = Some(render_finished);
-            *dev.present_sem_signaled.lock().unwrap() = false;
-        }
-        let image = self.images.get(idx as usize).copied().unwrap_or(0);
+        let image = self.images.get(idx as usize).cloned().ok_or_else(|| {
+            GpuError::SurfaceError("swapchain image index out of range".to_string())
+        })?;
+        // The contents of the last time are gone.
+        *image.ready.lock().unwrap() = false;
+        let render_finished = swapchain.render_finished[idx as usize];
+        let drawn = Arc::new(AtomicBool::new(false));
+        dev.pending_frames.lock().unwrap().push(PendingFrame {
+            image: image.clone(),
+            image_available: swapchain.image_available,
+            render_finished,
+            drawn: drawn.clone(),
+        });
         Ok(HalSurfaceTexture {
-            dev: dev.clone(),
-            swapchain: self.swapchain,
+            swapchain: swapchain.clone(),
             image,
             image_index: idx,
             render_finished,
-            format: self.format,
-            width: self.width,
-            height: self.height,
+            drawn,
         })
     }
 }
 
+/// Longest wait for a free swapchain image. A window that is never shown gets none.
+const ACQUIRE_TIMEOUT_NS: u64 = 5_000_000_000;
+
+impl SurfaceInfo {
+    fn has_format(&self, format: TextureFormat) -> bool {
+        let wanted = to_vk_format(format);
+        // A single UNDEFINED entry means that every format is possible.
+        self.formats
+            .iter()
+            .any(|f| f[1] == 0 && (f[0] == wanted || f[0] == 0))
+    }
+}
+
+fn to_vk_present_mode(mode: PresentMode) -> u32 {
+    match mode {
+        PresentMode::Immediate => 0,
+        PresentMode::Mailbox => 1,
+        PresentMode::Fifo => 2,
+    }
+}
+
+/// Submits an empty command buffer if a frame with this semaphore still waits for a submit.
+fn flush_frames(dev: &Arc<VkDeviceInner>, image_available: VkHandle) -> GpuResult<()> {
+    let waits = dev
+        .pending_frames
+        .lock()
+        .unwrap()
+        .iter()
+        .any(|f| f.image_available == image_available);
+    if waits {
+        HalDevice { inner: dev.clone() }.submit(&[])?;
+    }
+    Ok(())
+}
+
 impl HalSurfaceTexture {
     pub(crate) fn create_view(&self, format: TextureFormat) -> HalTextureView {
-        let Some(create_iv) = self.dev.fns.create_image_view else {
-            return HalTextureView { inner: None };
+        let range = ViewRange {
+            dimension: TextureViewDimension::D2,
+            base_mip: 0,
+            mips: 1,
+            base_layer: 0,
+            layers: 1,
         };
-        let ivci = VkImageViewCreateInfo {
-            s_type: VK_STYPE_IMAGE_VIEW_CREATE_INFO,
-            p_next: ptr::null(),
-            flags: 0,
-            image: self.image,
-            view_type: 1,
-            format: to_vk_format(format),
-            components: VkComponentMapping {
-                r: 0,
-                g: 0,
-                b: 0,
-                a: 0,
-            },
-            subresource_range: VkImageSubresourceRange {
-                aspect_mask: 1,
-                base_mip_level: 0,
-                level_count: 1,
-                base_array_layer: 0,
-                layer_count: 1,
-            },
-        };
-        let mut view: VkHandle = 0;
-        let _ = create_iv(
-            self.dev.device,
-            &ivci as *const VkImageViewCreateInfo,
-            ptr::null(),
-            &mut view as *mut VkHandle,
-        );
-        HalTextureView {
-            inner: Some(Arc::new(VkImageViewInner {
-                dev: self.dev.clone(),
-                view,
-                format: self.format,
-                width: self.width,
-                height: self.height,
-                sample_count: 1,
-                is_swapchain: true,
-                _image: None,
-            })),
-        }
+        image_view(&self.image, format, TextureAspect::All, &range)
+            .unwrap_or(HalTextureView { inner: None })
     }
 
     pub(crate) fn present(self) -> GpuResult<()> {
-        let Some(pres) = self.dev.fns.queue_present else {
-            return Ok(());
-        };
-        let signaled = {
-            let mut g = self.dev.present_sem_signaled.lock().unwrap();
-            let s = *g;
-            *g = false;
-            s
-        };
-        let sc = self.swapchain;
+        let dev = &self.swapchain.dev;
+        let pres = dev
+            .fns
+            .queue_present
+            .ok_or_else(|| missing("vkQueuePresentKHR"))?;
+        if !self.drawn.load(Ordering::Acquire) {
+            // Nothing was drawn: bring the image into the layout for presenting.
+            flush_frames(dev, self.swapchain.image_available)?;
+        }
+        let sc = self.swapchain.swapchain;
         let idx = self.image_index;
         let wait_sem = self.render_finished;
-        let use_wait = signaled && wait_sem != 0;
         let pi = VkPresentInfoKHR {
             s_type: VK_STYPE_PRESENT_INFO_KHR,
             p_next: ptr::null(),
-            wait_semaphore_count: if use_wait { 1 } else { 0 },
-            p_wait_semaphores: if use_wait {
-                &wait_sem as *const VkHandle
-            } else {
-                ptr::null()
-            },
+            wait_semaphore_count: 1,
+            p_wait_semaphores: &wait_sem as *const VkHandle,
             swapchain_count: 1,
             p_swapchains: &sc as *const VkHandle,
             p_image_indices: &idx as *const u32,
             p_results: ptr::null_mut(),
         };
-        let r = pres(self.dev.queue, &pi as *const VkPresentInfoKHR);
-        if r != VK_SUCCESS {
+        let r = {
+            let _guard = dev.submit_lock.lock().unwrap();
+            pres(dev.queue, &pi as *const VkPresentInfoKHR)
+        };
+        if r != VK_SUCCESS && r != VK_SUBOPTIMAL_KHR {
             return Err(GpuError::SurfaceError(
                 format!(
                 "vkQueuePresentKHR failed with VkResult {}",

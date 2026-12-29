@@ -10,7 +10,7 @@ use std::{
 };
 
 use crate::{
-    check,
+    check::{self, ViewRange},
     error::{GpuError, GpuResult},
     hal::{BoundEntry, BoundResource, ComputeCmd, RecordedCommand, RenderCmd},
     types::{
@@ -1421,7 +1421,7 @@ pub(crate) struct HalComputePipeline {
 
 pub(crate) struct HalSurface {
     buffers: Vec<Arc<Dx12TextureInner>>,
-    swapchain: Option<ComPtr>,
+    swapchain: Option<Arc<ComPtr>>,
     dev: Option<Arc<Dx12DeviceInner>>,
     hwnd: *mut u8,
     format: TextureFormat,
@@ -1435,7 +1435,8 @@ pub(crate) struct HalSurface {
 
 pub(crate) struct HalSurfaceTexture {
     texture: Arc<Dx12TextureInner>,
-    swapchain: ComRaw,
+    /// Shared with the surface: the frame may outlive it.
+    swapchain: Arc<ComPtr>,
     sync_interval: u32,
     present_flags: u32,
     dev: Arc<Dx12DeviceInner>,
@@ -4543,7 +4544,11 @@ impl HalBuffer {
 }
 
 impl HalTexture {
-    pub(crate) fn create_view(&self, desc: &TextureViewDescriptor) -> GpuResult<HalTextureView> {
+    pub(crate) fn create_view(
+        &self,
+        desc: &TextureViewDescriptor,
+        range: &ViewRange,
+    ) -> GpuResult<HalTextureView> {
         let fmt = desc.format.unwrap_or(self.inner.format);
         let mut rtv_cpu = 0u64;
         let mut dsv_cpu = 0u64;
@@ -4758,7 +4763,13 @@ impl HalSurface {
                 TextureFormat::Rgba8UnormSrgb => 28u32,
                 other => to_dxgi_format(other),
             };
-            let sc3 = if let Some(existing) = self.swapchain.take() {
+            let sc3 = if let Some(existing) = self.swapchain.clone() {
+                // ResizeBuffers fails while something refers to one of the buffers.
+                if self.buffers.iter().any(|b| Arc::strong_count(b) > 1) {
+                    return Err(GpuError::SurfaceError(
+                        "drop the frame and its views before configuring the surface".to_string(),
+                    ));
+                }
                 device.inner.wait_idle();
                 self.buffers.clear();
                 let resize: extern "C" fn(ComRaw, u32, u32, u32, u32, u32) -> HResult =
@@ -4850,9 +4861,10 @@ impl HalSurface {
                     ));
                 }
                 let sc1 = ComPtr::from_owned(sc1_raw);
-                sc1.query_interface(&IID_IDXGISWAPCHAIN3).ok_or_else(|| {
+                let sc3 = sc1.query_interface(&IID_IDXGISWAPCHAIN3).ok_or_else(|| {
                     GpuError::SurfaceError("IDXGISwapChain3 not supported".to_string())
-                })?
+                })?;
+                Arc::new(sc3)
             };
 
             let get_buf: extern "C" fn(ComRaw, u32, *const Guid, *mut ComRaw) -> HResult =
@@ -4917,7 +4929,7 @@ impl HalSurface {
         })?;
         Ok(HalSurfaceTexture {
             dev: dev.clone(),
-            swapchain: sc.raw(),
+            swapchain: sc.clone(),
             texture: tex,
             sync_interval: self.sync_interval,
             present_flags: if self.sync_interval == 0
@@ -4936,10 +4948,20 @@ impl HalSurfaceTexture {
         let tex = HalTexture {
             inner: self.texture.clone(),
         };
-        tex.create_view(&TextureViewDescriptor {
-            format: Some(format),
-            ..TextureViewDescriptor::default()
-        })
+        let range = ViewRange {
+            dimension: TextureViewDimension::D2,
+            base_mip: 0,
+            mips: 1,
+            base_layer: 0,
+            layers: 1,
+        };
+        tex.create_view(
+            &TextureViewDescriptor {
+                format: Some(format),
+                ..TextureViewDescriptor::default()
+            },
+            &range,
+        )
         .unwrap_or_else(|_| HalTextureView {
             inner: Arc::new(Dx12TextureViewInner {
                 _dev: self.dev.clone(),
@@ -4957,9 +4979,10 @@ impl HalSurfaceTexture {
     pub(crate) fn present(self) -> GpuResult<()> {
         unsafe {
             let pres: extern "C" fn(ComRaw, u32, u32) -> HResult =
-                transmute(vtbl(self.swapchain, 8));
-            let hr = pres(self.swapchain, self.sync_interval, self.present_flags);
-            if hr != S_OK {
+                transmute(vtbl(self.swapchain.raw(), 8));
+            let hr = pres(self.swapchain.raw(), self.sync_interval, self.present_flags);
+            // Positive codes are no errors, such as DXGI_STATUS_OCCLUDED for a hidden window.
+            if hr < 0 {
                 return Err(GpuError::SurfaceError(
                     format!(
                     "IDXGISwapChain::Present failed with HRESULT 0x{:08x}",

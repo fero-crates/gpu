@@ -14,7 +14,7 @@ use std::{
 };
 
 use crate::{
-    check,
+    check::{self, ViewRange},
     error::{GpuError, GpuResult},
     hal::{BoundEntry, BoundResource, RecordedCommand, RenderCmd},
     shader::{GlslSamplerBinding, GlslUniformBlock, compile_wgsl_to_glsl_stage},
@@ -1842,7 +1842,11 @@ impl HalBuffer {
 }
 
 impl HalTexture {
-    pub(crate) fn create_view(&self, desc: &TextureViewDescriptor) -> GpuResult<HalTextureView> {
+    pub(crate) fn create_view(
+        &self,
+        desc: &TextureViewDescriptor,
+        range: &ViewRange,
+    ) -> GpuResult<HalTextureView> {
         Ok(HalTextureView {
             texture: Some(self.texture.clone()),
             format: desc.format.unwrap_or(self.format),

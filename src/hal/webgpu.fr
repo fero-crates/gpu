@@ -8,7 +8,8 @@
 use std::js::{FromJs, Promise, Type, Value, copy_bytes_to_fero, copy_bytes_to_js, global};
 
 use crate::{
-    BindGroupLayout, PipelineLayout, check,
+    BindGroupLayout, PipelineLayout,
+    check::{self, ViewRange},
     error::{GpuError, GpuResult},
     hal::{BoundEntry, BoundResource, ComputeCmd, RecordedCommand, RenderCmd},
     types::{
@@ -1505,7 +1506,11 @@ impl HalBuffer {
 }
 
 impl HalTexture {
-    pub(crate) fn create_view(&self, desc: &TextureViewDescriptor) -> GpuResult<HalTextureView> {
+    pub(crate) fn create_view(
+        &self,
+        desc: &TextureViewDescriptor,
+        range: &ViewRange,
+    ) -> GpuResult<HalTextureView> {
         let obj = js_obj();
         obj.set(
             "format",
