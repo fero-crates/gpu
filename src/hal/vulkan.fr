@@ -237,6 +237,23 @@ struct VkPhysicalDeviceFeatures {
 }
 
 #[repr(C)]
+struct VkPhysicalDeviceProperties2 {
+    s_type: u32,
+    p_next: *mut VkPhysicalDeviceSubgroupProperties,
+    properties: VkPhysicalDeviceProperties,
+}
+
+#[repr(C)]
+struct VkPhysicalDeviceSubgroupProperties {
+    s_type: u32,
+    p_next: *mut u8,
+    subgroup_size: u32,
+    supported_stages: u32,
+    supported_operations: u32,
+    quad_operations_in_all_stages: u32,
+}
+
+#[repr(C)]
 struct VkPhysicalDeviceUniformBufferStandardLayoutFeatures {
     s_type: u32,
     p_next: *const u8,
@@ -1701,6 +1718,8 @@ struct VkDeviceInner {
     phys: VkPhysicalDevice,
     /// The occlusionQueryPrecise feature.
     precise_queries: bool,
+    /// The compressed formats that the device has.
+    compression: Features,
     submit_lock: Mutex<()>,
     /// Swapchain images that were acquired after the last submit.
     pending_frames: Mutex<Vec<PendingFrame>>,
@@ -2781,6 +2800,20 @@ impl HalInstance {
     }
 }
 
+fn compression_features(core: &VkPhysicalDeviceFeatures) -> Features {
+    let mut out = Features::empty();
+    for (index, feature) in [
+        (20, Features::TEXTURE_COMPRESSION_ETC2),
+        (21, Features::TEXTURE_COMPRESSION_ASTC),
+        (22, Features::TEXTURE_COMPRESSION_BC),
+    ] {
+        if core.f[index] != 0 {
+            out |= feature;
+        }
+    }
+    out
+}
+
 unsafe fn load_dev_fn<T>(
     get_dev_proc: FnGetDeviceProcAddr,
     dev: VkDevice,
@@ -2806,10 +2839,63 @@ impl HalAdapter {
     }
 
     pub(crate) fn features(&self) -> Features {
-        Features::TIMESTAMP_QUERY
-            | Features::TEXTURE_COMPRESSION_BC
-            | Features::SUBGROUPS
-            | Features::TEXTURE_BINDING_ARRAY
+        unsafe {
+            let core = self.core_features();
+            let mut features = Features::TIMESTAMP_QUERY | compression_features(&core);
+            // shaderSampledImageArrayDynamicIndexing
+            if core.f[34] != 0 {
+                features |= Features::TEXTURE_BINDING_ARRAY;
+            }
+            if self.has_subgroups() {
+                features |= Features::SUBGROUPS;
+            }
+            features
+        }
+    }
+
+    unsafe fn core_features(&self) -> VkPhysicalDeviceFeatures {
+        let mut features = VkPhysicalDeviceFeatures { f: [0u32; 55] };
+        unsafe {
+            let get = (self.inst.get_proc)(
+                self.inst.instance,
+                b"vkGetPhysicalDeviceFeatures\0".as_ptr(),
+            );
+            if !get.is_null() {
+                let get: extern "C" fn(VkPhysicalDevice, *mut VkPhysicalDeviceFeatures) =
+                    transmute(get);
+                get(self.phys, &mut features as *mut VkPhysicalDeviceFeatures);
+            }
+        }
+        features
+    }
+
+    /// Whether compute shaders have all subgroup operations of WGSL.
+    unsafe fn has_subgroups(&self) -> bool {
+        // Basic, vote, arithmetic, ballot, shuffle, relative shuffle, quad.
+        const OPERATIONS: u32 = 0xbf;
+        const COMPUTE_STAGE: u32 = 0x20;
+        unsafe {
+            let get = (self.inst.get_proc)(
+                self.inst.instance,
+                b"vkGetPhysicalDeviceProperties2\0".as_ptr(),
+            );
+            if get.is_null() {
+                return false;
+            }
+            let get: extern "C" fn(VkPhysicalDevice, *mut VkPhysicalDeviceProperties2) =
+                transmute(get);
+            let mut subgroups: VkPhysicalDeviceSubgroupProperties = std::mem::zeroed();
+            subgroups.s_type = 1000094000;
+            let mut properties: VkPhysicalDeviceProperties2 = std::mem::zeroed();
+            properties.s_type = 1000059001;
+            properties.p_next = &mut subgroups as *mut VkPhysicalDeviceSubgroupProperties;
+            get(
+                self.phys,
+                &mut properties as *mut VkPhysicalDeviceProperties2,
+            );
+            subgroups.supported_stages & COMPUTE_STAGE != 0
+                && subgroups.supported_operations & OPERATIONS == OPERATIONS
+        }
     }
 
     pub(crate) fn request_device(&self, _desc: &DeviceDescriptor) -> GpuResult<HalDevice> {
@@ -2822,20 +2908,11 @@ impl HalAdapter {
                 self.inst.instance,
                 b"vkGetPhysicalDeviceMemoryProperties\0".as_ptr(),
             );
-            let feat_ptr = (self.inst.get_proc)(
-                self.inst.instance,
-                b"vkGetPhysicalDeviceFeatures\0".as_ptr(),
-            );
             // Enable every core feature the device supports (WGSL needs e.g.
             // vertexPipelineStoresAndAtomics for storage buffers in vertex shaders). One of them
             // is robustBufferAccess: an index out of range in a shader must not reach the memory
             // of other resources.
-            let mut features = VkPhysicalDeviceFeatures { f: [0u32; 55] };
-            if !feat_ptr.is_null() {
-                let get_features: extern "C" fn(VkPhysicalDevice, *mut VkPhysicalDeviceFeatures) =
-                    transmute(feat_ptr);
-                get_features(self.phys, &mut features as *mut VkPhysicalDeviceFeatures);
-            }
+            let features = self.core_features();
             if cd_ptr.is_null() || gdq_ptr.is_null() || gdpa_ptr.is_null() || mem_ptr.is_null() {
                 return Err(GpuError::DeviceError(
                     "failed to resolve core Vulkan entry points".to_string(),
@@ -3090,6 +3167,7 @@ impl HalAdapter {
                     mem_props,
                     phys: self.phys,
                     precise_queries: features.f[23] != 0,
+                    compression: compression_features(&features),
                     submit_lock: Mutex::new(()),
                     pending_frames: Mutex::new(Vec::new()),
                     fns,
@@ -3260,6 +3338,16 @@ impl HalDevice {
             return Err(GpuError::Validation(
                 "texture dimensions must be non-zero".to_string(),
             ));
+        }
+        if let Some(feature) = desc.format.compression() {
+            if !self.inner.compression.contains(feature) {
+                return Err(GpuError::Unsupported(
+                    format!(
+                    "this Vulkan device has no textures of the format {:?}",
+                    desc.format
+                ),
+                ));
+            }
         }
         let create_img = self
             .inner

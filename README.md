@@ -11,8 +11,14 @@ Cross-platform, safe, WebGPU-inspired GPU compute and rendering library for Fero
   - **Windows**: Native Direct3D 12 (`d3d12.dll` / `dxgi.dll` / `d3dcompiler_47.dll`) and dynamic Vulkan 1.1 (`vulkan-1.dll`) with runtime backend selection (`Backends::DX12`, `Backends::VULKAN`).
   - **Linux / Android**: Dynamic Vulkan 1.1 (`libvulkan.so.1`) loader.
   - **Web (`js-wasm32`)**: Browser WebGPU (`navigator.gpu`) and, where the browser has none, WebGL2 (`canvas.getContext("webgl2")`). Create the `Surface` before the adapter. WebGL2 has no compute shaders, storage buffers or textures, multisampling, queries and compressed textures; asking for them gives `GpuError::Unsupported`. A shader there sees a texture only as a whole, not a view of some of its layers.
-- **Modern GPU capabilities**: MSAA resolve, depth & stencil testing, blend constants, dynamic uniform offsets, indirect draw/dispatch, BC1–BC7 / ETC2 / ASTC 4×4 block-compressed textures, occlusion & timestamp `QuerySet`s, reusable `RenderBundle`s, async `Future` buffer readback (`Buffer::read_async`), compute shader subgroups (`enable subgroups;`), bindless resource arrays (`binding_array<...>`), and hardware ray tracing (`Blas`, `Tlas`, `build_acceleration_structures`).
+- **Modern GPU capabilities**: MSAA resolve, depth & stencil testing, blend constants, dynamic uniform offsets, indirect draw/dispatch, BC1–BC7 / ETC2 / ASTC 4×4 block-compressed textures, occlusion & timestamp `QuerySet`s, reusable `RenderBundle`s, async `Future` buffer readback (`Buffer::read_async`), compute shader subgroups (`enable subgroups;`), bindless resource arrays (`binding_array<...>`), and hardware ray tracing (`Blas`, `Tlas`, `build_acceleration_structures`). Not every device has all of them: ask `Adapter::features`. Ray tracing is only there on Metal, subgroups are not on Direct3D 12, and ETC2 / ASTC textures are on Apple Silicon and mobile GPUs.
 - **Window-agnostic surfaces**: Decoupled from any windowing crate via `SurfaceTarget` raw handles (pairs seamlessly with `window`, `math`, and `image`).
+
+## Limits to know
+
+- What the API or a device cannot do is an error (`GpuError::Validation` or `GpuError::Unsupported`), not a silent wrong result. WGSL with type errors is refused, also where a driver would accept the generated code.
+- On Direct3D 12 the GPU cannot copy into a `UNIFORM` or `MAP_WRITE` buffer (use `Queue::write_buffer`), and `@builtin(vertex_index)` and `@builtin(instance_index)` start at 0, without `first_vertex`, `base_vertex` and `first_instance`.
+- Timestamps are in ticks of the device on Vulkan and Direct3D 12, and the length of a tick is not available yet.
 
 ## Quick Start
 

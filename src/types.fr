@@ -305,6 +305,28 @@ impl TextureFormat {
         )
     }
 
+    /// The feature that a compressed format needs.
+    #[allow(dead_code)]
+    pub(crate) fn compression(self) -> Option<Features> {
+        match self {
+            TextureFormat::Bc1RgbaUnorm
+            | TextureFormat::Bc1RgbaUnormSrgb
+            | TextureFormat::Bc3RgbaUnorm
+            | TextureFormat::Bc3RgbaUnormSrgb
+            | TextureFormat::Bc4RUnorm
+            | TextureFormat::Bc5RgUnorm
+            | TextureFormat::Bc7RgbaUnorm
+            | TextureFormat::Bc7RgbaUnormSrgb => Some(Features::TEXTURE_COMPRESSION_BC),
+            TextureFormat::Etc2Rgb8Unorm | TextureFormat::Etc2Rgba8Unorm => {
+                Some(Features::TEXTURE_COMPRESSION_ETC2)
+            }
+            TextureFormat::Astc4x4Unorm | TextureFormat::Astc4x4UnormSrgb => {
+                Some(Features::TEXTURE_COMPRESSION_ASTC)
+            }
+            _ => None,
+        }
+    }
+
     /// Returns the `(width, height)` in texels of a single texel block (`(1, 1)` for
     /// uncompressed formats, `(4, 4)` for 4x4 block-compressed formats).
     #[inline]

@@ -1265,12 +1265,12 @@ impl HalAdapter {
 
     pub(crate) fn features(&self) -> Features {
         let mut f = Features::SUBGROUPS | Features::TEXTURE_BINDING_ARRAY;
-        for (compression, feature) in [
-            (Compression::Bc, Features::TEXTURE_COMPRESSION_BC),
-            (Compression::Etc2, Features::TEXTURE_COMPRESSION_ETC2),
-            (Compression::Astc, Features::TEXTURE_COMPRESSION_ASTC),
+        for feature in [
+            Features::TEXTURE_COMPRESSION_BC,
+            Features::TEXTURE_COMPRESSION_ETC2,
+            Features::TEXTURE_COMPRESSION_ASTC,
         ] {
-            if supports_compression(self.device.raw(), compression) {
+            if supports_compression(self.device.raw(), feature) {
                 f |= feature;
             }
         }
@@ -1308,41 +1308,15 @@ impl HalAdapter {
     }
 }
 
-/// Families of compressed texture formats.
-#[derive(Copy, Clone, PartialEq)]
-enum Compression {
-    Bc,
-    Etc2,
-    Astc,
-}
-
-fn compression_of(format: TextureFormat) -> Option<Compression> {
-    match format {
-        TextureFormat::Bc1RgbaUnorm
-        | TextureFormat::Bc1RgbaUnormSrgb
-        | TextureFormat::Bc3RgbaUnorm
-        | TextureFormat::Bc3RgbaUnormSrgb
-        | TextureFormat::Bc4RUnorm
-        | TextureFormat::Bc5RgUnorm
-        | TextureFormat::Bc7RgbaUnorm
-        | TextureFormat::Bc7RgbaUnormSrgb => Some(Compression::Bc),
-        TextureFormat::Etc2Rgb8Unorm | TextureFormat::Etc2Rgba8Unorm => Some(Compression::Etc2),
-        TextureFormat::Astc4x4Unorm | TextureFormat::Astc4x4UnormSrgb => Some(Compression::Astc),
-        _ => None,
-    }
-}
-
-fn supports_compression(device: ObjcId, compression: Compression) -> bool {
+fn supports_compression(device: ObjcId, feature: Features) -> bool {
     unsafe {
-        match compression {
-            Compression::Bc => msg0_bool(device, sel(b"supportsBCTextureCompression\0")),
-            Compression::Etc2 | Compression::Astc => {
-                let supports_family: extern "C" fn(ObjcId, ObjcSel, isize) -> u8 =
-                    transmute(objc_msgSend as *const u8);
-                // MTLGPUFamilyApple2
-                supports_family(device, sel(b"supportsFamily:\0"), 1002) != 0
-            }
+        if feature == Features::TEXTURE_COMPRESSION_BC {
+            return msg0_bool(device, sel(b"supportsBCTextureCompression\0"));
         }
+        let supports_family: extern "C" fn(ObjcId, ObjcSel, isize) -> u8 =
+            transmute(objc_msgSend as *const u8);
+        // MTLGPUFamilyApple2 has ETC2 and ASTC.
+        supports_family(device, sel(b"supportsFamily:\0"), 1002) != 0
     }
 }
 
@@ -1455,7 +1429,7 @@ impl HalDevice {
                 "texture dimensions must be non-zero".to_string(),
             ));
         }
-        if let Some(c) = compression_of(desc.format) {
+        if let Some(c) = desc.format.compression() {
             if !supports_compression(self.device.raw(), c) {
                 return Err(GpuError::Unsupported(
                     format!(
