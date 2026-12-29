@@ -769,3 +769,49 @@ enum Num {
     I(i32),
     F(f32),
 }
+
+#[cfg(not(target_arch = "wasm32"))]
+#[test]
+fn handles_go_to_other_threads() {
+    fn check<T: Send + Sync>() {}
+    check::<Instance>();
+    check::<Adapter>();
+    check::<Device>();
+    check::<Queue>();
+    check::<Buffer>();
+    check::<Texture>();
+    check::<TextureView>();
+    check::<Sampler>();
+    check::<BindGroup>();
+    check::<ShaderModule>();
+    check::<RenderPipeline>();
+    check::<ComputePipeline>();
+    check::<QuerySet>();
+    check::<CommandBuffer>();
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+#[test]
+fn threads_share_a_device() {
+    let Some((device, queue)) = device() else {
+        return;
+    };
+    let wgsl = "
+@group(0) @binding(0) var<storage, read_write> a: array<u32>;
+@compute @workgroup_size(1) fn main() { a[1] = a[0] * 2u; }";
+    std::thread::scope(|s| {
+        for thread in 0..8u32 {
+            let (device, queue) = (&device, &queue);
+            s.spawn(move || {
+                let b = buffer(device, 8);
+                let (pipeline, groups) = compute(device, wgsl, &[vec![(0, STORAGE, whole(&b))]]);
+                for round in 0..20u32 {
+                    let n = thread * 100 + round;
+                    queue.write_buffer(&b, 0, &n.to_le_bytes()).unwrap();
+                    run(device, queue, &pipeline, &groups);
+                    assert_eq!(read(device, &b, 2), [n, n * 2]);
+                }
+            });
+        }
+    });
+}

@@ -99,6 +99,16 @@ struct DynLib {
     handle: *mut u8,
 }
 
+// The handles may be used on every thread. What Vulkan wants to have synchronized is behind a
+// lock: the queue and the command pool behind `VkDeviceInner::submit_lock`, mapping behind
+// `VkBufferInner::mapping`.
+unsafe impl Send for DynLib {}
+unsafe impl Sync for DynLib {}
+unsafe impl Send for VkInstanceInner {}
+unsafe impl Sync for VkInstanceInner {}
+unsafe impl Send for VkDeviceInner {}
+unsafe impl Sync for VkDeviceInner {}
+
 impl DynLib {
     unsafe fn open_vulkan() -> Option<DynLib> {
         let h = unsafe { dl_open_vulkan() };
@@ -1698,6 +1708,13 @@ struct VkDeviceInner {
 }
 
 impl VkDeviceInner {
+    fn wait_idle(&self) {
+        let _guard = self.submit_lock.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(wait) = self.fns.wait_idle {
+            let _ = wait(self.device);
+        }
+    }
+
     fn find_memory_type(&self, type_bits: u32, required: u32) -> GpuResult<u32> {
         let count = self.mem_props.memory_type_count.min(32);
         for i in 0..count {
@@ -1740,6 +1757,8 @@ struct VkBufferInner {
     memory: VkHandle,
     size: u64,
     host_visible: bool,
+    /// Held while the memory is mapped.
+    mapping: Mutex<()>,
 }
 
 impl Drop for VkBufferInner {
@@ -1939,6 +1958,10 @@ pub(crate) struct HalAdapter {
     info: AdapterInfo,
 }
 
+// `phys` is a handle that may be used on every thread.
+unsafe impl Send for HalAdapter {}
+unsafe impl Sync for HalAdapter {}
+
 #[derive(Clone)]
 pub(crate) struct HalDevice {
     inner: Arc<VkDeviceInner>,
@@ -2021,9 +2044,7 @@ struct VkSwapchainInner {
 impl Drop for VkSwapchainInner {
     fn drop(&mut self) {
         // A present that still waits for a semaphore uses it.
-        if let Some(wait) = self.dev.fns.wait_idle {
-            let _ = wait(self.dev.device);
-        }
+        self.dev.wait_idle();
         if let Some(ds) = self.dev.fns.destroy_semaphore {
             for &sem in self.render_finished.iter().chain([&self.image_available]) {
                 if sem != 0 {
@@ -2050,7 +2071,11 @@ pub(crate) struct HalSurface {
     surface: Arc<VkSurfaceInner>,
     swapchain: Option<Arc<VkSwapchainInner>>,
     images: Vec<Arc<VkImageInner>>,
+    _on_one_thread: OnOneThread,
 }
+
+/// Acquiring and presenting frames of a swapchain must not happen at the same time.
+type OnOneThread = std::marker::PhantomData<*mut u8>;
 
 pub(crate) struct HalSurfaceTexture {
     swapchain: Arc<VkSwapchainInner>,
@@ -2058,6 +2083,7 @@ pub(crate) struct HalSurfaceTexture {
     image_index: u32,
     render_finished: VkHandle,
     drawn: Arc<AtomicBool>,
+    _on_one_thread: OnOneThread,
 }
 
 const LAYOUT_GENERAL: u32 = 1;
@@ -2087,7 +2113,7 @@ struct BindState<'a> {
 
 #[derive(Clone, Default)]
 struct GroupSlot<'a> {
-    group: Option<(&'a Arc<Vec<BoundEntry>>, &'a Vec<u32>)>,
+    group: Option<(&'a Arc<Vec<BoundEntry>>, &'a [u32])>,
     dirty: bool,
 }
 
@@ -2107,7 +2133,7 @@ impl<'a> BindState<'a> {
         }
     }
 
-    fn set_group(&mut self, index: u32, entries: &'a Arc<Vec<BoundEntry>>, offsets: &'a Vec<u32>) {
+    fn set_group(&mut self, index: u32, entries: &'a Arc<Vec<BoundEntry>>, offsets: &'a [u32]) {
         let index = index as usize;
         if index >= MAX_BIND_GROUPS {
             return;
@@ -2749,6 +2775,7 @@ impl HalInstance {
                 }),
                 swapchain: None,
                 images: Vec::new(),
+                _on_one_thread: std::marker::PhantomData,
             })
         }
     }
@@ -3209,6 +3236,7 @@ impl HalDevice {
                 memory,
                 size: desc.size,
                 host_visible,
+                mapping: Mutex::new(()),
             }),
         })
     }
@@ -4615,6 +4643,11 @@ impl HalDevice {
             .fns
             .unmap_mem
             .ok_or_else(|| GpuError::DeviceError("vkUnmapMemory unavailable".to_string()))?;
+        let _guard = buffer
+            .inner
+            .mapping
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
         let mut mapped: *mut u8 = ptr::null_mut();
         let r = map_fn(
             self.inner.device,
@@ -4640,6 +4673,24 @@ impl HalDevice {
     }
 
     pub(crate) fn submit(&self, command_buffers: &[Vec<RecordedCommand>]) -> GpuResult<()> {
+        // The last use of a frame may destroy its swapchain, which takes the lock too.
+        let mut kept = Vec::new();
+        // One submit at a time: the command pool and the queue need outside synchronization.
+        let guard = self
+            .inner
+            .submit_lock
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        let result = self.submit_locked(command_buffers, &mut kept);
+        drop(guard);
+        result
+    }
+
+    fn submit_locked(
+        &self,
+        command_buffers: &[Vec<RecordedCommand>],
+        kept: &mut Vec<Arc<VkImageInner>>,
+    ) -> GpuResult<()> {
         let (
             Some(alloc_cb),
             Some(free_cb),
@@ -4657,9 +4708,6 @@ impl HalDevice {
         ) else {
             return Err(missing("vkQueueSubmit"));
         };
-        // One submit at a time: the command pool and the queue need outside synchronization.
-        let _guard = self.inner.submit_lock.lock().unwrap();
-
         let ai = VkCommandBufferAllocateInfo {
             s_type: VK_STYPE_COMMAND_BUFFER_ALLOCATE_INFO,
             p_next: ptr::null(),
@@ -4695,6 +4743,7 @@ impl HalDevice {
         // signal that they are drawn.
         let frames: Vec<PendingFrame> =
             std::mem::take(&mut *self.inner.pending_frames.lock().unwrap());
+        kept.extend(frames.iter().map(|f| f.image.clone()));
 
         let mut result = match begin_cb(cb, &bi as *const VkCommandBufferBeginInfo) {
             VK_SUCCESS => Ok(()),
@@ -5138,7 +5187,7 @@ impl HalDevice {
         };
 
         for ca in color_attachments.iter() {
-            let vi = attach(ctx, &ca.view)?;
+            let vi = attach(&mut *ctx, &ca.view)?;
             let (load_op, clear) = match ca.load_op {
                 LoadOp::Clear(Color { r, g, b, a }) => (
                     1u32,
@@ -5176,7 +5225,7 @@ impl HalDevice {
                 layout: 0,
             };
             if let Some(ref rt) = ca.resolve_target {
-                let rvi = attach(ctx, rt)?;
+                let rvi = attach(&mut *ctx, rt)?;
                 resolve = VkAttachmentReference {
                     attachment: att_descs.len() as u32,
                     layout: 2,
@@ -5200,7 +5249,7 @@ impl HalDevice {
 
         let mut ds_ref: Option<VkAttachmentReference> = None;
         if let Some(ds) = depth_stencil_attachment {
-            let vi = attach(ctx, &ds.view)?;
+            let vi = attach(&mut *ctx, &ds.view)?;
             let load = |op: Option<bool>| match op {
                 Some(true) => 1u32,
                 Some(false) => 0u32,
@@ -5551,9 +5600,7 @@ impl HalDevice {
     }
 
     pub(crate) fn poll_wait(&self) {
-        if let Some(wait) = self.inner.fns.wait_idle {
-            let _ = wait(self.inner.device);
-        }
+        self.inner.wait_idle();
     }
 }
 
@@ -5580,6 +5627,7 @@ impl HalBuffer {
             .fns
             .unmap_mem
             .ok_or_else(|| GpuError::DeviceError("vkUnmapMemory unavailable".to_string()))?;
+        let _guard = self.inner.mapping.lock().unwrap_or_else(|e| e.into_inner());
         let mut mapped: *mut u8 = ptr::null_mut();
         let r = map_fn(
             self.inner.dev.device,
@@ -6043,6 +6091,7 @@ impl HalSurface {
             image_index: idx,
             render_finished,
             drawn,
+            _on_one_thread: std::marker::PhantomData,
         })
     }
 }
