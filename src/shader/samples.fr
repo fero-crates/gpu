@@ -1,0 +1,1148 @@
+//! WGSL that the tests translate for every back end.
+
+/// Name, source, and the error of Metal, Direct3D 12, Vulkan and WebGL2: "" where the translation
+/// has to work. What came out was checked with the compiler of Metal, with glslang and with
+/// `spirv-val`. WebGL2 has no compute shaders, so that column is about `@vertex` and `@fragment`.
+pub(crate) const SAMPLES: &[(&str, &str, [&str; 4])] = &[
+    (
+        "alias_struct",
+        r#"struct P { x: f32, }
+alias Q = P;
+@group(0) @binding(0) var<storage, read_write> o: array<f32>;
+@compute @workgroup_size(1)
+fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
+var q: Q; q.x = 2.0; o[0] = q.x;
+}"#,
+        ["", "", "", ""],
+    ),
+    (
+        "alias_vec",
+        r#"alias V = vec3<f32>;
+@group(0) @binding(0) var<storage, read_write> o: array<f32>;
+@compute @workgroup_size(1)
+fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
+let v: V = V(1.0, 2.0, 3.0); o[0] = v.y;
+}"#,
+        ["", "", "", ""],
+    ),
+    (
+        "arr_const",
+        r#"const N = 4;
+@group(0) @binding(0) var<storage, read_write> o: array<f32>;
+@compute @workgroup_size(1)
+fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
+var a: array<f32, N>; a[1] = 2.0; o[0] = a[1];
+}"#,
+        ["", "", "", ""],
+    ),
+    (
+        "arr_field",
+        r#"struct U { l: array<vec4<f32>, 4>, n: u32, }
+@group(0) @binding(1) var<uniform> u: U;
+@group(0) @binding(0) var<storage, read_write> o: array<f32>;
+@compute @workgroup_size(1)
+fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
+o[0] = u.l[2].x + f32(u.n);
+}"#,
+        ["", "", "", ""],
+    ),
+    (
+        "arr_infer",
+        r#"@group(0) @binding(0) var<storage, read_write> o: array<f32>;
+@compute @workgroup_size(1)
+fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
+var a = array(1.0, 2.0, 3.0); o[0] = a[1];
+}"#,
+        ["", "", "", ""],
+    ),
+    (
+        "arr_ints",
+        r#"@group(0) @binding(0) var<storage, read_write> o: array<f32>;
+@compute @workgroup_size(1)
+fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
+var a = array<f32, 2>(1, 2); o[0] = a[1];
+}"#,
+        ["", "", "", ""],
+    ),
+    (
+        "arr_var",
+        r#"@group(0) @binding(0) var<storage, read_write> o: array<f32>;
+@compute @workgroup_size(1)
+fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
+var a: array<f32, 4>; a[1] = 2.0; o[0] = a[1];
+}"#,
+        ["", "", "", ""],
+    ),
+    (
+        "atomic_i0",
+        r#"@group(0) @binding(0) var<storage, read_write> a: atomic<u32>;
+@compute @workgroup_size(1)
+fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
+atomicStore(&a, 0); atomicAdd(&a, 1);
+}"#,
+        ["", "", "", ""],
+    ),
+    (
+        "base",
+        r#"@group(0) @binding(0) var<storage, read_write> o: array<f32>;
+@compute @workgroup_size(1)
+fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
+o[gid.x] = 1.0;
+}"#,
+        ["", "", "", ""],
+    ),
+    (
+        "bool_vec",
+        r#"@group(0) @binding(0) var<storage, read_write> o: array<f32>;
+@compute @workgroup_size(1)
+fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
+let v = vec2<f32>(1.0, 2.0) > vec2<f32>(0.0); if (all(v)) { o[0] = 1.0; }
+}"#,
+        ["", "", "", ""],
+    ),
+    (
+        "cas",
+        r#"@group(0) @binding(0) var<storage, read_write> a: atomic<u32>;
+@compute @workgroup_size(1)
+fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
+let r = atomicCompareExchangeWeak(&a, 1u, 2u); if (r.exchanged) { atomicStore(&a, 5u); }
+}"#,
+        ["", "", "", ""],
+    ),
+    (
+        "cin",
+        r#"struct I { @builtin(global_invocation_id) gid: vec3<u32>, }
+@group(0) @binding(0) var<storage, read_write> o: array<f32>;
+@compute @workgroup_size(1)
+fn main(i: I) { o[i.gid.x] = 1.0; }"#,
+        ["", "", "", ""],
+    ),
+    (
+        "clamp_int",
+        r#"@group(0) @binding(0) var<storage, read_write> o: array<f32>;
+@compute @workgroup_size(1)
+fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
+let t = o[1]; o[0] = clamp(t, 0, 1);
+}"#,
+        ["", "", "", ""],
+    ),
+    (
+        "clamp_mix",
+        r#"@group(0) @binding(0) var<storage, read_write> o: array<f32>;
+@compute @workgroup_size(1)
+fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
+let v = vec3<f32>(1.0); let w = clamp(v, vec3(0.0), vec3(1.0)); o[0] = mix(w, v, 0.5).x;
+}"#,
+        ["", "", "", ""],
+    ),
+    (
+        "const_arr",
+        r#"const A = array<f32, 3>(1.0, 2.0, 3.0);
+@group(0) @binding(0) var<storage, read_write> o: array<f32>;
+@compute @workgroup_size(1)
+fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
+var a = A; o[0] = a[gid.x];
+}"#,
+        ["", "", "", ""],
+    ),
+    (
+        "const_expr_arr",
+        r#"@group(0) @binding(0) var<storage, read_write> o: array<f32>;
+@compute @workgroup_size(1)
+fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
+var a: array<f32, 2 * 2>; a[1] = 2.0; o[0] = a[1];
+}"#,
+        ["", "", "", ""],
+    ),
+    (
+        "const_int",
+        r#"const N = 10;
+@group(0) @binding(0) var<storage, read_write> o: array<f32>;
+@compute @workgroup_size(1)
+fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
+let i = N / 4; o[0] = f32(i);
+}"#,
+        ["", "", "", ""],
+    ),
+    (
+        "const_vec",
+        r#"const UP = vec3<f32>(0.0, 1.0, 0.0);
+@group(0) @binding(0) var<storage, read_write> o: array<f32>;
+@compute @workgroup_size(1)
+fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
+o[0] = dot(UP, vec3<f32>(0.0, 1.0, 0.0));
+}"#,
+        ["", "", "", ""],
+    ),
+    (
+        "cube",
+        r#"@group(0) @binding(1) var t: texture_cube<f32>;
+@group(0) @binding(2) var s: sampler;
+@group(0) @binding(0) var<storage, read_write> o: array<f32>;
+@compute @workgroup_size(1)
+fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
+let d = textureSampleLevel(t, s, vec3<f32>(0.0, 1.0, 0.0), 0.0); o[0] = d.x;
+}"#,
+        ["", "", "", ""],
+    ),
+    (
+        "depth_load",
+        r#"@group(0) @binding(1) var t: texture_depth_2d;
+@group(0) @binding(0) var<storage, read_write> o: array<f32>;
+@compute @workgroup_size(1)
+fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
+let d = textureLoad(t, vec2<i32>(0, 0), 0); o[0] = d;
+}"#,
+        ["", "", "", ""],
+    ),
+    (
+        "diag",
+        r#"diagnostic(off, derivative_uniformity);
+@group(0) @binding(0) var<storage, read_write> o: array<f32>;
+@compute @workgroup_size(1)
+fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
+o[0] = 1.0;
+}"#,
+        ["", "", "", ""],
+    ),
+    (
+        "dot_int",
+        r#"@group(0) @binding(0) var<storage, read_write> o: array<f32>;
+@compute @workgroup_size(1)
+fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
+let d = dot(gid, vec3<u32>(1u, 2u, 3u)); o[0] = f32(d);
+}"#,
+        ["", "", "", ""],
+    ),
+    (
+        "f_barestruct",
+        r#"struct I { @location(0) p: vec4<f32>, }
+@vertex
+fn vs(v: I, @location(1) q: vec4<f32>) -> @builtin(position) vec4<f32> { return v.p + q; }
+@fragment
+fn fs() -> @location(1) vec4<f32> { return vec4<f32>(1.0); }"#,
+        ["", "", "", ""],
+    ),
+    (
+        "f_cube",
+        r#"@vertex
+fn vs(@builtin(vertex_index) i: u32) -> @builtin(position) vec4<f32> { return vec4<f32>(f32(i), 0.0, 0.0, 1.0); }
+@group(0) @binding(0) var t: texture_cube<f32>;
+@group(0) @binding(1) var s: sampler;
+@fragment
+fn fs(@builtin(position) p: vec4<f32>) -> @location(0) vec4<f32> { return textureSample(t, s, p.xyz); }"#,
+        ["", "", "", ""],
+    ),
+    (
+        "f_depth",
+        r#"@vertex
+fn vs(@builtin(vertex_index) i: u32) -> @builtin(position) vec4<f32> { return vec4<f32>(f32(i), 0.0, 0.0, 1.0); }
+struct O { @location(0) c: vec4<f32>, @builtin(frag_depth) d: f32, }
+@fragment
+fn fs() -> O { return O(vec4<f32>(1.0), 0.5); }"#,
+        ["", "", "", ""],
+    ),
+    (
+        "f_depth_only",
+        r#"@vertex
+fn vs(@builtin(vertex_index) i: u32) -> @builtin(position) vec4<f32> { return vec4<f32>(f32(i), 0.0, 0.0, 1.0); }
+@fragment
+fn fs() -> @builtin(frag_depth) f32 { return 0.5; }"#,
+        ["", "", "", ""],
+    ),
+    (
+        "f_depthsample",
+        r#"@vertex
+fn vs(@builtin(vertex_index) i: u32) -> @builtin(position) vec4<f32> { return vec4<f32>(f32(i), 0.0, 0.0, 1.0); }
+@group(0) @binding(0) var t: texture_depth_2d;
+@group(0) @binding(1) var s: sampler;
+@fragment
+fn fs(@builtin(position) p: vec4<f32>) -> @location(0) vec4<f32> { let d = textureSample(t, s, p.xy); return vec4<f32>(d, d, d, 1.0); }"#,
+        ["", "", "", ""],
+    ),
+    (
+        "f_flat",
+        r#"struct V { @builtin(position) p: vec4<f32>, @location(0) @interpolate(flat) id: u32, @location(1) @interpolate(flat) c: vec4<f32>, }
+@vertex
+fn vs(@builtin(vertex_index) i: u32) -> V { var v: V; v.p = vec4<f32>(1.0); v.id = i; v.c = vec4<f32>(1.0); return v; }
+@fragment
+fn fs(v: V) -> @location(0) vec4<f32> { return v.c * f32(v.id); }"#,
+        ["", "", "", ""],
+    ),
+    (
+        "f_mixedin",
+        r#"struct I { @builtin(vertex_index) i: u32, @location(0) p: vec4<f32>, }
+@vertex
+fn vs(v: I) -> @builtin(position) vec4<f32> { return v.p * f32(v.i); }
+@fragment
+fn fs() -> @location(0) vec4<f32> { return vec4<f32>(1.0); }"#,
+        ["", "", "", ""],
+    ),
+    (
+        "f_sameio",
+        r#"struct P { @location(0) p: vec4<f32>, }
+struct Q { @builtin(position) p: vec4<f32>, @location(0) c: vec4<f32>, }
+@vertex
+fn vs(v: P) -> Q { return Q(v.p, v.p); }
+@fragment
+fn fs(q: Q) -> P { return P(q.c); }"#,
+        ["", "", "", ""],
+    ),
+    (
+        "f_sample",
+        r#"@vertex
+fn vs(@builtin(vertex_index) i: u32) -> @builtin(position) vec4<f32> { return vec4<f32>(f32(i), 0.0, 0.0, 1.0); }
+@fragment
+fn fs(@builtin(sample_index) s: u32) -> @location(0) vec4<f32> { return vec4<f32>(f32(s)); }"#,
+        ["", "", "", "@builtin(sample_index) is not supported on WebGL2"],
+    ),
+    (
+        "f_tarr",
+        r#"@vertex
+fn vs(@builtin(vertex_index) i: u32) -> @builtin(position) vec4<f32> { return vec4<f32>(f32(i), 0.0, 0.0, 1.0); }
+@group(0) @binding(0) var t: texture_2d_array<f32>;
+@group(0) @binding(1) var s: sampler;
+@fragment
+fn fs(@builtin(position) p: vec4<f32>) -> @location(0) vec4<f32> { return textureSample(t, s, p.xy, 1); }"#,
+        ["", "", "", ""],
+    ),
+    (
+        "float_mod",
+        r#"@group(0) @binding(0) var<storage, read_write> o: array<f32>;
+@compute @workgroup_size(1)
+fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
+let a = 5.5; let b = 2.0; o[0] = a % b;
+}"#,
+        ["", "", "", ""],
+    ),
+    (
+        "fwd_const",
+        r#"const A = B * 2.0;
+const B = 3.0;
+@group(0) @binding(0) var<storage, read_write> o: array<f32>;
+@compute @workgroup_size(1)
+fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
+o[0] = A;
+}"#,
+        ["", "", "", ""],
+    ),
+    (
+        "fwd_fn",
+        r#"@group(0) @binding(0) var<storage, read_write> o: array<f32>;
+@compute @workgroup_size(1)
+fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
+o[0] = later(2.0);
+}
+fn later(x: f32) -> f32 { return x * 2.0; }"#,
+        ["", "", "", ""],
+    ),
+    (
+        "fwd_struct",
+        r#"struct A { b: B, }
+struct B { x: f32, }
+@group(0) @binding(0) var<storage, read_write> o: A;
+@compute @workgroup_size(1)
+fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
+o.b.x = 1.0;
+}"#,
+        ["", "", "", ""],
+    ),
+    (
+        "incr",
+        r#"@group(0) @binding(0) var<storage, read_write> o: array<f32>;
+@compute @workgroup_size(1)
+fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
+for (var i = 0u; i < 4u; i++) { o[i] = 1.0; }
+}"#,
+        ["", "", "", ""],
+    ),
+    (
+        "isnan",
+        r#"@group(0) @binding(0) var<storage, read_write> o: array<f32>;
+fn isnan(x: f32) -> bool { return x != x; }
+@compute @workgroup_size(1)
+fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
+if (isnan(o[1])) { o[0] = 1.0; }
+}"#,
+        ["", "", "", ""],
+    ),
+    (
+        "let_arr",
+        r#"@group(0) @binding(0) var<storage, read_write> o: array<f32>;
+@compute @workgroup_size(1)
+fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
+let a = array<f32, 3>(1.0, 2.0, 3.0); o[0] = a[gid.x];
+}"#,
+        ["", "", "", ""],
+    ),
+    (
+        "lit_1dotf",
+        r#"@group(0) @binding(0) var<storage, read_write> o: array<f32>;
+@compute @workgroup_size(1)
+fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
+o[0] = 1.f;
+}"#,
+        ["", "", "", ""],
+    ),
+    (
+        "lit_1f",
+        r#"@group(0) @binding(0) var<storage, read_write> o: array<f32>;
+@compute @workgroup_size(1)
+fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
+o[0] = 1f;
+}"#,
+        ["", "", "", ""],
+    ),
+    (
+        "load_ubo_struct",
+        r#"struct L { c: vec4<f32>, }
+@group(0) @binding(1) var<uniform> u: L;
+@group(0) @binding(0) var<storage, read_write> o: array<f32>;
+fn f(l: L) -> f32 { return l.c.x; }
+@compute @workgroup_size(1)
+fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
+o[0] = f(u);
+}"#,
+        ["", "", "", ""],
+    ),
+    (
+        "log10",
+        r#"@group(0) @binding(0) var<storage, read_write> o: array<f32>;
+fn log10(x: f32) -> f32 { return log(x) / log(10.0); }
+@compute @workgroup_size(1)
+fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
+o[0] = log10(100.0);
+}"#,
+        ["", "", "", ""],
+    ),
+    (
+        "loop_cont",
+        r#"@group(0) @binding(0) var<storage, read_write> o: array<f32>;
+@compute @workgroup_size(1)
+fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
+var i = 0u; loop { if (i >= 4u) { break; } o[i] = 1.0; continuing { i = i + 1u; } }
+}"#,
+        ["", "", "", ""],
+    ),
+    (
+        "lt_gt",
+        r#"@group(0) @binding(0) var<storage, read_write> o: array<f32>;
+@compute @workgroup_size(1)
+fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
+let x = 1.0; let w = 4.0; if (x < 0.0 || x > (w - 1.0)) { o[0] = 1.0; }
+}"#,
+        ["", "", "", ""],
+    ),
+    (
+        "matmul_assign",
+        r#"@group(0) @binding(0) var<storage, read_write> m: mat4x4<f32>;
+@compute @workgroup_size(1)
+fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
+var a = m; let b = m; a *= b; m = a;
+}"#,
+        ["", "", "", ""],
+    ),
+    (
+        "max0",
+        r#"@group(0) @binding(0) var<storage, read_write> o: array<f32>;
+@compute @workgroup_size(1)
+fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
+let t = o[1]; let y = max(0, t); o[0] = y;
+}"#,
+        ["", "", "", ""],
+    ),
+    (
+        "max0b",
+        r#"@group(0) @binding(0) var<storage, read_write> o: array<f32>;
+@compute @workgroup_size(1)
+fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
+let t = o[1]; let y = max(t, 0); o[0] = y;
+}"#,
+        ["", "", "", ""],
+    ),
+    (
+        "modf",
+        r#"@group(0) @binding(0) var<storage, read_write> o: array<f32>;
+@compute @workgroup_size(1)
+fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
+let r = modf(1.5); o[0] = r.fract;
+}"#,
+        ["", "", "", ""],
+    ),
+    (
+        "neg_switch",
+        r#"@group(0) @binding(0) var<storage, read_write> o: array<f32>;
+@compute @workgroup_size(1)
+fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
+let i = i32(gid.x) - 1; switch i { case -1: { o[0] = 1.0; } case 0, 1: { o[1] = 1.0; } default: {} }
+}"#,
+        ["", "", "", ""],
+    ),
+    (
+        "nested_arr",
+        r#"@group(0) @binding(0) var<storage, read_write> o: array<f32>;
+@compute @workgroup_size(1)
+fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
+var a: array<array<f32, 2>, 3>; a[1][1] = 2.0; o[0] = a[1][1];
+}"#,
+        ["", "", "", ""],
+    ),
+    (
+        "nonsq",
+        r#"@group(0) @binding(1) var<uniform> m: mat3x4<f32>;
+@group(0) @binding(0) var<storage, read_write> o: array<f32>;
+@compute @workgroup_size(1)
+fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
+o[0] = m[1].x;
+}"#,
+        ["", "", "", ""],
+    ),
+    (
+        "nonsq2",
+        r#"@group(0) @binding(1) var<uniform> m: mat4x3<f32>;
+@group(0) @binding(0) var<storage, read_write> o: array<f32>;
+@compute @workgroup_size(1)
+fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
+let v = m * vec4<f32>(1.0); o[0] = v.x;
+}"#,
+        ["", "", "", ""],
+    ),
+    (
+        "numwg",
+        r#"@group(0) @binding(0) var<storage, read_write> o: array<f32>;
+@compute @workgroup_size(1)
+fn main(@builtin(num_workgroups) n: vec3<u32>) { o[0] = f32(n.x); }"#,
+        ["", "@builtin(num_workgroups) is not supported on Direct3D 12", "", ""],
+    ),
+    (
+        "one_minus",
+        r#"@group(0) @binding(0) var<storage, read_write> o: array<f32>;
+@compute @workgroup_size(1)
+fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
+let t = o[1]; let y = 1 - t; o[0] = y;
+}"#,
+        ["", "", "", ""],
+    ),
+    (
+        "oreq",
+        r#"@group(0) @binding(0) var<storage, read_write> o: array<f32>;
+@compute @workgroup_size(1)
+fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
+var x = 1u; x |= 4u; x <<= 1u; o[0] = f32(x);
+}"#,
+        ["", "", "", ""],
+    ),
+    (
+        "override",
+        r#"override K: f32 = 2.0;
+@group(0) @binding(0) var<storage, read_write> o: array<f32>;
+@compute @workgroup_size(1)
+fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
+o[0] = K;
+}"#,
+        ["", "", "", ""],
+    ),
+    (
+        "pow2",
+        r#"@group(0) @binding(0) var<storage, read_write> o: array<f32>;
+@compute @workgroup_size(1)
+fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
+let t = o[1]; let y = pow(t, 2); o[0] = y;
+}"#,
+        ["", "", "", ""],
+    ),
+    (
+        "private",
+        r#"var<private> seed: u32;
+@group(0) @binding(0) var<storage, read_write> o: array<f32>;
+@compute @workgroup_size(1)
+fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
+seed = gid.x; seed = seed * 3u; o[0] = f32(seed);
+}"#,
+        ["", "", "", ""],
+    ),
+    (
+        "private_init",
+        r#"var<private> seed: u32 = 7u;
+@group(0) @binding(0) var<storage, read_write> o: array<f32>;
+@compute @workgroup_size(1)
+fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
+o[0] = f32(seed);
+}"#,
+        ["", "", "", ""],
+    ),
+    (
+        "ptr",
+        r#"@group(0) @binding(0) var<storage, read_write> o: array<f32>;
+fn inc(p: ptr<function, f32>) { *p = *p + 1.0; }
+@compute @workgroup_size(1)
+fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
+var x = 1.0; inc(&x); o[0] = x;
+}"#,
+        ["", "", "", ""],
+    ),
+    (
+        "ret_block",
+        r#"struct S { a: f32, b: vec3<f32>, }
+@group(0) @binding(0) var<storage, read_write> s: S;
+@compute @workgroup_size(1)
+fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
+let t = S(1.0, vec3<f32>(2.0)); s = t; let u = s; s.a = u.b.x;
+}"#,
+        ["", "", "", ""],
+    ),
+    (
+        "rt_field",
+        r#"struct B { n: u32, items: array<vec4<f32>>, }
+@group(0) @binding(0) var<storage, read_write> b: B;
+@compute @workgroup_size(1)
+fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
+let n = arrayLength(&b.items); for (var i = 0u; i < n; i += 1u) { b.items[i].x = 1.0; }
+}"#,
+        ["", "", "", ""],
+    ),
+    (
+        "select_mix",
+        r#"@group(0) @binding(0) var<storage, read_write> o: array<f32>;
+@compute @workgroup_size(1)
+fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
+let t = o[1]; let y = select(0, 1, t > 0.5); o[0] = f32(y); o[2] = select(0, t, t > 0.5);
+}"#,
+        ["", "", "", ""],
+    ),
+    (
+        "sg",
+        r#"enable subgroups;
+@group(0) @binding(0) var<storage, read_write> o: array<f32>;
+@compute @workgroup_size(1)
+fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
+let a = subgroupAdd(o[0]); let b = subgroupAll(a > 1.0); let c = subgroupBroadcast(a, 0u); let d = subgroupBallot(b); o[1] = a + c + f32(d.x); if (subgroupAny(b)) { o[2] = 1.0; }
+}"#,
+        ["", "", "", ""],
+    ),
+    (
+        "sg_i",
+        r#"enable subgroups;
+@group(0) @binding(0) var<storage, read_write> o: array<i32>;
+@compute @workgroup_size(1)
+fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
+o[1] = subgroupMin(o[0]);
+}"#,
+        ["", "", "", ""],
+    ),
+    (
+        "sg_v",
+        r#"enable subgroups;
+@group(0) @binding(0) var<storage, read_write> o: array<vec4<f32>>;
+@compute @workgroup_size(1)
+fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
+o[1] = subgroupAdd(o[0]);
+}"#,
+        ["", "", "", ""],
+    ),
+    (
+        "shadow_global",
+        r#"struct L { c: vec4<f32>, }
+@group(0) @binding(1) var<uniform> light: L;
+@group(0) @binding(0) var<storage, read_write> o: array<f32>;
+fn f(light: L) -> f32 { return light.c.x; }
+@compute @workgroup_size(1)
+fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
+var l: L; l.c = vec4<f32>(5.0); o[0] = f(l);
+}"#,
+        ["", "", "", ""],
+    ),
+    (
+        "shadow_inner",
+        r#"@group(0) @binding(0) var<storage, read_write> o: array<f32>;
+@compute @workgroup_size(1)
+fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
+let d: f32 = 3.0; if (d > 1.0) { let d: f32 = d * 2.0; o[0] = d; }
+}"#,
+        ["", "", "", ""],
+    ),
+    (
+        "shift_u",
+        r#"@group(0) @binding(0) var<storage, read_write> o: array<f32>;
+@compute @workgroup_size(1)
+fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
+let i = 5i; let j = i << 2u; o[0] = f32(j);
+}"#,
+        ["", "", "", ""],
+    ),
+    (
+        "sized",
+        r#"struct U { a: f32, @align(16) b: f32, @size(32) c: f32, d: f32, }
+@group(0) @binding(1) var<storage, read> u: U;
+@group(0) @binding(0) var<storage, read_write> o: array<f32>;
+@compute @workgroup_size(1)
+fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
+o[0] = u.b + u.d;
+}"#,
+        ["", "", "", ""],
+    ),
+    (
+        "smooth",
+        r#"@group(0) @binding(0) var<storage, read_write> o: array<f32>;
+@compute @workgroup_size(1)
+fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
+let t = o[1]; let y = smoothstep(0, 1, t); o[0] = y;
+}"#,
+        ["", "", "", ""],
+    ),
+    (
+        "sto_uint",
+        r#"@group(0) @binding(1) var t: texture_storage_2d<r32uint, write>;
+@group(0) @binding(0) var<storage, read_write> o: array<f32>;
+@compute @workgroup_size(1)
+fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
+textureStore(t, vec2<i32>(0, 0), vec4<u32>(1u, 0u, 0u, 0u));
+}"#,
+        ["", "", "", ""],
+    ),
+    (
+        "store_int",
+        r#"@group(0) @binding(0) var<storage, read_write> o: array<f32>;
+@compute @workgroup_size(1)
+fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
+o[gid.x] = 1;
+}"#,
+        ["", "", "", ""],
+    ),
+    (
+        "storeidx",
+        r#"@group(0) @binding(0) var<storage, read_write> o: array<vec3<f32>>;
+@compute @workgroup_size(1)
+fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
+var p = o[0]; p.x = 1; p.y += 2.0; o[0] = p; o[1].z = 4.0;
+}"#,
+        ["", "", "", ""],
+    ),
+    (
+        "tarr_load",
+        r#"@group(0) @binding(1) var t: texture_2d_array<f32>;
+@group(0) @binding(0) var<storage, read_write> o: array<f32>;
+@compute @workgroup_size(1)
+fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
+let d = textureLoad(t, vec2<i32>(0, 0), 1, 0); o[0] = d.x;
+}"#,
+        ["", "", "", ""],
+    ),
+    (
+        "tarr_samp",
+        r#"@group(0) @binding(1) var t: texture_2d_array<f32>;
+@group(0) @binding(2) var s: sampler;
+@group(0) @binding(0) var<storage, read_write> o: array<f32>;
+@compute @workgroup_size(1)
+fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
+let d = textureSampleLevel(t, s, vec2<f32>(0.5), 1, 0.0); o[0] = d.x;
+}"#,
+        ["", "", "", ""],
+    ),
+    (
+        "tex3d",
+        r#"@group(0) @binding(1) var t: texture_3d<f32>;
+@group(0) @binding(2) var s: sampler;
+@group(0) @binding(0) var<storage, read_write> o: array<f32>;
+@compute @workgroup_size(1)
+fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
+let d = textureSampleLevel(t, s, vec3<f32>(0.5), 0.0); o[0] = d.x;
+}"#,
+        ["", "", "", ""],
+    ),
+    (
+        "tex_int",
+        r#"@group(0) @binding(1) var t: texture_2d<u32>;
+@group(0) @binding(0) var<storage, read_write> o: array<f32>;
+@compute @workgroup_size(1)
+fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
+let v = textureLoad(t, vec2<i32>(0, 0), 0); o[0] = f32(v.x);
+}"#,
+        ["", "", "", ""],
+    ),
+    (
+        "typo",
+        r#"@group(0) @binding(0) var<storage, read_write> o: array<f32>;
+@compute @workgroup_size(1)
+fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
+o[0] = nosuchfunction(1.0);
+}"#,
+        ["WGSL line 4: `nosuchfunction` is not a function", "WGSL line 4: `nosuchfunction` is not a function", "WGSL line 4: `nosuchfunction` is not a function", ""],
+    ),
+    (
+        "undeclared",
+        r#"@group(0) @binding(0) var<storage, read_write> o: array<f32>;
+@compute @workgroup_size(1)
+fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
+o[0] = nosuchvar;
+}"#,
+        ["WGSL line 4: `nosuchvar` is not declared", "WGSL line 4: `nosuchvar` is not declared", "WGSL line 4: `nosuchvar` is not declared", ""],
+    ),
+    (
+        "var_zero",
+        r#"@group(0) @binding(0) var<storage, read_write> o: array<f32>;
+@compute @workgroup_size(1)
+fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
+var s: f32; for (var i = 0u; i < 4u; i += 1u) { s += 1.0; } o[0] = s;
+}"#,
+        ["", "", "", ""],
+    ),
+    (
+        "vec_infer_i",
+        r#"@group(0) @binding(0) var<storage, read_write> o: array<f32>;
+@compute @workgroup_size(1)
+fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
+let v = vec2(3, 4); let q = v / 2; o[0] = f32(q.x);
+}"#,
+        ["", "", "", ""],
+    ),
+    (
+        "vec_infer_u",
+        r#"@group(0) @binding(0) var<storage, read_write> o: array<f32>;
+@compute @workgroup_size(1)
+fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
+let p = vec2(gid.xy); let q = p.x / 2; o[0] = f32(q);
+}"#,
+        ["", "", "", ""],
+    ),
+    (
+        "wg_const",
+        r#"const N = 64;
+@group(0) @binding(0) var<storage, read_write> o: array<f32>;
+@compute @workgroup_size(N)
+fn main(@builtin(global_invocation_id) gid: vec3<u32>) { o[gid.x] = 1.0; }"#,
+        ["", "", "", ""],
+    ),
+    (
+        "wgsl_abs",
+        r#"@group(0) @binding(0) var<storage, read_write> o: array<f32>;
+@compute @workgroup_size(1)
+fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
+let i = i32(gid.x) - 5; o[0] = f32(abs(i) + max(i, 0) + min(i, 3));
+}"#,
+        ["", "", "", ""],
+    ),
+    (
+        "wgvar",
+        r#"var<workgroup> w: array<u32, 4>;
+@group(0) @binding(0) var<storage, read_write> o: array<f32>;
+@compute @workgroup_size(1)
+fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
+w[0] = 1u; workgroupBarrier(); o[0] = f32(w[0]);
+}"#,
+        ["", "", "", ""],
+    ),
+    (
+        "arr",
+        r#"@fragment fn fs(@location(0) t: f32, @location(1) uv: vec2<f32>) -> @location(0) vec4<f32> { var a = array<vec2<f32>, 3>(vec2<f32>(0.0), uv, vec2<f32>(1.0)); return vec4<f32>(a[u32(t)], 0.0, 1.0); }"#,
+        ["", "", "", ""],
+    ),
+    (
+        "gl_base",
+        r#"@fragment fn fs(@location(0) t: f32, @location(1) uv: vec2<f32>) -> @location(0) vec4<f32> { return vec4<f32>(t, uv, 1.0); }"#,
+        ["", "", "", ""],
+    ),
+    (
+        "bits",
+        r#"@fragment fn fs(@location(0) t: f32, @location(1) uv: vec2<f32>) -> @location(0) vec4<f32> { let x = u32(t); return vec4<f32>(f32(countOneBits(x)), f32(reverseBits(x)), f32(firstLeadingBit(x)), 1.0); }"#,
+        ["", "", "", ""],
+    ),
+    (
+        "constf",
+        r#"const N = 10;
+const UP = vec3<f32>(0.0,1.0,0.0);
+@fragment fn fs(@location(0) t: f32, @location(1) uv: vec2<f32>) -> @location(0) vec4<f32> { let k = N / 4; return vec4<f32>(UP * f32(k), 1.0); }"#,
+        ["", "", "", ""],
+    ),
+    (
+        "gl_cube",
+        r#"@group(0) @binding(0) var tx: texture_cube<f32>;
+@group(0) @binding(1) var s1: sampler;
+@fragment fn fs(@location(0) t: f32, @location(1) uv: vec2<f32>) -> @location(0) vec4<f32> { return textureSample(tx, s1, vec3<f32>(uv, t)); }"#,
+        ["", "", "", ""],
+    ),
+    (
+        "dims",
+        r#"@group(0) @binding(0) var tx: texture_2d<f32>;
+@fragment fn fs(@location(0) t: f32, @location(1) uv: vec2<f32>) -> @location(0) vec4<f32> { let d = textureDimensions(tx); return vec4<f32>(f32(d.x), f32(d.y), 0.0, 1.0); }"#,
+        ["", "", "", ""],
+    ),
+    (
+        "fc",
+        r#"@fragment fn fs(@builtin(position) p: vec4<f32>, @builtin(front_facing) ff: bool) -> @location(0) vec4<f32> { if (ff) { return p; } return vec4<f32>(dpdx(p.x), dpdy(p.y), fwidth(p.x), 1.0); }"#,
+        ["", "", "", ""],
+    ),
+    (
+        "flat",
+        r#"@fragment fn fs(@location(0) @interpolate(flat) i: u32) -> @location(0) vec4<f32> { return vec4<f32>(f32(i)); }"#,
+        ["", "", "", ""],
+    ),
+    (
+        "fmod",
+        r#"@fragment fn fs(@location(0) t: f32, @location(1) uv: vec2<f32>) -> @location(0) vec4<f32> { return vec4<f32>(t % 2.0); }"#,
+        ["", "", "", ""],
+    ),
+    (
+        "fragdepth",
+        r#"@fragment fn fs(@location(0) t: f32) -> @builtin(frag_depth) f32 { return t; }"#,
+        ["", "", "", ""],
+    ),
+    (
+        "fwd",
+        r#"@fragment fn fs(@location(0) t: f32, @location(1) uv: vec2<f32>) -> @location(0) vec4<f32> { return later(t); }
+fn later(x: f32) -> vec4<f32> { return vec4<f32>(x); }"#,
+        ["", "", "", ""],
+    ),
+    (
+        "kw",
+        r#"@fragment fn fs(@location(0) t: f32, @location(1) uv: vec2<f32>) -> @location(0) vec4<f32> { let input = t; let output = 2.0; let sample = 1.0; let texture = 0.5; return vec4<f32>(input * output * sample * texture); }"#,
+        ["", "", "", ""],
+    ),
+    (
+        "loop",
+        r#"@fragment fn fs(@location(0) t: f32, @location(1) uv: vec2<f32>) -> @location(0) vec4<f32> { var i = 0; var s = 0.0; loop { if (i >= 4) { break; } s = s + f32(i); i = i + 1; } while (i < 9) { i += 1; } return vec4<f32>(s); }"#,
+        ["", "", "", ""],
+    ),
+    (
+        "mat",
+        r#"@fragment fn fs(@location(0) t: f32, @location(1) uv: vec2<f32>) -> @location(0) vec4<f32> { let m = mat2x2<f32>(1.0, 2.0, 3.0, 4.0); let n = transpose(m) * uv; let k = mat3x4<f32>(); return vec4<f32>(n, determinant(m), 1.0) + k[0]; }"#,
+        ["", "", "", ""],
+    ),
+    (
+        "gl_max0",
+        r#"@fragment fn fs(@location(0) t: f32, @location(1) uv: vec2<f32>) -> @location(0) vec4<f32> { return vec4<f32>(max(0, t)); }"#,
+        ["", "", "", ""],
+    ),
+    (
+        "misc",
+        r#"@fragment fn fs(@location(0) t: f32, @location(1) uv: vec2<f32>) -> @location(0) vec4<f32> { return vec4<f32>(fract(t), inverseSqrt(t), atan2(t, 1.0), trunc(t)) + vec4<f32>(faceForward(vec3<f32>(t), vec3<f32>(t), vec3<f32>(t)), sign(t)); }"#,
+        ["", "", "", ""],
+    ),
+    (
+        "neg",
+        r#"@fragment fn fs(@location(0) t: f32, @location(1) uv: vec2<f32>) -> @location(0) vec4<f32> { let a = -5; let b = a / 2; let c = u32(3) >> 1u; return vec4<f32>(f32(b), f32(c), f32(a % 3), 1.0); }"#,
+        ["", "", "", ""],
+    ),
+    (
+        "gl_one_minus",
+        r#"@fragment fn fs(@location(0) t: f32, @location(1) uv: vec2<f32>) -> @location(0) vec4<f32> { let y = 1 - t; return vec4<f32>(y); }"#,
+        ["", "", "", ""],
+    ),
+    (
+        "pack",
+        r#"@fragment fn fs(@location(0) t: f32, @location(1) uv: vec2<f32>) -> @location(0) vec4<f32> { let p = pack4x8unorm(vec4<f32>(t)); return unpack4x8unorm(p); }"#,
+        ["", "", "", ""],
+    ),
+    (
+        "priv",
+        r#"var<private> seed: f32;
+@fragment fn fs(@location(0) t: f32, @location(1) uv: vec2<f32>) -> @location(0) vec4<f32> { seed = t; return vec4<f32>(seed); }"#,
+        ["", "", "", ""],
+    ),
+    (
+        "round",
+        r#"@fragment fn fs(@location(0) t: f32, @location(1) uv: vec2<f32>) -> @location(0) vec4<f32> { return vec4<f32>(round(t), saturate(t), 0.0, 1.0); }"#,
+        ["", "", "", ""],
+    ),
+    (
+        "sel",
+        r#"@fragment fn fs(@location(0) t: f32, @location(1) uv: vec2<f32>) -> @location(0) vec4<f32> { return vec4<f32>(select(0.0, 1.0, t > 0.5)); }"#,
+        ["", "", "", ""],
+    ),
+    (
+        "selv",
+        r#"@fragment fn fs(@location(0) t: f32, @location(1) uv: vec2<f32>) -> @location(0) vec4<f32> { let m = uv > vec2<f32>(0.5); return vec4<f32>(select(vec2<f32>(0.0), uv, m), 0.0, 1.0); }"#,
+        ["", "", "", ""],
+    ),
+    (
+        "shadow",
+        r#"@fragment fn fs(@location(0) t: f32, @location(1) uv: vec2<f32>) -> @location(0) vec4<f32> { let d: f32 = t; if (t > 0.0) { let d: f32 = d * 2.0; return vec4<f32>(d); } return vec4<f32>(d); }"#,
+        ["", "", "", ""],
+    ),
+    (
+        "switchdup",
+        r#"@fragment fn fs(@location(0) t: f32, @location(1) uv: vec2<f32>) -> @location(0) vec4<f32> { var r = 0.0; switch (u32(t)) { case 0u: { let a = t; r = a; } case 1u: { let a = uv; r = a.x; } default: { } } return vec4<f32>(r); }"#,
+        ["", "", "", ""],
+    ),
+    (
+        "tex2samp",
+        r#"@group(0) @binding(0) var tx: texture_2d<f32>;
+@group(0) @binding(1) var s1: sampler;
+@group(0) @binding(2) var s2: sampler;
+@fragment fn fs(@location(0) t: f32, @location(1) uv: vec2<f32>) -> @location(0) vec4<f32> { return textureSample(tx, s1, uv) + textureSample(tx, s2, uv); }"#,
+        ["", "", "", ""],
+    ),
+    (
+        "texint",
+        r#"@group(0) @binding(0) var tx: texture_2d<u32>;
+@fragment fn fs(@location(0) t: f32, @location(1) uv: vec2<f32>) -> @location(0) vec4<f32> { let v = textureLoad(tx, vec2<i32>(uv), 0); return vec4<f32>(f32(v.x)); }"#,
+        ["", "", "", ""],
+    ),
+    (
+        "ubo",
+        r#"struct U { m: mat4x4<f32>, a: vec3<f32>, b: f32, c: array<vec4<f32>, 4>, }
+@group(0) @binding(0) var<uniform> u: U;
+@fragment fn fs(@location(0) t: f32, @location(1) uv: vec2<f32>) -> @location(0) vec4<f32> { return u.m * vec4<f32>(u.a, u.b) + u.c[u32(t)]; }"#,
+        ["", "", "", ""],
+    ),
+    (
+        "us",
+        r#"@vertex fn vs(@location(0) _pos: vec3<f32>) -> @builtin(position) vec4<f32> { return vec4<f32>(_pos, 1.0); }"#,
+        ["", "", "", ""],
+    ),
+    (
+        "gl_var_zero",
+        r#"@fragment fn fs(@location(0) t: f32, @location(1) uv: vec2<f32>) -> @location(0) vec4<f32> { var s: f32; s = s + t; return vec4<f32>(s); }"#,
+        ["", "", "", ""],
+    ),
+    (
+        "vecmul",
+        r#"@fragment fn fs(@location(0) t: f32, @location(1) uv: vec2<f32>) -> @location(0) vec4<f32> { return vec4<f32>(uv * 2, 0, 1); }"#,
+        ["", "", "", ""],
+    ),
+    (
+        "vid",
+        r#"@vertex fn vs(@builtin(vertex_index) i: u32, @builtin(instance_index) j: u32) -> @builtin(position) vec4<f32> { let x = f32(i) + f32(j); return vec4<f32>(x, 0.0, 0.0, 1.0); }"#,
+        ["", "", "", ""],
+    ),
+    (
+        "x_flow",
+        r#"@group(0) @binding(0) var<storage, read_write> o: array<i32>;
+fn pick(k: i32) -> i32 { switch k { case 1, 2: { return 1; } case -3: { return 2; } default { return 3; } } }
+fn deep(n: i32) -> i32 { var s = 0; for (var i = 0; i < n; i++) { switch i { case 0: { continue; } case 3: { break; } default: { switch i { case 5: { continue; } default: {} } s += i; } } if (i == 7) { break; } } return s; }
+fn cont() -> i32 { var i = 0; var s = 0; loop { if (i == 2) { continue; } s += i; continuing { i += 1; break if i > 5; } } return s; }
+fn sc(i: i32) -> bool { return i < 4 && o[i] > 0 || o[0] == i; }
+fn nobreak() -> i32 { loop { if (o[0] == 0) { return 1; } } }
+fn both(b: bool) -> i32 { if (b) { return 1; } else { return 2; } }
+@compute @workgroup_size(1)
+fn main() {
+  let k = o[1]; o[2] = pick(k) + deep(k) + cont() + nobreak() + both(k > 1) + i32(sc(k));
+  var u = 5u; u <<= 1u; u >>= 1u; u ^= 3u; u |= 8u; u &= 0xffu; u %= 7u; u--; u++; o[3] = i32(u); o[4] = -2147483648; o[5] = 7 % -k; { let k = 3; o[6] = k; } 
+  var j = 10; while (j > 0) { j -= 3; if (j == 4) { continue; } } o[7] = j; _ = pick(3); var f = 5.5; f %= 2.0; f = -f % 2.0; o[8] = i32(f);
+}"#,
+        ["", "", "", ""],
+    ),
+    (
+        "x_fnres",
+        r#"@group(0) @binding(0) var ta: texture_2d<f32>; @group(0) @binding(1) var tb: texture_2d<f32>; @group(0) @binding(2) var s1: sampler; @group(0) @binding(3) var s2: sampler;
+fn tap(t: texture_2d<f32>, s: sampler, uv: vec2<f32>) -> vec4<f32> { return textureSampleLevel(t, s, uv, 0.0); }
+fn two(t: texture_2d<f32>, uv: vec2<f32>) -> vec4<f32> { return tap(t, s1, uv) + tap(t, s2, uv) + textureLoad(t, vec2<i32>(uv), 0); }
+struct V { @builtin(position) p: vec4<f32>, @location(3) @interpolate(flat) id: vec2<i32>, @location(1) uv: vec2<f32>, @location(2) @interpolate(perspective, centroid) c: vec3<f32> }
+@vertex fn vs(@builtin(vertex_index) i: u32, @location(4) x: vec2<u32>, @location(2) y: vec3<f32>) -> V { return V(vec4<f32>(y, 1.0), vec2<i32>(x), y.xy, vec3<f32>(f32(i))); }
+struct F { @location(1) a: vec4<f32>, @location(0) b: vec4<u32>, @builtin(frag_depth) d: f32 }
+@fragment fn fs(v: V) -> F { var f: F; f.a = two(ta, v.uv) + two(tb, v.uv) + vec4<f32>(v.c, f32(v.id.x)); f.b = vec4<u32>(1u); f.d = v.p.z; if (v.uv.x > 1.0) { discard; } return f; }
+@fragment fn mask(@builtin(sample_mask) m: u32, @builtin(sample_index) i: u32) -> @builtin(sample_mask) u32 { return m & (1u << i); }"#,
+        ["", "", "", "@builtin(sample_mask) is not supported on WebGL2"],
+    ),
+    (
+        "x_layout",
+        r#"struct Inner { @size(16) a: f32, b: vec3<f32>, c: f32 }
+struct P { @align(16) x: f32, y: vec2<f32>, m2: mat2x2<f32>, @align(16) inner: Inner, m3: mat3x3<f32>, m42: mat4x2<f32>, arr: array<Inner, 3>, v: vec4<u32> }
+struct St { n: atomic<u32>, i: Inner, small: array<vec2<f32>, 3>, m2: mat2x2<f32>, m32: mat3x2<f32>, tail: array<Inner> }
+@group(0) @binding(0) var<uniform> p: P;
+@group(0) @binding(1) var<storage, read_write> s: St;
+@group(0) @binding(2) var<uniform> um: mat3x2<f32>;
+@group(0) @binding(3) var<storage, read_write> am: array<mat2x2<f32>>;
+@compute @workgroup_size(1)
+fn main(@builtin(global_invocation_id) id: vec3<u32>) {
+  let i = id.x;
+  let whole = p; var inner = p.arr[i]; inner.b.y = 2.0; inner.b[i] += 1.0;
+  s.i = inner; s.tail[i] = whole.arr[1]; s.small[i] = um[i] + um[1]; s.small[1].x = p.m2[i][1];
+  s.m2 = whole.m2 * p.m2; s.m32[i] = p.m42[2]; am[i] = p.m2; am[i][1].y = um[2].x; am[i][id.y] = vec2<f32>(1.0);
+  var t = s.m2; t[i] = vec2<f32>(3.0); t[i].y = 4.0; t[i][id.y] = 5.0; t[1][id.y] *= 2.0; s.m2 = t;
+  s.i.a += f32(arrayLength(&s.tail) + arrayLength(&am)); s.i.b.z *= 2.0;
+  let copy = s.small; var a2 = copy; a2[i] = copy[2]; s.small = a2;
+  s.m2[0][0] = determinant(p.m3) + p.inner.b[i] + f32(p.v[i]);
+}"#,
+        ["", "", "", ""],
+    ),
+    (
+        "x_num",
+        r#"override K: u32 = 4u; override G = 2.0; const PI2 = 3.14159 * 2; const N = 4; const TAB = array(vec2(1.0, 2.0), vec2(3.0, 4.0)); const M = mat2x2f(1, 2, 3, 4); alias V3 = vec3f;
+@group(0) @binding(0) var<storage, read_write> o: array<f32>;
+struct T { a: array<i32, N * 2>, m: mat3x3f }
+@compute @workgroup_size(K, N)
+fn main(@builtin(global_invocation_id) id: vec3u) {
+  let x = o[id.x]; let v = V3(x, 1, 2); let u = id.x; let i = i32(u);
+  o[0] = PI2 * x + 1 - v.y * 2 + TAB[u % 2u].y + (M * v.xy).x + G; var t = T(); t.a[N] = 3; t.m[1] = v; o[1] = f32(t.a[i]) + (t.m * v).x + (v * t.m).y;
+  let m = modf(v); let f = frexp(x); let fv = frexp(v.xy); o[2] = m.fract.x + m.whole.y + f.fract + f32(f.exp) + fv.fract.y + f32(fv.exp.x) + ldexp(x, i) + ldexp(v, vec3(1, 2, 3)).x;
+  o[3] = f32(countOneBits(i) + countLeadingZeros(i) + countTrailingZeros(i) + firstLeadingBit(i) + firstTrailingBit(i) + reverseBits(i) + extractBits(i, u, 3u) + insertBits(i, 2, 3u, u)); 
+  o[4] = f32(dot(vec3<i32>(id), vec3(1, 2, 3)) + i32(dot(id, id))) + dot(v, v); o[5] = f32(countLeadingZeros(id).x + firstLeadingBit(id).y + firstTrailingBit(id).z + countTrailingZeros(id).x + extractBits(id, 1u, u).x);
+  let b = v > vec3(1.0); let c = (b & vec3(true)) | !b; o[6] = select(1.0, 2.0, all(c)) + select(v, -v, b).x + f32(select(vec3(1), vec3(2), b).y) + f32(any(b != c)) + f32(vec3<u32>(b).x) + f32(true) + f32(select(1i, 2i, x > 1.0));
+  o[7] = v.zyx.x + v.rgb.g; var w = v; w.x = 1; w[u] = 2; w = w * 2 + 1; w += 1.0; w /= 2.0; w.y -= x; o[8] = w[u] + length(w) + length(x) + distance(1.0, x) + max(0, x) + clamp(x, 0, 1) + min(x, 1) + mix(0, 1, x) + smoothstep(0, 1, x) + mix(v, v, v).x + step(0, x);
+  let mm = t.m + t.m - t.m * 2.0; o[9] = mm[0][0] + transpose(mm)[1].x + 2.0 * mm[2].z + mat3x2f(v.xy, v.xy, v.xy)[2].y; o[10] = fract(x) % 2.0 + (v % 2.0).x + sign(x) + f32(sign(i)) + f32(abs(-i)) + f32(~i) + f32(-i) + refract(v, v, 1.5).x + faceForward(v, v, v).x + quantizeToF16(x) + saturate(x) + cross(v, v).x + round(x) + trunc(x) + bitcast<f32>(u) + f32(bitcast<vec2i>(v.xy).x) + atan2(x, 1.0) + sinh(x) + asinh(x) + acosh(x) + atanh(x);
+  o[11] = unpack4x8snorm(pack4x8snorm(vec4(x))).x + unpack4x8unorm(pack4x8unorm(vec4(x))).x + unpack2x16snorm(pack2x16snorm(v.xy)).x + unpack2x16unorm(pack2x16unorm(v.xy)).x + unpack2x16float(pack2x16float(v.xy)).x + f32(1u << (u & 31u)) + f32(id.x ^ 1u) + 0x1.8p1 + 1e3f + f32(0xffu);
+}"#,
+        ["", "", "", ""],
+    ),
+    (
+        "x_ptr",
+        r#"var<private> seed: u32 = 7u; var<private> table: array<f32, 4> = array(1.0, 2.0, 3.0, 4.0);
+var<workgroup> w: array<u32, 8>; var<workgroup> cnt: atomic<i32>;
+@group(0) @binding(0) var<storage, read_write> o: array<u32>;
+@group(0) @binding(1) var<storage, read_write> at: array<atomic<u32>, 4>;
+@group(0) @binding(2) var<storage, read_write> si: atomic<i32>;
+struct S { a: u32, b: vec2<f32> }
+fn bump(p: ptr<function, u32>, by: u32) -> u32 { *p += by; return *p; }
+fn both(a: ptr<function, S>, v: ptr<function, array<u32, 3>>) { (*a).b.y = 1.0; (*a).a = (*v)[1]; (*v)[0] = 9u; }
+fn wg(p: ptr<workgroup, array<u32, 8>>, i: u32) -> u32 { return (*p)[i]; }
+fn next() -> u32 { seed = seed * 3u + 1u; return seed; }
+fn pv(p: ptr<private, u32>) { *p = 3u; }
+@compute @workgroup_size(4, 2)
+fn main(@builtin(local_invocation_index) li: u32) {
+  var x = 1u; let y = bump(&x, 2u) + bump(&x, 3u);
+  var s: S; var v = array<u32, 3>(1u, 2u, 3u); both(&s, &v);
+  let p = &v[li % 3u]; *p = 4u; (*p) += 1u;
+  pv(&seed); w[li] = next(); workgroupBarrier();
+  o[li] = x + y + s.a + v[0] + wg(&w, 7u - li) + u32(table[li & 3u]);
+  let r = atomicCompareExchangeWeak(&at[li & 3u], 1u, 2u); if (r.exchanged && r.old_value == 1u) { o[0] = 1u; }
+  let q = atomicCompareExchangeWeak(&cnt, -1, 2); if (!q.exchanged) { o[1] = u32(q.old_value); }
+  o[2] = u32(atomicMax(&si, -3) + atomicMin(&cnt, 4) + atomicSub(&cnt, 1)); atomicStore(&cnt, 0); atomicStore(&si, 1); atomicAdd(&at[0], 1u);
+  while (atomicLoad(&cnt) < 3) { atomicAdd(&cnt, 1); }
+  for (var i = 0; atomicAdd(&cnt, 1) < 8; i++) { o[3] = u32(i); }
+}"#,
+        ["", "", "", ""],
+    ),
+    (
+        "x_sg",
+        r#"enable subgroups;
+@group(0) @binding(0) var<storage, read_write> o: array<vec4<f32>>;
+@compute @workgroup_size(8) fn main(@builtin(subgroup_invocation_id) l: u32, @builtin(subgroup_size) n: u32, @builtin(num_workgroups) w: vec3<u32>, @builtin(workgroup_id) g: vec3<u32>) {
+ let v = vec4<f32>(f32(l)); let i = vec2<i32>(i32(l)); o[l] = subgroupAdd(v) + subgroupMin(v) + subgroupExclusiveAdd(v) + subgroupInclusiveAdd(v) + subgroupBroadcast(v, 1u) + subgroupShuffle(v, l ^ 1u);
+ if (subgroupAll(l < n) && subgroupAny(l == 1u) && subgroupElect()) { o[0] = vec4<f32>(subgroupBallot(l > 2u)) + vec4<f32>(f32(subgroupMax(i).x + subgroupAdd(i).y + subgroupMin(i).x), f32(subgroupMax(l)), f32(w.x + g.x), 0.0); } }"#,
+        ["", "@builtin(num_workgroups) is not supported on Direct3D 12", "", ""],
+    ),
+    (
+        "x_sto",
+        r#"@group(0) @binding(0) var a: texture_storage_1d<rgba8unorm, write>; @group(0) @binding(1) var b: texture_storage_2d<r32uint, read_write>; @group(0) @binding(2) var c: texture_storage_2d_array<rgba16float, write>;
+@group(0) @binding(3) var d: texture_storage_3d<rgba32sint, read>; @group(0) @binding(4) var e: texture_storage_2d<rg32float, write>; @group(0) @binding(5) var f: texture_storage_2d<r32float, read>;
+@compute @workgroup_size(1) fn main(@builtin(global_invocation_id) g: vec3<u32>) {
+  textureStore(a, g.x, vec4<f32>(1.0)); textureStore(b, g.xy, textureLoad(b, g.xy) + 1u); textureStore(c, vec2<i32>(g.xy), g.z, textureLoad(f, g.xy));
+  textureStore(e, g.xy, vec4<f32>(textureLoad(d, vec3<i32>(g)))); let n = textureDimensions(b) + textureDimensions(c); textureStore(c, n, textureNumLayers(c) - 1u, vec4<f32>(vec2<f32>(textureDimensions(d).yz), f32(textureDimensions(a)), 0.0)); textureBarrier();
+}"#,
+        ["", "", "", ""],
+    ),
+    (
+        "x_tex",
+        r#"@group(0) @binding(0) var t1: texture_1d<f32>; @group(0) @binding(1) var t2: texture_2d<f32>; @group(0) @binding(2) var t2a: texture_2d_array<f32>;
+@group(0) @binding(3) var t3: texture_3d<f32>; @group(0) @binding(4) var tc: texture_cube<f32>; @group(0) @binding(5) var tca: texture_cube_array<f32>;
+@group(0) @binding(6) var tms: texture_multisampled_2d<f32>; @group(0) @binding(7) var d2: texture_depth_2d; @group(0) @binding(8) var d2a: texture_depth_2d_array;
+@group(0) @binding(9) var dc: texture_depth_cube; @group(0) @binding(10) var dca: texture_depth_cube_array; @group(0) @binding(11) var dms: texture_depth_multisampled_2d;
+@group(0) @binding(12) var ti: texture_2d<i32>; @group(0) @binding(13) var tu: texture_3d<u32>;
+@group(1) @binding(0) var s: sampler; @group(1) @binding(1) var c: sampler_comparison;
+@fragment fn fs(@builtin(position) p: vec4<f32>, @builtin(front_facing) ff: bool) -> @location(0) vec4<f32> {
+  let u = p.xy / vec2<f32>(textureDimensions(t2)); let v = vec3<f32>(u, 0.5); let i = i32(p.x);
+  var r = textureSample(t1, s, u.x) + textureSample(t2, s, u) + textureSample(t2, s, u, vec2<i32>(1, -1)) + textureSample(t2a, s, u, 1) + textureSample(t2a, s, u, i, vec2<i32>(1, 1)) + textureSample(t3, s, v) + textureSample(tc, s, v) + textureSample(tca, s, v, 2);
+  r += textureSampleLevel(t1, s, u.x, 0.0) + textureSampleLevel(t2, s, u, 1.0, vec2<i32>(1, 1)) + textureSampleLevel(t2a, s, u, i, 1.0) + textureSampleLevel(t3, s, v, 0.0, vec3<i32>(1, 0, 0)) + textureSampleLevel(tca, s, v, i, 1.0);
+  r += textureSampleBias(t2a, s, u, 1u, 0.5, vec2<i32>(1, 1)) + textureSampleGrad(t3, s, v, v, v) + textureSampleGrad(tc, s, v, v, v) + textureSampleGrad(t2a, s, u, 1, u, u, vec2<i32>(0, 1));
+  r.x += textureSample(d2, s, u) + textureSample(d2a, s, u, 1) + textureSample(dc, s, v) + textureSampleLevel(d2, s, u, 1) + textureSampleLevel(dca, s, v, 1, 0i);
+  r.y += textureSampleCompare(d2, c, u, 0.5) + textureSampleCompare(d2a, c, u, i, 0.5) + textureSampleCompare(dc, c, v, 0.5) + textureSampleCompare(dca, c, v, 1, 0.5) + textureSampleCompareLevel(d2a, c, u, 1, 0.5, vec2<i32>(1, 0)) + textureSampleCompareLevel(dc, c, v, 0.5);
+  r += textureGather(2, t2, s, u) + textureGather(0, t2a, s, u, 1, vec2<i32>(1, 1)) + textureGather(d2, s, u) + textureGather(1, tc, s, v) + textureGatherCompare(d2, c, u, 0.5) + textureGatherCompare(d2a, c, u, 1, 0.5);
+  r += textureLoad(t1, i, 0) + textureLoad(t2, vec2<u32>(1u, 2u), 0u) + textureLoad(t2a, vec2<i32>(i), 1, 0) + textureLoad(t3, vec3<i32>(i), 0) + textureLoad(tms, vec2<i32>(i), 2) + textureLoad(d2, vec2<i32>(i), 0) + textureLoad(d2a, vec2<i32>(i), 1u, 0) + textureLoad(dms, vec2<i32>(i), 1);
+  r += vec4<f32>(textureLoad(ti, vec2<i32>(i), 0)) + vec4<f32>(textureLoad(tu, vec3<i32>(i), 0));
+  let n = textureDimensions(t1) + textureDimensions(t1, 0) + textureDimensions(t3).z + textureDimensions(t2a).y + textureDimensions(tc, 1).x + textureDimensions(tca).x + textureDimensions(tms).x + textureNumLayers(t2a) + textureNumLayers(tca) + textureNumLevels(t3) + textureNumLevels(d2) + textureNumSamples(tms) + textureNumSamples(dms) + textureDimensions(d2a).x;
+  if (ff) { r.x += f32(n); } return r;
+}"#,
+        ["", "", "", "`textureGather` with this texture is not supported on WebGL2"],
+    ),
+];

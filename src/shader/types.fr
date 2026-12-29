@@ -1,0 +1,711 @@
+//! The types of lowered WGSL, their memory layout, and the result types of the builtins.
+//!
+//! After the lowering every type has one spelling: `f32`, `vec3<f32>`, `mat4x4<f32>`,
+//! `array<T, 4>`, `atomic<u32>`, the name of a struct, `texture_2d<f32>`, `sampler`, ...
+
+use crate::{
+    error::{GpuError, GpuResult},
+    shader::parser::{Attr, Expr, FuncDecl, Module, StructDecl, TypeArg, TypeExpr, parse_u32_lit},
+};
+
+pub(crate) fn named(name: &str) -> TypeExpr {
+    TypeExpr {
+        name: name.to_string(),
+        generics: Vec::new(),
+    }
+}
+
+pub(crate) fn vec_of(size: u32, element: TypeExpr) -> TypeExpr {
+    TypeExpr {
+        name: format!("vec{}", size),
+        generics: vec![TypeArg::Type(element)],
+    }
+}
+
+/// `matCxR<element>`: `columns` vectors of `rows` elements.
+pub(crate) fn mat_of(columns: u32, rows: u32, element: TypeExpr) -> TypeExpr {
+    TypeExpr {
+        name: format!("mat{}x{}", columns, rows),
+        generics: vec![TypeArg::Type(element)],
+    }
+}
+
+/// The first type in the template list: the element of a vector, matrix, array or atomic.
+pub(crate) fn element(ty: &TypeExpr) -> Option<&TypeExpr> {
+    match ty.generics.first() {
+        Some(TypeArg::Type(t)) => Some(t),
+        _ => None,
+    }
+}
+
+pub(crate) fn vec_size(ty: &TypeExpr) -> Option<u32> {
+    match ty.name.as_str() {
+        "vec2" => Some(2),
+        "vec3" => Some(3),
+        "vec4" => Some(4),
+        _ => None,
+    }
+}
+
+/// Columns and rows of a matrix.
+pub(crate) fn mat_size(ty: &TypeExpr) -> Option<(u32, u32)> {
+    let digits = ty.name.strip_prefix("mat")?.as_bytes();
+    match digits {
+        [c @ b'2'..=b'4', b'x', r @ b'2'..=b'4'] => Some(((*c - b'0') as u32, (*r - b'0') as u32)),
+        _ => None,
+    }
+}
+
+/// The length of an array; `None` for other types and runtime-sized arrays.
+pub(crate) fn array_len(ty: &TypeExpr) -> Option<u32> {
+    match (ty.name.as_str(), ty.generics.get(1)) {
+        ("array", Some(TypeArg::Int(n))) => Some(*n),
+        _ => None,
+    }
+}
+
+pub(crate) fn is_runtime_array(ty: &TypeExpr) -> bool {
+    ty.name == "array" && ty.generics.len() == 1
+}
+
+pub(crate) fn is_scalar(ty: &TypeExpr) -> bool {
+    matches!(
+        ty.name.as_str(),
+        "f32" | "f16" | "i32" | "u32" | "bool" | "_int" | "_float"
+    )
+}
+
+/// The scalar behind a scalar, vector, matrix or atomic.
+pub(crate) fn scalar_of(ty: &TypeExpr) -> &TypeExpr {
+    if vec_size(ty).is_some() || mat_size(ty).is_some() || ty.name == "atomic" {
+        element(ty).unwrap_or(ty)
+    } else {
+        ty
+    }
+}
+
+pub(crate) fn is_float(ty: &TypeExpr) -> bool {
+    matches!(scalar_of(ty).name.as_str(), "f32" | "f16" | "_float")
+}
+
+pub(crate) fn is_int(ty: &TypeExpr) -> bool {
+    matches!(scalar_of(ty).name.as_str(), "i32" | "u32" | "_int")
+}
+
+pub(crate) fn is_bool(ty: &TypeExpr) -> bool {
+    scalar_of(ty).name == "bool"
+}
+
+/// A type of the same shape as `ty`, a scalar or vector, with other elements.
+pub(crate) fn with_scalar(ty: &TypeExpr, scalar: TypeExpr) -> TypeExpr {
+    match (vec_size(ty), mat_size(ty)) {
+        (Some(n), _) => vec_of(n, scalar),
+        (_, Some((c, r))) => mat_of(c, r, scalar),
+        _ => scalar,
+    }
+}
+
+/// `ty` as it is written in WGSL, for messages.
+pub(crate) fn display(ty: &TypeExpr) -> String {
+    let args: Vec<String> = ty
+        .generics
+        .iter()
+        .map(|g| match g {
+            TypeArg::Type(t) => display(t),
+            TypeArg::Int(n) => n.to_string(),
+            TypeArg::Expr(_) => "?".to_string(),
+        })
+        .collect();
+    let name = match ty.name.as_str() {
+        "_int" => "a number",
+        "_float" => "a float number",
+        "_void" => "nothing",
+        other => other,
+    };
+    if args.is_empty() {
+        name.to_string()
+    } else {
+        format!("{}<{}>", name, args.join(", "))
+    }
+}
+
+/// `ty` as a part of an identifier: `vec3_f32`.
+pub(crate) fn mangle(ty: &TypeExpr) -> String {
+    let mut out = ty.name.clone();
+    for g in ty.generics.iter() {
+        out.push('_');
+        match g {
+            TypeArg::Type(t) => out.push_str(&mangle(t)),
+            TypeArg::Int(n) => out.push_str(&n.to_string()),
+            TypeArg::Expr(_) => {}
+        }
+    }
+    out
+}
+
+pub(crate) fn is_handle(ty: &TypeExpr) -> bool {
+    ty.name.starts_with("texture_")
+        || matches!(
+            ty.name.as_str(),
+            "sampler" | "sampler_comparison" | "acceleration_structure" | "binding_array"
+        )
+}
+
+#[derive(Copy, Clone, Debug, PartialEq, Eq)]
+pub(crate) enum TexDim {
+    D1,
+    D2,
+    D3,
+    Cube,
+}
+
+/// What a texture type says about its texture.
+#[derive(Clone, Debug)]
+pub(crate) struct TexInfo {
+    pub(crate) dim: TexDim,
+    pub(crate) arrayed: bool,
+    pub(crate) depth: bool,
+    pub(crate) multisampled: bool,
+    /// Format and access of a storage texture.
+    pub(crate) storage: Option<(String, String)>,
+    /// `f32`, `i32` or `u32`: the type of the components.
+    pub(crate) sample: &'static str,
+}
+
+impl TexInfo {
+    /// How many components the coordinates have, without the layer.
+    pub(crate) fn coords(&self) -> u32 {
+        match self.dim {
+            TexDim::D1 => 1,
+            TexDim::D2 => 2,
+            TexDim::D3 | TexDim::Cube => 3,
+        }
+    }
+
+    /// How many components `textureDimensions` has.
+    pub(crate) fn extent(&self) -> u32 {
+        match self.dim {
+            TexDim::D1 => 1,
+            TexDim::D2 | TexDim::Cube => 2,
+            TexDim::D3 => 3,
+        }
+    }
+}
+
+/// The formats of storage textures and the types of their components.
+pub(crate) fn storage_format_scalar(format: &str) -> Option<&'static str> {
+    Some(match format {
+        "rgba8unorm" | "rgba8snorm" | "bgra8unorm" | "rgba16float" | "r32float" | "rg32float"
+        | "rgba32float" | "r16float" | "rg16float" | "rgba16unorm" | "rgba16snorm"
+        | "rg16unorm" | "rg16snorm" | "r16unorm" | "r16snorm" | "rg8unorm" | "rg8snorm"
+        | "r8unorm" | "r8snorm" | "rgb10a2unorm" | "rg11b10ufloat" => "f32",
+        "rgba8uint" | "rgba16uint" | "r32uint" | "rg32uint" | "rgba32uint" | "rg16uint"
+        | "r16uint" | "rg8uint" | "r8uint" | "rgb10a2uint" => "u32",
+        "rgba8sint" | "rgba16sint" | "r32sint" | "rg32sint" | "rgba32sint" | "rg16sint"
+        | "r16sint" | "rg8sint" | "r8sint" => "i32",
+        _ => return None,
+    })
+}
+
+pub(crate) fn tex_info(ty: &TypeExpr) -> Option<TexInfo> {
+    let mut rest = ty.name.strip_prefix("texture_")?;
+    let mut info = TexInfo {
+        dim: TexDim::D2,
+        arrayed: false,
+        depth: false,
+        multisampled: false,
+        storage: None,
+        sample: "f32",
+    };
+    if let Some(r) = rest.strip_prefix("storage_") {
+        rest = r;
+        let part = |i: usize| match ty.generics.get(i) {
+            Some(TypeArg::Type(t)) if t.generics.is_empty() => t.name.clone(),
+            _ => String::new(),
+        };
+        let format = part(0);
+        info.sample = storage_format_scalar(&format)?;
+        info.storage = Some((format, part(1)));
+    } else {
+        if let Some(r) = rest.strip_prefix("depth_") {
+            rest = r;
+            info.depth = true;
+        }
+        if let Some(r) = rest.strip_prefix("multisampled_") {
+            rest = r;
+            info.multisampled = true;
+        }
+        if !info.depth {
+            info.sample = match element(ty)?.name.as_str() {
+                "f32" => "f32",
+                "i32" => "i32",
+                "u32" => "u32",
+                _ => return None,
+            };
+        }
+    }
+    if let Some(r) = rest.strip_suffix("_array") {
+        rest = r;
+        info.arrayed = true;
+    }
+    info.dim = match rest {
+        "1d" => TexDim::D1,
+        "2d" => TexDim::D2,
+        "3d" => TexDim::D3,
+        "cube" => TexDim::Cube,
+        _ => return None,
+    };
+    let exists = match info.dim {
+        TexDim::D1 | TexDim::D3 => !info.arrayed && !info.depth && !info.multisampled,
+        TexDim::D2 => !(info.arrayed && info.multisampled),
+        TexDim::Cube => !info.multisampled && info.storage.is_none(),
+    };
+    exists.then_some(info)
+}
+
+// ---------------------------------------------------------------------------
+// Memory layout
+// ---------------------------------------------------------------------------
+
+pub(crate) fn attr_u32(attrs: &[Attr], name: &str) -> Option<u32> {
+    let a = attrs.iter().find(|a| a.name == name)?;
+    parse_u32_lit(a.args.first()?)
+}
+
+pub(crate) fn attr_name<'a>(attrs: &'a [Attr], name: &str) -> Option<&'a str> {
+    let a = attrs.iter().find(|a| a.name == name)?;
+    a.args.first().map(|s| s.as_str())
+}
+
+pub(crate) fn round_up(v: u64, align: u64) -> u64 {
+    let a = align.max(1);
+    v.div_ceil(a).saturating_mul(a)
+}
+
+pub(crate) fn find_struct<'a>(structs: &'a [StructDecl], name: &str) -> Option<&'a StructDecl> {
+    structs.iter().find(|s| s.name == name)
+}
+
+/// Alignment and size of a type in memory, in bytes. A runtime-sized array has the size 0.
+///
+/// `None` for types that cannot be in a buffer.
+pub(crate) fn layout(ty: &TypeExpr, structs: &[StructDecl]) -> Option<(u64, u64)> {
+    let vector = |n: u32, scalar: u64| match n {
+        2 => (2 * scalar, 2 * scalar),
+        n => (4 * scalar, n as u64 * scalar),
+    };
+    let scalar_size = |t: &TypeExpr| match t.name.as_str() {
+        "f32" | "i32" | "u32" => Some(4u64),
+        "f16" => Some(2),
+        _ => None,
+    };
+    if let Some(size) = scalar_size(ty) {
+        return Some((size, size));
+    }
+    if ty.name == "atomic" {
+        return Some((4, 4));
+    }
+    if let Some(n) = vec_size(ty) {
+        return Some(vector(n, scalar_size(element(ty)?)?));
+    }
+    if let Some((columns, rows)) = mat_size(ty) {
+        let (align, size) = vector(rows, scalar_size(element(ty)?)?);
+        return Some((align, columns as u64 * round_up(size, align)));
+    }
+    if ty.name == "array" {
+        let e = element(ty)?;
+        let (align, _) = layout(e, structs)?;
+        let n = array_len(ty).unwrap_or(0) as u64;
+        return Some((align, array_stride(e, structs)?.saturating_mul(n)));
+    }
+    let st = find_struct(structs, &ty.name)?;
+    let (offsets, align, size) = struct_layout(st, structs)?;
+    drop(offsets);
+    Some((align, size))
+}
+
+pub(crate) fn array_stride(element: &TypeExpr, structs: &[StructDecl]) -> Option<u64> {
+    let (align, size) = layout(element, structs)?;
+    Some(round_up(size, align))
+}
+
+/// The offsets of the fields, and the alignment and size of the struct.
+pub(crate) fn struct_layout(
+    st: &StructDecl,
+    structs: &[StructDecl],
+) -> Option<(Vec<u64>, u64, u64)> {
+    let mut offsets = Vec::with_capacity(st.fields.len());
+    let mut align = 1u64;
+    let mut end = 0u64;
+    for f in st.fields.iter() {
+        let (mut a, mut size) = layout(&f.ty, structs)?;
+        if let Some(n) = attr_u32(&f.attrs, "align") {
+            a = a.max(n as u64);
+        }
+        if let Some(n) = attr_u32(&f.attrs, "size") {
+            size = size.max(n as u64);
+        }
+        align = align.max(a);
+        let offset = round_up(end, a);
+        offsets.push(offset);
+        end = offset.saturating_add(size);
+    }
+    Some((offsets, align, round_up(end, align)))
+}
+
+/// Offset and type of a field.
+pub(crate) fn field_offset(
+    st: &StructDecl,
+    field: &str,
+    structs: &[StructDecl],
+) -> Option<(u64, TypeExpr)> {
+    let (offsets, _, _) = struct_layout(st, structs)?;
+    let i = st.fields.iter().position(|f| f.name == field)?;
+    Some((offsets[i], st.fields[i].ty.clone()))
+}
+
+// ---------------------------------------------------------------------------
+// Types of expressions
+// ---------------------------------------------------------------------------
+
+/// The type of `a op b` for operands which the lowering has converted.
+pub(crate) fn binary_type(op: &str, lhs: &TypeExpr, rhs: &TypeExpr) -> Option<TypeExpr> {
+    let (ls, rs) = (scalar_of(lhs), scalar_of(rhs));
+    let scalar_or_vec = |t: &TypeExpr| is_scalar(t) || vec_size(t).is_some();
+    match op {
+        "&&" | "||" => (lhs.name == "bool" && rhs.name == "bool").then(|| named("bool")),
+        "==" | "!=" => (lhs == rhs && scalar_or_vec(lhs)).then(|| with_scalar(lhs, named("bool"))),
+        "<" | "<=" | ">" | ">=" => (lhs == rhs && scalar_or_vec(lhs) && !is_bool(lhs))
+            .then(|| with_scalar(lhs, named("bool"))),
+        "<<" | ">>" => {
+            let same_shape = vec_size(lhs) == vec_size(rhs) && scalar_or_vec(lhs);
+            (same_shape && is_int(lhs) && rs.name == "u32").then(|| lhs.clone())
+        }
+        "&" | "|" => (lhs == rhs && scalar_or_vec(lhs) && !is_float(lhs)).then(|| lhs.clone()),
+        "^" => (lhs == rhs && scalar_or_vec(lhs) && is_int(lhs)).then(|| lhs.clone()),
+        "+" | "-" | "*" | "/" | "%" => {
+            if ls != rs || is_bool(ls) {
+                return None;
+            }
+            if let (Some((lc, lr)), Some((rc, rr))) = (mat_size(lhs), mat_size(rhs)) {
+                return match op {
+                    "+" | "-" if lhs == rhs => Some(lhs.clone()),
+                    "*" if lc == rr => Some(mat_of(rc, lr, ls.clone())),
+                    _ => None,
+                };
+            }
+            if let Some((c, r)) = mat_size(lhs) {
+                return match vec_size(rhs) {
+                    _ if op != "*" => None,
+                    Some(n) if n == c => Some(vec_of(r, ls.clone())),
+                    Some(_) => None,
+                    None => Some(lhs.clone()),
+                };
+            }
+            if let Some((c, r)) = mat_size(rhs) {
+                return match vec_size(lhs) {
+                    _ if op != "*" => None,
+                    Some(n) if n == r => Some(vec_of(c, ls.clone())),
+                    Some(_) => None,
+                    None => Some(rhs.clone()),
+                };
+            }
+            if !scalar_or_vec(lhs) || !scalar_or_vec(rhs) {
+                return None;
+            }
+            match (vec_size(lhs), vec_size(rhs)) {
+                (Some(a), Some(b)) if a != b => None,
+                (Some(_), _) => Some(lhs.clone()),
+                _ => Some(rhs.clone()),
+            }
+        }
+        _ => None,
+    }
+}
+
+/// The index of a vector component name.
+pub(crate) fn component(c: char) -> Option<u32> {
+    match c {
+        'x' | 'r' => Some(0),
+        'y' | 'g' => Some(1),
+        'z' | 'b' => Some(2),
+        'w' | 'a' => Some(3),
+        _ => None,
+    }
+}
+
+/// The type of `base.field`.
+pub(crate) fn field_type(base: &TypeExpr, field: &str, structs: &[StructDecl]) -> Option<TypeExpr> {
+    if let Some(n) = vec_size(base) {
+        let rgba = field.chars().all(|c| "rgba".contains(c));
+        let xyzw = field.chars().all(|c| "xyzw".contains(c));
+        if !(rgba || xyzw) || !field.chars().all(|c| component(c).is_some_and(|i| i < n)) {
+            return None;
+        }
+        let e = element(base)?.clone();
+        return match field.len() {
+            1 => Some(e),
+            2..=4 => Some(vec_of(field.len() as u32, e)),
+            _ => None,
+        };
+    }
+    let st = find_struct(structs, &base.name)?;
+    st.fields
+        .iter()
+        .find(|f| f.name == field)
+        .map(|f| f.ty.clone())
+}
+
+/// The type of `base[i]`.
+pub(crate) fn index_type(base: &TypeExpr) -> Option<TypeExpr> {
+    if let Some((_, rows)) = mat_size(base) {
+        return Some(vec_of(rows, element(base)?.clone()));
+    }
+    if vec_size(base).is_some() || matches!(base.name.as_str(), "array" | "binding_array") {
+        return element(base).cloned();
+    }
+    None
+}
+
+/// The result of a builtin function for arguments which the lowering has checked.
+pub(crate) fn builtin_type(callee: &TypeExpr, args: &[TypeExpr]) -> Option<TypeExpr> {
+    let first = args.first();
+    let scalar = || first.map(|t| scalar_of(t).clone());
+    Some(match callee.name.as_str() {
+        "bitcast" => element(callee)?.clone(),
+        "length" | "distance" | "dot" | "determinant" => scalar()?,
+        "transpose" => {
+            let (c, r) = mat_size(first?)?;
+            mat_of(r, c, scalar()?)
+        }
+        "all" | "any" | "subgroupAll" | "subgroupAny" | "subgroupElect" => named("bool"),
+        "pack4x8snorm" | "pack4x8unorm" | "pack2x16snorm" | "pack2x16unorm" | "pack2x16float"
+        | "arrayLength" | "textureNumLevels" | "textureNumLayers" | "textureNumSamples" => {
+            named("u32")
+        }
+        "unpack4x8snorm" | "unpack4x8unorm" => vec_of(4, named("f32")),
+        "unpack2x16snorm" | "unpack2x16unorm" | "unpack2x16float" => vec_of(2, named("f32")),
+        "subgroupBallot" => vec_of(4, named("u32")),
+        "atomicLoad" | "atomicAdd" | "atomicSub" | "atomicMin" | "atomicMax" | "atomicAnd"
+        | "atomicOr" | "atomicXor" | "atomicExchange" => scalar()?,
+        "atomicCompareExchangeWeak" => named(&format!("_wgsl_cas_{}", scalar()?.name)),
+        "atomicStore" | "workgroupBarrier" | "storageBarrier" | "textureBarrier"
+        | "textureStore" => named("_void"),
+        "textureSample" | "textureSampleLevel" | "textureSampleBias" | "textureSampleGrad"
+        | "textureLoad" => {
+            let t = tex_info(first?)?;
+            if t.depth {
+                named("f32")
+            } else {
+                vec_of(4, named(t.sample))
+            }
+        }
+        "textureGather" => match first?.name.as_str() {
+            n if n.starts_with("texture_") => vec_of(4, named(tex_info(first?)?.sample)),
+            _ => vec_of(4, named(tex_info(args.get(1)?)?.sample)),
+        },
+        "textureGatherCompare" => vec_of(4, named("f32")),
+        "textureSampleCompare" | "textureSampleCompareLevel" => named("f32"),
+        "textureDimensions" => match tex_info(first?)?.extent() {
+            1 => named("u32"),
+            n => vec_of(n, named("u32")),
+        },
+        // Everything else has the type of its first argument.
+        _ => first?.clone(),
+    })
+}
+
+/// Whether the name is one of a type, so that `name(...)` makes a value of it.
+pub(crate) fn is_type_name(name: &str) -> bool {
+    matches!(name, "f32" | "f16" | "i32" | "u32" | "bool" | "array")
+        || vec_size(&named(name)).is_some()
+        || mat_size(&named(name)).is_some()
+}
+
+/// Finds the types of the expressions in a lowered function.
+pub(crate) struct Types<'a> {
+    pub(crate) module: &'a Module,
+    pub(crate) func: Option<&'a FuncDecl>,
+}
+
+impl Types<'_> {
+    pub(crate) fn of_name(&self, name: &str) -> Option<TypeExpr> {
+        if let Some(t) = self.func.and_then(|f| f.locals.get(name)) {
+            return Some(t.clone());
+        }
+        if let Some(g) = self.module.globals.iter().find(|g| g.name == name) {
+            return Some(g.ty.clone());
+        }
+        let c = self.module.consts.iter().find(|c| c.name == name)?;
+        c.ty.clone()
+    }
+
+    pub(crate) fn of(&self, e: &Expr) -> Option<TypeExpr> {
+        match e {
+            Expr::Ident(name) => self.of_name(name),
+            Expr::IntLit(s) => Some(named(if s.ends_with('u') { "u32" } else { "i32" })),
+            Expr::FloatLit(s) => Some(named(if s.ends_with('h') { "f16" } else { "f32" })),
+            Expr::BoolLit(_) => Some(named("bool")),
+            Expr::Unary { expr, .. } => self.of(expr),
+            Expr::Binary { op, lhs, rhs } => binary_type(op, &self.of(lhs)?, &self.of(rhs)?),
+            Expr::Field { base, field } => field_type(&self.of(base)?, field, &self.module.structs),
+            Expr::Index { base, .. } => index_type(&self.of(base)?),
+            Expr::Call { callee, args } => {
+                if is_type_name(&callee.name)
+                    || find_struct(&self.module.structs, &callee.name).is_some()
+                {
+                    return Some(callee.clone());
+                }
+                if let Some(f) = self.module.functions.iter().find(|f| f.name == callee.name) {
+                    return Some(f.ret_ty.clone().unwrap_or_else(|| named("_void")));
+                }
+                let args: Option<Vec<TypeExpr>> = args.iter().map(|a| self.of(a)).collect();
+                builtin_type(callee, &args?)
+            }
+        }
+    }
+
+    /// Like `of`, with an error for what has no type: a mistake in the lowering, which must not
+    /// become a wrong shader.
+    pub(crate) fn get(&self, e: &Expr) -> GpuResult<TypeExpr> {
+        self.of(e).ok_or_else(|| {
+            GpuError::ShaderCompilation(format!("WGSL compiler: no type for {:?}", e))
+        })
+    }
+}
+
+/// The error for something that a back end cannot translate.
+pub(crate) fn unsupported<T>(what: &str, target: &str) -> GpuResult<T> {
+    Err(GpuError::ShaderCompilation(
+        format!(
+        "{} is not supported on {}",
+        what, target
+    ),
+    ))
+}
+
+// ---------------------------------------------------------------------------
+// Inputs and outputs of entry points
+// ---------------------------------------------------------------------------
+
+/// One value that comes into an entry point or leaves it.
+#[derive(Clone, Debug)]
+pub(crate) struct IoVar {
+    /// The parameter or field it belongs to.
+    pub(crate) name: String,
+    pub(crate) ty: TypeExpr,
+    pub(crate) builtin: Option<String>,
+    pub(crate) location: Option<u32>,
+    /// The arguments of `@interpolate`.
+    pub(crate) interpolate: Vec<String>,
+    /// The parameter, and its field if it is a struct.
+    pub(crate) param: usize,
+    pub(crate) field: Option<String>,
+}
+
+impl IoVar {
+    /// Whether the value is not interpolated: integers never are.
+    pub(crate) fn is_flat(&self) -> bool {
+        is_int(&self.ty) || self.interpolate.first().is_some_and(|s| s == "flat")
+    }
+}
+
+/// The type of a `@builtin` value.
+fn builtin_value_type(name: &str) -> Option<TypeExpr> {
+    Some(match name {
+        "position" => vec_of(4, named("f32")),
+        "vertex_index"
+        | "instance_index"
+        | "sample_index"
+        | "sample_mask"
+        | "local_invocation_index"
+        | "subgroup_invocation_id"
+        | "subgroup_size" => named("u32"),
+        "front_facing" => named("bool"),
+        "frag_depth" => named("f32"),
+        "local_invocation_id" | "global_invocation_id" | "workgroup_id" | "num_workgroups" => {
+            vec_of(3, named("u32"))
+        }
+        _ => return None,
+    })
+}
+
+fn io_var(
+    entry: &FuncDecl,
+    name: &str,
+    ty: &TypeExpr,
+    attrs: &[Attr],
+    param: usize,
+    field: Option<&str>,
+) -> GpuResult<IoVar> {
+    let err = |msg: String| {
+        Err(GpuError::ShaderCompilation(
+            format!(
+            "WGSL line {}: entry point `{}`: {}",
+            entry.line, entry.name, msg
+        ),
+        ))
+    };
+    let builtin = attr_name(attrs, "builtin").map(|s| s.to_string());
+    let location = attr_u32(attrs, "location");
+    match (&builtin, location) {
+        (Some(b), None) => match builtin_value_type(b) {
+            Some(t) if &t == ty => {}
+            Some(t) => {
+                return err(format!("@builtin({}) has the type {}", b, display(&t)));
+            }
+            None => return err(format!("@builtin({}) is not supported", b)),
+        },
+        (None, Some(_)) => {
+            let numeric = is_scalar(ty) || vec_size(ty).is_some();
+            if !numeric || is_bool(ty) {
+                return err(format!("`{}` cannot be a {} at a location", name, display(ty)));
+            }
+        }
+        (None, None) => return err(format!("`{}` needs a @location or @builtin", name)),
+        (Some(_), Some(_)) => return err(format!("`{}` has both a location and a builtin", name)),
+    }
+    Ok(IoVar {
+        name: name.to_string(),
+        ty: ty.clone(),
+        builtin,
+        location,
+        interpolate: attrs
+            .iter()
+            .find(|a| a.name == "interpolate")
+            .map(|a| a.args.clone())
+            .unwrap_or_default(),
+        param,
+        field: field.map(|f| f.to_string()),
+    })
+}
+
+/// The values that come into the entry point `f`, in the order of its parameters.
+pub(crate) fn entry_inputs(f: &FuncDecl, structs: &[StructDecl]) -> GpuResult<Vec<IoVar>> {
+    let mut out = Vec::new();
+    for (i, p) in f.params.iter().enumerate() {
+        match find_struct(structs, &p.ty.name) {
+            Some(st) => {
+                for x in st.fields.iter() {
+                    out.push(io_var(f, &x.name, &x.ty, &x.attrs, i, Some(&x.name))?);
+                }
+            }
+            None => out.push(io_var(f, &p.name, &p.ty, &p.attrs, i, None)?),
+        }
+    }
+    Ok(out)
+}
+
+/// The values that the entry point `f` returns.
+pub(crate) fn entry_outputs(f: &FuncDecl, structs: &[StructDecl]) -> GpuResult<Vec<IoVar>> {
+    let Some(ty) = f.ret_ty.as_ref() else {
+        return Ok(Vec::new());
+    };
+    let Some(st) = find_struct(structs, &ty.name) else {
+        return Ok(vec![io_var(f, "value", ty, &f.ret_attrs, 0, None)?]);
+    };
+    st.fields
+        .iter()
+        .map(|x| io_var(f, &x.name, &x.ty, &x.attrs, 0, Some(&x.name)))
+        .collect()
+}

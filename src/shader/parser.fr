@@ -1,20 +1,19 @@
 //! Recursive-descent WGSL parser and AST for vertex, fragment, and compute shaders.
 
-#[cfg(any(not(target_arch = "wasm32"), test))]
-fn maybe_clear_workgroup_memory(module: &mut Module) {
-    crate::shader::zero::clear_workgroup_memory(module);
-}
-
-#[cfg(all(target_arch = "wasm32", not(test)))]
-fn maybe_clear_workgroup_memory(_module: &mut Module) {}
+use std::collections::HashMap;
 
 use crate::{
     error::{GpuError, GpuResult},
-    shader::{
-        lexer::{Token, TokenKind, tokenize},
-        validate::validate_module,
-    },
+    shader::lexer::{Token, TokenKind, tokenize},
 };
+
+/// How deep blocks, parentheses, unary operators and types can be nested, as in WGSL. A `for`,
+/// `while` or `switch` counts twice. With these limits a stack of 2 MB is enough, even in a debug
+/// build.
+const MAX_NESTING: u32 = 127;
+/// How deep the tree of one expression can be, where a call, a field, an index and a unary
+/// operator count as 2 and each term of a sum as 1.
+const MAX_EXPR_DEPTH: u32 = 256;
 
 #[derive(Clone, Debug)]
 pub(crate) struct AliasDecl {
@@ -29,12 +28,16 @@ pub(crate) struct Module {
     pub(crate) globals: Vec<GlobalVar>,
     pub(crate) consts: Vec<ConstDecl>,
     pub(crate) functions: Vec<FuncDecl>,
+    /// The `const_assert` declarations with their lines.
+    pub(crate) asserts: Vec<(u32, Expr)>,
 }
 
+/// An attribute. The lowering replaces the constant expressions in `exprs` by numbers in `args`.
 #[derive(Clone, Debug)]
 pub(crate) struct Attr {
     pub(crate) name: String,
     pub(crate) args: Vec<String>,
+    pub(crate) exprs: Vec<Expr>,
 }
 
 #[derive(Clone, Debug)]
@@ -46,6 +49,7 @@ pub(crate) struct StructField {
 
 #[derive(Clone, Debug)]
 pub(crate) struct StructDecl {
+    pub(crate) line: u32,
     pub(crate) name: String,
     pub(crate) fields: Vec<StructField>,
 }
@@ -62,17 +66,23 @@ pub(crate) enum AddressSpace {
 
 #[derive(Clone, Debug)]
 pub(crate) struct GlobalVar {
+    pub(crate) line: u32,
     pub(crate) attrs: Vec<Attr>,
     pub(crate) space: AddressSpace,
     pub(crate) name: String,
+    /// `None` only before the lowering, for a private variable with an initializer.
+    pub(crate) declared: Option<TypeExpr>,
     pub(crate) ty: TypeExpr,
+    pub(crate) init: Option<Expr>,
 }
 
 #[derive(Clone, Debug)]
 pub(crate) struct ConstDecl {
+    pub(crate) line: u32,
     pub(crate) name: String,
     pub(crate) ty: Option<TypeExpr>,
-    pub(crate) value: Expr,
+    /// `None` only for an `override` that must get its value from the pipeline.
+    pub(crate) value: Option<Expr>,
 }
 
 #[derive(Clone, Debug)]
@@ -92,6 +102,7 @@ pub(crate) enum ShaderStage {
 
 #[derive(Clone, Debug)]
 pub(crate) struct FuncDecl {
+    pub(crate) line: u32,
     pub(crate) attrs: Vec<Attr>,
     pub(crate) stage: ShaderStage,
     pub(crate) workgroup_size: [u32; 3],
@@ -100,6 +111,9 @@ pub(crate) struct FuncDecl {
     pub(crate) ret_attrs: Vec<Attr>,
     pub(crate) ret_ty: Option<TypeExpr>,
     pub(crate) body: Vec<Stmt>,
+    /// The types of the parameters and local variables; filled in by the lowering, after which
+    /// every name in a function stands for one thing.
+    pub(crate) locals: HashMap<String, TypeExpr>,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -112,6 +126,8 @@ pub(crate) struct TypeExpr {
 pub(crate) enum TypeArg {
     Type(TypeExpr),
     Int(u32),
+    /// A constant expression; the lowering makes it an `Int`.
+    Expr(Box<Expr>),
 }
 
 #[derive(Clone, Debug)]
@@ -121,8 +137,20 @@ pub(crate) struct SwitchCase {
     pub(crate) body: Vec<Stmt>,
 }
 
+/// A statement. The lowering removes `Line`, `Const`, `ConstAssert`, `Block`, `BreakIf` and the
+/// `continuing` part of loops, so that the back ends never see them.
 #[derive(Clone, Debug)]
 pub(crate) enum Stmt {
+    /// The line of the statements that follow.
+    Line(u32),
+    Const {
+        name: String,
+        ty: Option<TypeExpr>,
+        value: Expr,
+    },
+    ConstAssert(Expr),
+    Block(Vec<Stmt>),
+    BreakIf(Expr),
     Var {
         is_let: bool,
         name: String,
@@ -146,6 +174,7 @@ pub(crate) enum Stmt {
     },
     Loop {
         body: Vec<Stmt>,
+        continuing: Vec<Stmt>,
     },
     While {
         cond: Expr,
@@ -163,7 +192,7 @@ pub(crate) enum Stmt {
     Expr(Expr),
 }
 
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) enum Expr {
     Ident(String),
     IntLit(String),
@@ -192,10 +221,6 @@ pub(crate) enum Expr {
     },
 }
 
-pub(crate) fn parse_wgsl(src: &str) -> GpuResult<Module> {
-    parse_wgsl_for(src, &[])
-}
-
 /// Parses WGSL for a target language in which the names in `reserved` cannot be identifiers.
 ///
 /// Every use of such a name (variables, parameters, fields, helper functions, resources) gets
@@ -205,36 +230,43 @@ pub(crate) fn parse_wgsl_for(src: &str, reserved: &[&str]) -> GpuResult<Module> 
     if !reserved.is_empty() {
         rename_reserved(&mut tokens, reserved);
     }
-    let mut p = Parser { tokens, pos: 0 };
-    let mut module = p.parse_module()?;
-    validate_module(&module)?;
-    maybe_clear_workgroup_memory(&mut module);
-    Ok(module)
+    let mut p = Parser {
+        tokens,
+        pos: 0,
+        nesting: 0,
+    };
+    p.parse_module()
+}
+
+/// The attributes whose arguments are names with a fixed meaning, not constant expressions.
+fn has_name_args(attr: &str) -> bool {
+    matches!(attr, "builtin" | "interpolate" | "diagnostic" | "invariant")
 }
 
 fn rename_reserved(tokens: &mut [Token], reserved: &[&str]) {
     let mut entry_points: Vec<String> = Vec::new();
     let mut is_entry = false;
-    let mut in_attribute: Vec<bool> = vec![false; tokens.len()];
+    let mut keep: Vec<bool> = vec![false; tokens.len()];
     let mut i = 0;
     while i < tokens.len() {
         match tokens[i].kind {
             TokenKind::At => {
+                let mut end = i + 2;
                 if let Some(Token {
                     kind: TokenKind::Ident(name),
                     ..
                 }) = tokens.get(i + 1)
                 {
                     is_entry |= matches!(name.as_str(), "vertex" | "fragment" | "compute");
-                }
-                // The attribute name and its arguments.
-                let mut end = i + 2;
-                if matches!(tokens.get(end).map(|t| &t.kind), Some(TokenKind::LParen)) {
-                    while end < tokens.len() && tokens[end].kind != TokenKind::RParen {
-                        end += 1;
+                    if has_name_args(name)
+                        && matches!(tokens.get(end).map(|t| &t.kind), Some(TokenKind::LParen))
+                    {
+                        while end < tokens.len() && tokens[end].kind != TokenKind::RParen {
+                            end += 1;
+                        }
                     }
                 }
-                for flag in in_attribute.iter_mut().take(end).skip(i) {
+                for flag in keep.iter_mut().take(end).skip(i) {
                     *flag = true;
                 }
                 i = end;
@@ -250,11 +282,19 @@ fn rename_reserved(tokens: &mut [Token], reserved: &[&str]) {
                     entry_points.push(name.clone());
                 }
             }
+            // Address spaces, and `sampler` as a type.
+            TokenKind::Ident(ref word) if i > 0 => {
+                let before = i.checked_sub(2).map(|n| &tokens[n].kind);
+                let is_space = tokens[i - 1].kind == TokenKind::Lt
+                    && matches!(before, Some(TokenKind::Ident(w)) if w == "var" || w == "ptr");
+                let is_type = tokens[i - 1].kind == TokenKind::Colon && word == "sampler";
+                keep[i] = is_space || is_type;
+            }
             _ => {}
         }
         i += 1;
     }
-    for (t, skip) in tokens.iter_mut().zip(in_attribute) {
+    for (t, skip) in tokens.iter_mut().zip(keep) {
         if let TokenKind::Ident(ref mut name) = t.kind {
             if !skip && reserved.contains(&name.as_str()) && !entry_points.contains(name) {
                 *name = format!("_wgsl_{name}");
@@ -266,7 +306,48 @@ fn rename_reserved(tokens: &mut [Token], reserved: &[&str]) {
 struct Parser {
     tokens: Vec<Token>,
     pos: usize,
+    nesting: u32,
 }
+
+/// An expression and the depth of its tree.
+struct Tree {
+    expr: Expr,
+    depth: u32,
+}
+
+impl Tree {
+    fn leaf(expr: Expr) -> Tree {
+        Tree { expr, depth: 1 }
+    }
+}
+
+/// The token's binary operator and how strongly it binds.
+fn binary_op(t: &TokenKind) -> Option<(&'static str, u32)> {
+    Some(match t {
+        TokenKind::PipePipe => ("||", 1),
+        TokenKind::AmpAmp => ("&&", 2),
+        TokenKind::Pipe => ("|", 3),
+        TokenKind::Caret => ("^", 4),
+        TokenKind::Amp => ("&", 5),
+        TokenKind::EqEq => ("==", 6),
+        TokenKind::BangEq => ("!=", 6),
+        TokenKind::Lt => ("<", 6),
+        TokenKind::Le => ("<=", 6),
+        TokenKind::Gt => (">", 6),
+        TokenKind::Ge => (">=", 6),
+        TokenKind::Shl => ("<<", 7),
+        TokenKind::Shr => (">>", 7),
+        TokenKind::Plus => ("+", 8),
+        TokenKind::Minus => ("-", 8),
+        TokenKind::Star => ("*", 9),
+        TokenKind::Slash => ("/", 9),
+        TokenKind::Percent => ("%", 9),
+        _ => return None,
+    })
+}
+
+/// The lowest binding strength in a template argument, where `>` ends the list.
+const TEMPLATE_ARG: u32 = 8;
 
 impl Parser {
     fn peek(&self) -> &TokenKind {
@@ -278,8 +359,8 @@ impl Parser {
         &self.tokens[idx].kind
     }
 
-    fn line(&self) -> usize {
-        self.tokens[self.pos].line
+    fn line(&self) -> u32 {
+        self.tokens[self.pos].line as u32
     }
 
     fn bump(&mut self) -> Token {
@@ -344,17 +425,32 @@ impl Parser {
         }
     }
 
-    fn parse_module(&mut self) -> GpuResult<Module> {
-        let mut aliases = Vec::new();
-        let mut structs = Vec::new();
-        let mut globals = Vec::new();
-        let mut consts = Vec::new();
-        let mut functions = Vec::new();
+    /// Runs `f` one level deeper. The nesting is limited, because the parser and everything
+    /// behind it recurse.
+    fn nested<T>(&mut self, f: impl FnOnce(&mut Parser) -> GpuResult<T>) -> GpuResult<T> {
+        if self.nesting >= MAX_NESTING {
+            return self.err("nested too deeply");
+        }
+        self.nesting += 1;
+        let r = f(&mut *self);
+        self.nesting -= 1;
+        r
+    }
 
+    fn parse_module(&mut self) -> GpuResult<Module> {
+        let mut m = Module {
+            aliases: Vec::new(),
+            structs: Vec::new(),
+            globals: Vec::new(),
+            consts: Vec::new(),
+            functions: Vec::new(),
+            asserts: Vec::new(),
+        };
         while *self.peek() != TokenKind::Eof {
             let attrs = self.parse_attrs()?;
-            if self.eat_kw("enable") || self.eat_kw("requires") {
-                // Skip WGSL extension directives like `enable subgroups;` or `enable f16;`
+            let line = self.line();
+            if self.eat_kw("enable") || self.eat_kw("requires") || self.eat_kw("diagnostic") {
+                // Directives like `enable subgroups;` or `diagnostic(off, derivative_uniformity);`
                 while *self.peek() != TokenKind::Semi && *self.peek() != TokenKind::Eof {
                     self.bump();
                 }
@@ -364,29 +460,28 @@ impl Parser {
                 self.expect(&TokenKind::Eq, "'='")?;
                 let ty = self.parse_type()?;
                 self.expect(&TokenKind::Semi, "';'")?;
-                aliases.push(AliasDecl { name, ty });
+                m.aliases.push(AliasDecl { name, ty });
             } else if self.eat_kw("struct") {
-                structs.push(self.parse_struct()?);
+                m.structs.push(self.parse_struct(line)?);
             } else if self.eat_kw("var") {
-                globals.push(self.parse_global_var(attrs)?);
+                m.globals.push(self.parse_global_var(line, attrs)?);
             } else if self.eat_kw("const") {
-                consts.push(self.parse_const_decl()?);
+                m.consts.push(self.parse_const_decl(line, false)?);
+            } else if self.eat_kw("override") {
+                m.consts.push(self.parse_const_decl(line, true)?);
+            } else if self.eat_kw("const_assert") {
+                let e = self.parse_expr()?;
+                self.expect(&TokenKind::Semi, "';'")?;
+                m.asserts.push((line, e));
             } else if self.eat_kw("fn") {
-                functions.push(self.parse_func(attrs)?);
+                m.functions.push(self.parse_func(line, attrs)?);
             } else if self.eat(&TokenKind::Semi) {
                 // stray semicolon allowed by WGSL
             } else {
                 return self.err(&format!("unexpected top-level token {:?}", self.peek()));
             }
         }
-
-        Ok(Module {
-            aliases,
-            structs,
-            globals,
-            consts,
-            functions,
-        })
+        Ok(m)
     }
 
     fn parse_attrs(&mut self) -> GpuResult<Vec<Attr>> {
@@ -394,21 +489,23 @@ impl Parser {
         while self.eat(&TokenKind::At) {
             let name = self.expect_ident()?;
             let mut args = Vec::new();
+            let mut exprs = Vec::new();
             if self.eat(&TokenKind::LParen) {
                 while *self.peek() != TokenKind::RParen && *self.peek() != TokenKind::Eof {
-                    match self.peek().clone() {
-                        TokenKind::Ident(s) | TokenKind::IntLit(s) | TokenKind::FloatLit(s) => {
-                            self.bump();
-                            args.push(s);
+                    if has_name_args(&name) {
+                        args.push(self.expect_ident()?);
+                        // `diagnostic(off, chromium.some_rule)`
+                        while self.eat(&TokenKind::Dot) {
+                            self.expect_ident()?;
                         }
-                        other => {
-                            return self.err(
-                                &format!(
-                                "unexpected token {:?} in attribute @{}",
-                                other, name
-                            ),
-                            );
+                    } else {
+                        let e = self.parse_expr()?;
+                        if let Expr::IntLit(ref s) = e {
+                            args.push(s.clone());
+                        } else {
+                            args.push(String::new());
                         }
+                        exprs.push(e);
                     }
                     if !self.eat(&TokenKind::Comma) {
                         break;
@@ -416,12 +513,12 @@ impl Parser {
                 }
                 self.expect(&TokenKind::RParen, "')'")?;
             }
-            attrs.push(Attr { name, args });
+            attrs.push(Attr { name, args, exprs });
         }
         Ok(attrs)
     }
 
-    fn parse_struct(&mut self) -> GpuResult<StructDecl> {
+    fn parse_struct(&mut self, line: u32) -> GpuResult<StructDecl> {
         let name = self.expect_ident()?;
         self.expect(&TokenKind::LBrace, "'{'")?;
         let mut fields = Vec::new();
@@ -430,7 +527,8 @@ impl Parser {
             let fname = self.expect_ident()?;
             self.expect(&TokenKind::Colon, "':'")?;
             let ty = self.parse_type()?;
-            let _ = self.eat(&TokenKind::Comma);
+            // Semicolons were the separators in early WGSL.
+            let _ = self.eat(&TokenKind::Comma) || self.eat(&TokenKind::Semi);
             fields.push(StructField {
                 attrs,
                 name: fname,
@@ -439,10 +537,10 @@ impl Parser {
         }
         self.expect(&TokenKind::RBrace, "'}'")?;
         let _ = self.eat(&TokenKind::Semi);
-        Ok(StructDecl { name, fields })
+        Ok(StructDecl { line, name, fields })
     }
 
-    fn parse_global_var(&mut self, attrs: Vec<Attr>) -> GpuResult<GlobalVar> {
+    fn parse_global_var(&mut self, line: u32, attrs: Vec<Attr>) -> GpuResult<GlobalVar> {
         let mut space = AddressSpace::None;
         if self.eat(&TokenKind::Lt) {
             let first = self.expect_ident()?;
@@ -452,61 +550,76 @@ impl Parser {
                 None
             };
             self.expect(&TokenKind::Gt, "'>'")?;
-            space = match first.as_str() {
-                "uniform" => AddressSpace::Uniform,
-                "storage" => match second.as_deref() {
-                    Some("read_write") => AddressSpace::StorageReadWrite,
-                    _ => AddressSpace::StorageRead,
-                },
-                "private" => AddressSpace::Private,
-                "workgroup" => AddressSpace::Workgroup,
-                _ => AddressSpace::None,
+            space = match (first.as_str(), second.as_deref()) {
+                ("uniform", None) => AddressSpace::Uniform,
+                ("storage", Some("read_write")) => AddressSpace::StorageReadWrite,
+                ("storage", None | Some("read")) => AddressSpace::StorageRead,
+                ("private", None) => AddressSpace::Private,
+                ("workgroup", None) => AddressSpace::Workgroup,
+                (_, Some(access)) => {
+                    return self.err(&format!("no variables in `<{}, {}>`", first, access));
+                }
+                _ => return self.err(&format!("unknown address space `{}`", first)),
             };
         }
         let name = self.expect_ident()?;
-        self.expect(&TokenKind::Colon, "':'")?;
-        let ty = self.parse_type()?;
+        let declared = if self.eat(&TokenKind::Colon) {
+            Some(self.parse_type()?)
+        } else {
+            None
+        };
+        let init = if self.eat(&TokenKind::Eq) {
+            Some(self.parse_expr()?)
+        } else {
+            None
+        };
+        if declared.is_none() && init.is_none() {
+            return self.err(&format!("variable `{}` needs a type", name));
+        }
         self.expect(&TokenKind::Semi, "';'")?;
         Ok(GlobalVar {
+            line,
             attrs,
             space,
             name,
-            ty,
+            ty: declared.clone().unwrap_or_else(|| TypeExpr {
+                name: String::new(),
+                generics: Vec::new(),
+            }),
+            declared,
+            init,
         })
     }
 
-    fn parse_const_decl(&mut self) -> GpuResult<ConstDecl> {
+    fn parse_const_decl(&mut self, line: u32, is_override: bool) -> GpuResult<ConstDecl> {
         let name = self.expect_ident()?;
         let ty = if self.eat(&TokenKind::Colon) {
             Some(self.parse_type()?)
         } else {
             None
         };
-        self.expect(&TokenKind::Eq, "'='")?;
-        let value = self.parse_expr()?;
+        let value = if is_override && *self.peek() == TokenKind::Semi {
+            None
+        } else {
+            self.expect(&TokenKind::Eq, "'='")?;
+            Some(self.parse_expr()?)
+        };
         self.expect(&TokenKind::Semi, "';'")?;
-        Ok(ConstDecl { name, ty, value })
+        Ok(ConstDecl {
+            line,
+            name,
+            ty,
+            value,
+        })
     }
 
-    fn parse_func(&mut self, attrs: Vec<Attr>) -> GpuResult<FuncDecl> {
+    fn parse_func(&mut self, line: u32, attrs: Vec<Attr>) -> GpuResult<FuncDecl> {
         let mut stage = ShaderStage::Helper;
-        let mut wg = [1u32, 1, 1];
         for a in attrs.iter() {
             match a.name.as_str() {
                 "vertex" => stage = ShaderStage::Vertex,
                 "fragment" => stage = ShaderStage::Fragment,
                 "compute" => stage = ShaderStage::Compute,
-                "workgroup_size" => {
-                    if let Some(s) = a.args.first() {
-                        wg[0] = parse_u32_lit(s).unwrap_or(1).max(1);
-                    }
-                    if let Some(s) = a.args.get(1) {
-                        wg[1] = parse_u32_lit(s).unwrap_or(1).max(1);
-                    }
-                    if let Some(s) = a.args.get(2) {
-                        wg[2] = parse_u32_lit(s).unwrap_or(1).max(1);
-                    }
-                }
                 _ => {}
             }
         }
@@ -536,17 +649,20 @@ impl Parser {
             ret_attrs = self.parse_attrs()?;
             ret_ty = Some(self.parse_type()?);
         }
+        self.parse_attrs()?;
 
         let body = self.parse_block()?;
         Ok(FuncDecl {
+            line,
             attrs,
             stage,
-            workgroup_size: wg,
+            workgroup_size: [1, 1, 1],
             name,
             params,
             ret_attrs,
             ret_ty,
             body,
+            locals: HashMap::new(),
         })
     }
 
@@ -570,22 +686,30 @@ impl Parser {
     }
 
     fn parse_type(&mut self) -> GpuResult<TypeExpr> {
+        self.nested(|p| p.parse_type_inner())
+    }
+
+    fn parse_type_inner(&mut self) -> GpuResult<TypeExpr> {
         let name = self.expect_ident()?;
         let mut generics = Vec::new();
         if self.eat(&TokenKind::Lt) {
-            while *self.peek() != TokenKind::Gt
-                && *self.peek() != TokenKind::Shr
-                && *self.peek() != TokenKind::Eof
-            {
-                match self.peek().clone() {
-                    TokenKind::IntLit(s) => {
-                        self.bump();
-                        let v = parse_u32_lit(&s).unwrap_or(0);
-                        generics.push(TypeArg::Int(v));
-                    }
-                    _ => {
-                        generics.push(TypeArg::Type(self.parse_type()?));
-                    }
+            while !matches!(self.peek(), TokenKind::Gt | TokenKind::Shr | TokenKind::Eof) {
+                let is_type = matches!(self.peek(), TokenKind::Ident(_))
+                    && matches!(
+                        self.peek_at(1),
+                        TokenKind::Lt | TokenKind::Comma | TokenKind::Gt | TokenKind::Shr
+                    );
+                if is_type {
+                    generics.push(TypeArg::Type(self.parse_type()?));
+                } else {
+                    let e = self.parse_binary(TEMPLATE_ARG)?.expr;
+                    generics.push(match e {
+                        Expr::IntLit(ref s) => match parse_u32_lit(s) {
+                            Some(v) => TypeArg::Int(v),
+                            None => return self.err(&format!("the number {} is too large", s)),
+                        },
+                        e => TypeArg::Expr(Box::new(e)),
+                    });
                 }
                 if !self.eat(&TokenKind::Comma) {
                     break;
@@ -598,26 +722,60 @@ impl Parser {
     }
 
     fn parse_block(&mut self) -> GpuResult<Vec<Stmt>> {
+        self.nested(|p| {
+            let (stmts, continuing) = p.parse_body()?;
+            if continuing.is_some() {
+                return p.err("`continuing` is only allowed in a `loop`");
+            }
+            Ok(stmts)
+        })
+    }
+
+    /// The statements in braces and those of the `continuing` block at their end.
+    fn parse_body(&mut self) -> GpuResult<(Vec<Stmt>, Option<Vec<Stmt>>)> {
         self.expect(&TokenKind::LBrace, "'{'")?;
         let mut stmts = Vec::new();
+        let mut continuing = None;
+        let mut line = 0;
         while *self.peek() != TokenKind::RBrace && *self.peek() != TokenKind::Eof {
-            stmts.push(self.parse_stmt()?);
+            if continuing.is_some() {
+                return self.err("`continuing` must be the last statement of a loop");
+            }
+            self.parse_attrs()?;
+            if self.eat(&TokenKind::Semi) {
+                continue;
+            }
+            if self.line() != line {
+                line = self.line();
+                stmts.push(Stmt::Line(line));
+            }
+            if self.eat_kw("continuing") {
+                continuing = Some(self.parse_block()?);
+            } else {
+                stmts.push(self.parse_stmt()?);
+            }
         }
         self.expect(&TokenKind::RBrace, "'}'")?;
-        Ok(stmts)
+        Ok((stmts, continuing))
     }
 
     fn parse_stmt(&mut self) -> GpuResult<Stmt> {
-        if self.eat_kw("let") || self.eat_kw("const") {
-            let s = self.parse_var_stmt(true)?;
-            self.expect(&TokenKind::Semi, "';'")?;
-            return Ok(s);
+        if *self.peek() == TokenKind::LBrace {
+            return Ok(Stmt::Block(self.parse_block()?));
         }
-        if self.eat_kw("var") {
-            let s = self.parse_var_stmt(false)?;
-            self.expect(&TokenKind::Semi, "';'")?;
-            return Ok(s);
+        if self.eat_kw("if") {
+            return self.parse_if_stmt();
         }
+        if self.eat_kw("switch") {
+            return self.nested(|p| p.parse_switch_stmt());
+        }
+        if self.eat_kw("for") {
+            return self.nested(|p| p.parse_for_stmt());
+        }
+        self.parse_other_stmt()
+    }
+
+    fn parse_other_stmt(&mut self) -> GpuResult<Stmt> {
         if self.eat_kw("return") {
             if self.eat(&TokenKind::Semi) {
                 return Ok(Stmt::Return(None));
@@ -626,40 +784,72 @@ impl Parser {
             self.expect(&TokenKind::Semi, "';'")?;
             return Ok(Stmt::Return(Some(e)));
         }
-        if self.eat_kw("if") {
-            return self.parse_if_stmt();
-        }
-        if self.eat_kw("switch") {
-            return self.parse_switch_stmt();
-        }
         if self.eat_kw("loop") {
-            let body = self.parse_block()?;
-            return Ok(Stmt::Loop { body });
+            self.parse_attrs()?;
+            let (body, continuing) = self.nested(|p| p.parse_body())?;
+            return Ok(Stmt::Loop {
+                body,
+                continuing: continuing.unwrap_or_default(),
+            });
         }
         if self.eat_kw("while") {
             let cond = self.parse_expr()?;
-            let body = self.parse_block()?;
+            let body = self.nested(|p| p.parse_block())?;
             return Ok(Stmt::While { cond, body });
         }
-        if self.eat_kw("for") {
-            return self.parse_for_stmt();
-        }
-        if self.eat_kw("break") {
-            self.expect(&TokenKind::Semi, "';'")?;
-            return Ok(Stmt::Break);
-        }
-        if self.eat_kw("continue") {
-            self.expect(&TokenKind::Semi, "';'")?;
-            return Ok(Stmt::Continue);
-        }
-        if self.eat_kw("discard") {
-            self.expect(&TokenKind::Semi, "';'")?;
-            return Ok(Stmt::Discard);
-        }
-
-        let s = self.parse_assign_or_expr_stmt()?;
+        let s = if self.eat_kw("break") {
+            if self.eat_kw("if") {
+                Stmt::BreakIf(self.parse_expr()?)
+            } else {
+                Stmt::Break
+            }
+        } else if self.eat_kw("continue") {
+            Stmt::Continue
+        } else if self.eat_kw("discard") {
+            Stmt::Discard
+        } else if self.eat_kw("const_assert") {
+            Stmt::ConstAssert(self.parse_expr()?)
+        } else {
+            self.parse_simple_stmt()?
+        };
         self.expect(&TokenKind::Semi, "';'")?;
         Ok(s)
+    }
+
+    /// A declaration, an assignment or a call, without the semicolon.
+    fn parse_simple_stmt(&mut self) -> GpuResult<Stmt> {
+        if self.eat_kw("let") {
+            return self.parse_var_stmt(true);
+        }
+        if self.eat_kw("var") {
+            if self.eat(&TokenKind::Lt) {
+                if !self.eat_kw("function") {
+                    return self.err("a variable in a function is in the address space `function`");
+                }
+                self.expect(&TokenKind::Gt, "'>'")?;
+            }
+            return self.parse_var_stmt(false);
+        }
+        if self.eat_kw("const") {
+            let d = self.parse_const_parts()?;
+            return Ok(Stmt::Const {
+                name: d.0,
+                ty: d.1,
+                value: d.2,
+            });
+        }
+        self.parse_assign_or_expr_stmt()
+    }
+
+    fn parse_const_parts(&mut self) -> GpuResult<(String, Option<TypeExpr>, Expr)> {
+        let name = self.expect_ident()?;
+        let ty = if self.eat(&TokenKind::Colon) {
+            Some(self.parse_type()?)
+        } else {
+            None
+        };
+        self.expect(&TokenKind::Eq, "'='")?;
+        Ok((name, ty, self.parse_expr()?))
     }
 
     fn parse_var_stmt(&mut self, is_let: bool) -> GpuResult<Stmt> {
@@ -685,15 +875,7 @@ impl Parser {
     fn parse_if_stmt(&mut self) -> GpuResult<Stmt> {
         let cond = self.parse_expr()?;
         let then_body = self.parse_block()?;
-        let else_body = if self.eat_kw("else") {
-            if self.eat_kw("if") {
-                Some(vec![self.parse_if_stmt()?])
-            } else {
-                Some(self.parse_block()?)
-            }
-        } else {
-            None
-        };
+        let else_body = self.parse_else()?;
         Ok(Stmt::If {
             cond,
             then_body,
@@ -701,8 +883,21 @@ impl Parser {
         })
     }
 
+    fn parse_else(&mut self) -> GpuResult<Option<Vec<Stmt>>> {
+        if !self.eat_kw("else") {
+            return Ok(None);
+        }
+        let line = self.line();
+        if !self.eat_kw("if") {
+            return Ok(Some(self.parse_block()?));
+        }
+        let inner = self.nested(|p| p.parse_if_stmt())?;
+        Ok(Some(vec![Stmt::Line(line), inner]))
+    }
+
     fn parse_switch_stmt(&mut self) -> GpuResult<Stmt> {
         let selector = self.parse_expr()?;
+        self.parse_attrs()?;
         self.expect(&TokenKind::LBrace, "'{'")?;
         let mut cases = Vec::new();
         while *self.peek() != TokenKind::RBrace && *self.peek() != TokenKind::Eof {
@@ -734,6 +929,7 @@ impl Parser {
                 ),
                 );
             }
+            self.parse_attrs()?;
             let body = self.parse_block()?;
             cases.push(SwitchCase {
                 selectors,
@@ -749,12 +945,8 @@ impl Parser {
         self.expect(&TokenKind::LParen, "'('")?;
         let init = if *self.peek() == TokenKind::Semi {
             None
-        } else if self.eat_kw("var") {
-            Some(Box::new(self.parse_var_stmt(false)?))
-        } else if self.eat_kw("let") {
-            Some(Box::new(self.parse_var_stmt(true)?))
         } else {
-            Some(Box::new(self.parse_assign_or_expr_stmt()?))
+            Some(Box::new(self.parse_simple_stmt()?))
         };
         self.expect(&TokenKind::Semi, "';'")?;
         let cond = if *self.peek() == TokenKind::Semi {
@@ -779,326 +971,301 @@ impl Parser {
     }
 
     fn parse_assign_or_expr_stmt(&mut self) -> GpuResult<Stmt> {
-        let lhs = self.parse_expr()?;
-        let assign_op = match self.peek() {
-            TokenKind::Eq => Some("="),
-            TokenKind::PlusEq => Some("+="),
-            TokenKind::MinusEq => Some("-="),
-            TokenKind::StarEq => Some("*="),
-            TokenKind::SlashEq => Some("/="),
-            _ => None,
+        // `_ = f(x);` calls `f` and drops the value.
+        if self.is_kw("_") && *self.peek_at(1) == TokenKind::Eq {
+            self.bump();
+            self.bump();
+            return Ok(Stmt::Expr(self.parse_expr()?));
+        }
+        let target = self.parse_expr_above(EXPR_STMT)?;
+        let op = match self.peek() {
+            TokenKind::Eq => "=",
+            TokenKind::PlusEq => "+=",
+            TokenKind::MinusEq => "-=",
+            TokenKind::StarEq => "*=",
+            TokenKind::SlashEq => "/=",
+            TokenKind::PercentEq => "%=",
+            TokenKind::AmpEq => "&=",
+            TokenKind::PipeEq => "|=",
+            TokenKind::CaretEq => "^=",
+            TokenKind::ShlEq => "<<=",
+            TokenKind::ShrEq => ">>=",
+            TokenKind::PlusPlus | TokenKind::MinusMinus => {
+                let op = if self.eat(&TokenKind::PlusPlus) {
+                    "+="
+                } else {
+                    self.bump();
+                    "-="
+                };
+                return Ok(Stmt::Assign {
+                    target,
+                    op: op.to_string(),
+                    value: Expr::IntLit("1".to_string()),
+                });
+            }
+            _ if matches!(target, Expr::Call { .. }) => return Ok(Stmt::Expr(target)),
+            other => {
+                return self.err(&format!("expected an assignment or a call, found {:?}", other));
+            }
         };
-        if let Some(op) = assign_op {
-            self.bump();
-            let rhs = self.parse_expr()?;
-            Ok(Stmt::Assign {
-                target: lhs,
-                op: op.to_string(),
-                value: rhs,
-            })
-        } else {
-            Ok(Stmt::Expr(lhs))
-        }
+        self.bump();
+        let value = self.parse_expr()?;
+        Ok(Stmt::Assign {
+            target,
+            op: op.to_string(),
+            value,
+        })
     }
 
-    // Expressions with standard operator precedence
     fn parse_expr(&mut self) -> GpuResult<Expr> {
-        self.parse_or()
+        self.parse_expr_above(0)
     }
 
-    fn parse_or(&mut self) -> GpuResult<Expr> {
-        let mut lhs = self.parse_and()?;
-        while self.eat(&TokenKind::PipePipe) {
-            let rhs = self.parse_and()?;
-            lhs = Expr::Binary {
-                op: "||".to_string(),
-                lhs: Box::new(lhs),
-                rhs: Box::new(rhs),
-            };
+    fn parse_expr_above(&mut self, min: u32) -> GpuResult<Expr> {
+        Ok(self.nested(|p| p.parse_binary(min))?.expr)
+    }
+
+    /// Joins two trees, unless the result is too deep.
+    fn join(&self, depth: u32, expr: Expr) -> GpuResult<Tree> {
+        let depth = depth + 2;
+        if depth > MAX_EXPR_DEPTH {
+            return self.err("the expression is too long; split it with `let`");
         }
-        Ok(lhs)
+        Ok(Tree { expr, depth })
     }
 
-    fn parse_and(&mut self) -> GpuResult<Expr> {
-        let mut lhs = self.parse_bit_or()?;
-        while self.eat(&TokenKind::AmpAmp) {
-            let rhs = self.parse_bit_or()?;
-            lhs = Expr::Binary {
-                op: "&&".to_string(),
-                lhs: Box::new(lhs),
-                rhs: Box::new(rhs),
-            };
-        }
-        Ok(lhs)
+    /// An expression of the binary operators that bind at least as strongly as `min`.
+    ///
+    /// The functions on the path from one bracket to the next are small, for the stack.
+    fn parse_binary(&mut self, min: u32) -> GpuResult<Tree> {
+        let lhs = self.parse_unary()?;
+        self.parse_operators(lhs, min)
     }
 
-    fn parse_bit_or(&mut self) -> GpuResult<Expr> {
-        let mut lhs = self.parse_bit_xor()?;
-        while self.eat(&TokenKind::Pipe) {
-            let rhs = self.parse_bit_xor()?;
-            lhs = Expr::Binary {
-                op: "|".to_string(),
-                lhs: Box::new(lhs),
-                rhs: Box::new(rhs),
-            };
-        }
-        Ok(lhs)
-    }
-
-    fn parse_bit_xor(&mut self) -> GpuResult<Expr> {
-        let mut lhs = self.parse_bit_and()?;
-        while self.eat(&TokenKind::Caret) {
-            let rhs = self.parse_bit_and()?;
-            lhs = Expr::Binary {
-                op: "^".to_string(),
-                lhs: Box::new(lhs),
-                rhs: Box::new(rhs),
-            };
-        }
-        Ok(lhs)
-    }
-
-    fn parse_bit_and(&mut self) -> GpuResult<Expr> {
-        let mut lhs = self.parse_cmp()?;
-        while self.eat(&TokenKind::Amp) {
-            let rhs = self.parse_cmp()?;
-            lhs = Expr::Binary {
-                op: "&".to_string(),
-                lhs: Box::new(lhs),
-                rhs: Box::new(rhs),
-            };
-        }
-        Ok(lhs)
-    }
-
-    fn parse_cmp(&mut self) -> GpuResult<Expr> {
-        let mut lhs = self.parse_shift()?;
-        loop {
-            let op = match self.peek() {
-                TokenKind::EqEq => "==",
-                TokenKind::BangEq => "!=",
-                TokenKind::Lt => "<",
-                TokenKind::Le => "<=",
-                TokenKind::Gt => ">",
-                TokenKind::Ge => ">=",
-                _ => break,
-            };
+    fn parse_operators(&mut self, mut lhs: Tree, min: u32) -> GpuResult<Tree> {
+        while let Some((op, strength)) = binary_op(self.peek()) {
+            if strength < min {
+                break;
+            }
             self.bump();
-            let rhs = self.parse_shift()?;
-            lhs = Expr::Binary {
-                op: op.to_string(),
-                lhs: Box::new(lhs),
-                rhs: Box::new(rhs),
-            };
+            let rhs = self.nested(|p| p.parse_binary(strength + 1))?;
+            lhs = self.join(
+                // A long sum is a long left side, which costs less.
+                (lhs.depth.saturating_sub(1)).max(rhs.depth),
+                Expr::Binary {
+                    op: op.to_string(),
+                    lhs: Box::new(lhs.expr),
+                    rhs: Box::new(rhs.expr),
+                },
+            )?;
         }
         Ok(lhs)
     }
 
-    fn parse_shift(&mut self) -> GpuResult<Expr> {
-        let mut lhs = self.parse_add()?;
-        loop {
-            let op = match self.peek() {
-                TokenKind::Shl => "<<",
-                TokenKind::Shr => ">>",
-                _ => break,
-            };
-            self.bump();
-            let rhs = self.parse_add()?;
-            lhs = Expr::Binary {
-                op: op.to_string(),
-                lhs: Box::new(lhs),
-                rhs: Box::new(rhs),
-            };
-        }
-        Ok(lhs)
-    }
-
-    fn parse_add(&mut self) -> GpuResult<Expr> {
-        let mut lhs = self.parse_mul()?;
-        loop {
-            let op = match self.peek() {
-                TokenKind::Plus => "+",
-                TokenKind::Minus => "-",
-                _ => break,
-            };
-            self.bump();
-            let rhs = self.parse_mul()?;
-            lhs = Expr::Binary {
-                op: op.to_string(),
-                lhs: Box::new(lhs),
-                rhs: Box::new(rhs),
-            };
-        }
-        Ok(lhs)
-    }
-
-    fn parse_mul(&mut self) -> GpuResult<Expr> {
-        let mut lhs = self.parse_unary()?;
-        loop {
-            let op = match self.peek() {
-                TokenKind::Star => "*",
-                TokenKind::Slash => "/",
-                TokenKind::Percent => "%",
-                _ => break,
-            };
-            self.bump();
-            let rhs = self.parse_unary()?;
-            lhs = Expr::Binary {
-                op: op.to_string(),
-                lhs: Box::new(lhs),
-                rhs: Box::new(rhs),
-            };
-        }
-        Ok(lhs)
-    }
-
-    fn parse_unary(&mut self) -> GpuResult<Expr> {
+    fn parse_unary(&mut self) -> GpuResult<Tree> {
         match self.peek() {
-            TokenKind::Minus => {
-                self.bump();
-                Ok(Expr::Unary {
-                    op: "-".to_string(),
-                    expr: Box::new(self.parse_unary()?),
-                })
-            }
-            TokenKind::Bang => {
-                self.bump();
-                Ok(Expr::Unary {
-                    op: "!".to_string(),
-                    expr: Box::new(self.parse_unary()?),
-                })
-            }
-            TokenKind::Tilde => {
-                self.bump();
-                Ok(Expr::Unary {
-                    op: "~".to_string(),
-                    expr: Box::new(self.parse_unary()?),
-                })
-            }
-            TokenKind::Amp => {
-                self.bump();
-                Ok(Expr::Unary {
-                    op: "&".to_string(),
-                    expr: Box::new(self.parse_unary()?),
-                })
-            }
+            TokenKind::Minus
+            | TokenKind::Bang
+            | TokenKind::Tilde
+            | TokenKind::Amp
+            | TokenKind::Star
+            | TokenKind::MinusMinus => self.parse_prefix_op(),
             _ => self.parse_postfix(),
         }
     }
 
-    fn parse_postfix(&mut self) -> GpuResult<Expr> {
-        let mut expr = self.parse_primary()?;
+    fn parse_prefix_op(&mut self) -> GpuResult<Tree> {
+        let op = match self.peek() {
+            TokenKind::Minus => "-",
+            TokenKind::Bang => "!",
+            TokenKind::Tilde => "~",
+            TokenKind::Amp => "&",
+            TokenKind::Star => "*",
+            // `- -x` without the space; `--` is no operator in an expression.
+            TokenKind::MinusMinus => {
+                self.bump();
+                let t = self.nested(|p| p.nested(|p| p.parse_unary()))?;
+                let once = self.join(t.depth, negate(t.expr))?;
+                return self.join(once.depth, negate(once.expr));
+            }
+            _ => return self.parse_postfix(),
+        };
+        self.bump();
+        let t = self.nested(|p| p.parse_unary())?;
+        self.join(
+            t.depth,
+            Expr::Unary {
+                op: op.to_string(),
+                expr: Box::new(t.expr),
+            },
+        )
+    }
+
+    fn parse_postfix(&mut self) -> GpuResult<Tree> {
+        let t = self.parse_primary()?;
+        self.parse_suffixes(t)
+    }
+
+    fn parse_suffixes(&mut self, mut t: Tree) -> GpuResult<Tree> {
         loop {
             if self.eat(&TokenKind::Dot) {
                 let field = self.expect_ident()?;
-                expr = Expr::Field {
-                    base: Box::new(expr),
-                    field,
-                };
+                t = self.join(
+                    t.depth,
+                    Expr::Field {
+                        base: Box::new(t.expr),
+                        field,
+                    },
+                )?;
             } else if self.eat(&TokenKind::LBracket) {
-                let index = self.parse_expr()?;
+                let index = self.nested(|p| p.parse_binary(0))?;
                 self.expect(&TokenKind::RBracket, "']'")?;
-                expr = Expr::Index {
-                    base: Box::new(expr),
-                    index: Box::new(index),
-                };
+                t = self.join(
+                    t.depth.max(index.depth),
+                    Expr::Index {
+                        base: Box::new(t.expr),
+                        index: Box::new(index.expr),
+                    },
+                )?;
             } else {
                 break;
             }
         }
-        Ok(expr)
+        Ok(t)
     }
 
+    /// Whether the identifier here starts a call with a template list, `vec2<f32>(...)`, and not
+    /// a comparison. This follows the template list discovery of the WGSL specification.
     fn looks_like_generic_call(&self) -> bool {
-        // Check if current ident is followed by `< ... >(`
         if *self.peek_at(1) != TokenKind::Lt {
             return false;
         }
-        let mut depth = 0i32;
-        let mut k = 1usize;
-        while self.pos + k < self.tokens.len() {
+        // The nesting of brackets at each `<` that is still open; the first one is ours.
+        let mut open = vec![0u32];
+        let mut brackets = 0u32;
+        for k in 2..self.tokens.len() - self.pos {
             match self.peek_at(k) {
-                TokenKind::Lt => depth += 1,
-                TokenKind::Gt => {
-                    depth -= 1;
-                    if depth == 0 {
+                TokenKind::Lt if matches!(self.peek_at(k - 1), TokenKind::Ident(_)) => {
+                    open.push(brackets);
+                }
+                TokenKind::Gt | TokenKind::Shr => {
+                    let closes = if *self.peek_at(k) == TokenKind::Shr {
+                        2
+                    } else {
+                        1
+                    };
+                    for _ in 0..closes {
+                        if open.last() == Some(&brackets) {
+                            open.pop();
+                        }
+                    }
+                    if open.is_empty() {
                         return *self.peek_at(k + 1) == TokenKind::LParen;
                     }
                 }
-                TokenKind::Shr => {
-                    depth -= 2;
-                    if depth <= 0 {
-                        return *self.peek_at(k + 1) == TokenKind::LParen;
+                TokenKind::LParen | TokenKind::LBracket => brackets += 1,
+                TokenKind::RParen | TokenKind::RBracket => {
+                    while open.last().is_some_and(|b| *b >= brackets) {
+                        open.pop();
                     }
+                    if open.is_empty() || brackets == 0 {
+                        return false;
+                    }
+                    brackets -= 1;
                 }
-                TokenKind::Semi | TokenKind::LBrace | TokenKind::RBrace | TokenKind::Eof => {
-                    return false;
-                }
+                TokenKind::Semi
+                | TokenKind::LBrace
+                | TokenKind::RBrace
+                | TokenKind::Colon
+                | TokenKind::Eq
+                | TokenKind::AmpAmp
+                | TokenKind::PipePipe
+                | TokenKind::Eof => return false,
                 _ => {}
             }
-            k += 1;
         }
         false
     }
 
-    fn parse_primary(&mut self) -> GpuResult<Expr> {
-        match self.peek().clone() {
-            TokenKind::IntLit(s) => {
-                self.bump();
-                Ok(Expr::IntLit(s))
-            }
-            TokenKind::FloatLit(s) => {
-                self.bump();
-                Ok(Expr::FloatLit(s))
-            }
-            TokenKind::Ident(s) => {
-                if s == "true" {
-                    self.bump();
-                    return Ok(Expr::BoolLit(true));
-                }
-                if s == "false" {
-                    self.bump();
-                    return Ok(Expr::BoolLit(false));
-                }
-                if self.looks_like_generic_call() {
-                    let ty = self.parse_type()?;
-                    let args = self.parse_call_args()?;
-                    return Ok(Expr::Call { callee: ty, args });
-                }
-                self.bump();
-                if *self.peek() == TokenKind::LParen {
-                    let args = self.parse_call_args()?;
-                    return Ok(Expr::Call {
-                        callee: TypeExpr {
-                            name: s,
-                            generics: Vec::new(),
-                        },
-                        args,
-                    });
-                }
-                Ok(Expr::Ident(s))
-            }
-            TokenKind::LParen => {
-                self.bump();
-                let e = self.parse_expr()?;
-                self.expect(&TokenKind::RParen, "')'")?;
-                Ok(e)
-            }
-            other => self.err(&format!("expected expression, found {:?}", other)),
+    fn parse_primary(&mut self) -> GpuResult<Tree> {
+        if self.eat(&TokenKind::LParen) {
+            let e = self.nested(|p| p.parse_binary(0))?;
+            return self.closed(e);
         }
+        if let Some(callee) = self.parse_callee()? {
+            return self.parse_call(callee);
+        }
+        self.parse_leaf()
     }
 
-    fn parse_call_args(&mut self) -> GpuResult<Vec<Expr>> {
-        self.expect(&TokenKind::LParen, "'('")?;
+    fn closed(&mut self, e: Tree) -> GpuResult<Tree> {
+        self.expect(&TokenKind::RParen, "')'")?;
+        Ok(e)
+    }
+
+    /// The name of a call, if there is one here.
+    fn parse_callee(&mut self) -> GpuResult<Option<TypeExpr>> {
+        let TokenKind::Ident(name) = self.peek().clone() else {
+            return Ok(None);
+        };
+        if name == "true" || name == "false" {
+            return Ok(None);
+        }
+        if self.looks_like_generic_call() {
+            return Ok(Some(self.parse_type()?));
+        }
+        if *self.peek_at(1) != TokenKind::LParen {
+            return Ok(None);
+        }
+        self.bump();
+        Ok(Some(TypeExpr {
+            name,
+            generics: Vec::new(),
+        }))
+    }
+
+    fn parse_leaf(&mut self) -> GpuResult<Tree> {
+        let e = match self.peek().clone() {
+            TokenKind::IntLit(s) => Expr::IntLit(s),
+            TokenKind::FloatLit(s) => Expr::FloatLit(s),
+            TokenKind::Ident(s) if s == "true" || s == "false" => Expr::BoolLit(s == "true"),
+            TokenKind::Ident(s) => Expr::Ident(s),
+            other => return self.err(&format!("expected expression, found {:?}", other)),
+        };
+        self.bump();
+        Ok(Tree::leaf(e))
+    }
+
+    fn parse_call(&mut self, callee: TypeExpr) -> GpuResult<Tree> {
         let mut args = Vec::new();
+        let depth = self.parse_args(&mut args)?;
+        self.join(depth, Expr::Call { callee, args })
+    }
+
+    /// Returns the depth of the deepest argument.
+    fn parse_args(&mut self, args: &mut Vec<Expr>) -> GpuResult<u32> {
+        self.expect(&TokenKind::LParen, "'('")?;
+        let mut depth = 0;
         while *self.peek() != TokenKind::RParen && *self.peek() != TokenKind::Eof {
-            args.push(self.parse_expr()?);
+            let arg = self.nested(|p| p.parse_binary(0))?;
+            depth = depth.max(arg.depth);
+            args.push(arg.expr);
             if !self.eat(&TokenKind::Comma) {
                 break;
             }
         }
         self.expect(&TokenKind::RParen, "')'")?;
-        Ok(args)
+        Ok(depth)
+    }
+}
+
+/// Above every binary operator: the left side of an assignment has none.
+const EXPR_STMT: u32 = 10;
+
+fn negate(e: Expr) -> Expr {
+    Expr::Unary {
+        op: "-".to_string(),
+        expr: Box::new(e),
     }
 }
 

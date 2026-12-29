@@ -97,6 +97,7 @@ fn invocation_index(f: &mut FuncDecl, module: &Module) -> Expr {
         attrs: vec![Attr {
             name: "builtin".to_string(),
             args: vec![INDEX_BUILTIN.to_string()],
+            exprs: Vec::new(),
         }],
         name: name.clone(),
         ty: named("u32"),
@@ -369,8 +370,20 @@ pub(crate) fn collect_stmt_refs(
                     );
                 }
             }
-            Stmt::Loop { body } => {
+            Stmt::Loop { body, continuing } => {
+                for part in [body, continuing] {
+                    collect_stmt_refs(part, globals, helpers, bound, used_globals, called_helpers);
+                }
+            }
+            Stmt::Block(body) => {
                 collect_stmt_refs(body, globals, helpers, bound, used_globals, called_helpers);
+            }
+            Stmt::Const { name, value, .. } => {
+                collect_expr_refs(value, globals, helpers, bound, used_globals, called_helpers);
+                bound.push(name.clone());
+            }
+            Stmt::BreakIf(e) => {
+                collect_expr_refs(e, globals, helpers, bound, used_globals, called_helpers);
             }
             Stmt::While { cond, body } => {
                 collect_expr_refs(cond, globals, helpers, bound, used_globals, called_helpers);
@@ -397,7 +410,12 @@ pub(crate) fn collect_stmt_refs(
                 collect_stmt_refs(body, globals, helpers, bound, used_globals, called_helpers);
                 bound.truncate(for_saved);
             }
-            Stmt::Return(None) | Stmt::Break | Stmt::Continue | Stmt::Discard => {}
+            Stmt::Return(None)
+            | Stmt::Break
+            | Stmt::Continue
+            | Stmt::Discard
+            | Stmt::Line(_)
+            | Stmt::ConstAssert(_) => {}
         }
     }
     bound.truncate(saved_len);

@@ -1,0 +1,440 @@
+//! Values of constant expressions, which the lowering computes: numbers without a type
+//! (`2 * PI`), array sizes, workgroup sizes and `case` selectors.
+
+use crate::shader::{
+    parser::{Expr, TypeArg, TypeExpr},
+    types::{element, is_bool, is_float, mat_size, scalar_of, vec_size},
+};
+
+#[derive(Clone, Debug, PartialEq)]
+pub(crate) enum Val {
+    Int(i64),
+    Float(f64),
+    Bool(bool),
+    /// The components of a vector, the columns of a matrix or the elements of an array.
+    List(Vec<Val>),
+}
+
+impl Val {
+    pub(crate) fn as_int(&self) -> Option<i64> {
+        match self {
+            Val::Int(v) => Some(*v),
+            _ => None,
+        }
+    }
+
+    fn as_f64(&self) -> Option<f64> {
+        match self {
+            Val::Int(v) => Some(*v as f64),
+            Val::Float(v) => Some(*v),
+            _ => None,
+        }
+    }
+}
+
+/// The value as the scalar type `to` holds it after an explicit conversion `to(value)`.
+pub(crate) fn convert(v: &Val, to: &str) -> Option<Val> {
+    if let Val::List(items) = v {
+        let items: Option<Vec<Val>> = items.iter().map(|i| convert(i, to)).collect();
+        return items.map(Val::List);
+    }
+    Some(match to {
+        "bool" => Val::Bool(match v {
+            Val::Bool(b) => *b,
+            Val::Int(i) => *i != 0,
+            Val::Float(f) => *f != 0.0,
+            Val::List(_) => return None,
+        }),
+        "f32" | "f16" | "_float" => {
+            let f = match v {
+                Val::Bool(b) => *b as u32 as f64,
+                other => other.as_f64()?,
+            };
+            Val::Float(if to == "f32" { f as f32 as f64 } else { f })
+        }
+        "i32" | "u32" | "_int" => {
+            let (low, high) = match to {
+                "i32" => (i32::MIN as i64, i32::MAX as i64),
+                "u32" => (0, u32::MAX as i64),
+                _ => (i64::MIN, i64::MAX),
+            };
+            match v {
+                Val::Bool(b) => Val::Int(*b as i64),
+                Val::Float(f) => Val::Int((*f as i64).clamp(low, high)),
+                Val::Int(i) => wrap(*i, to),
+                Val::List(_) => return None,
+            }
+        }
+        _ => return None,
+    })
+}
+
+fn wrap(v: i64, ty: &str) -> Val {
+    Val::Int(match ty {
+        "i32" => v as i32 as i64,
+        "u32" => v as u32 as i64,
+        _ => v,
+    })
+}
+
+/// `a op b` for operands with the scalar type `ty`; `None` if it cannot be computed here.
+pub(crate) fn binary(op: &str, a: &Val, b: &Val, ty: &str) -> Option<Val> {
+    match (a, b) {
+        (Val::List(x), Val::List(y)) => {
+            if x.len() != y.len() {
+                return None;
+            }
+            let r: Option<Vec<Val>> = x
+                .iter()
+                .zip(y.iter())
+                .map(|(x, y)| binary(op, x, y, ty))
+                .collect();
+            return r.map(Val::List);
+        }
+        (Val::List(x), y) => {
+            let r: Option<Vec<Val>> = x.iter().map(|x| binary(op, x, y, ty)).collect();
+            return r.map(Val::List);
+        }
+        (x, Val::List(y)) => {
+            let r: Option<Vec<Val>> = y.iter().map(|y| binary(op, x, y, ty)).collect();
+            return r.map(Val::List);
+        }
+        _ => {}
+    }
+    if let (Val::Bool(x), Val::Bool(y)) = (a, b) {
+        return Some(Val::Bool(match op {
+            "&&" | "&" => *x && *y,
+            "||" | "|" => *x || *y,
+            "==" => x == y,
+            "!=" => x != y,
+            _ => return None,
+        }));
+    }
+    if let (Val::Int(x), Val::Int(y)) = (a, b) {
+        let (x, y) = (*x, *y);
+        let v = match op {
+            "==" => return Some(Val::Bool(x == y)),
+            "!=" => return Some(Val::Bool(x != y)),
+            "<" => return Some(Val::Bool(x < y)),
+            "<=" => return Some(Val::Bool(x <= y)),
+            ">" => return Some(Val::Bool(x > y)),
+            ">=" => return Some(Val::Bool(x >= y)),
+            "+" => x.checked_add(y)?,
+            "-" => x.checked_sub(y)?,
+            "*" => x.checked_mul(y)?,
+            "/" => x.checked_div(y)?,
+            "%" => x.checked_rem(y)?,
+            "&" => x & y,
+            "|" => x | y,
+            "^" => x ^ y,
+            "<<" if (0..32).contains(&y) => x << y,
+            ">>" if (0..32).contains(&y) => x >> y,
+            _ => return None,
+        };
+        return Some(wrap(v, ty));
+    }
+    let (x, y) = (a.as_f64()?, b.as_f64()?);
+    let v = match op {
+        "==" => return Some(Val::Bool(x == y)),
+        "!=" => return Some(Val::Bool(x != y)),
+        "<" => return Some(Val::Bool(x < y)),
+        "<=" => return Some(Val::Bool(x <= y)),
+        ">" => return Some(Val::Bool(x > y)),
+        ">=" => return Some(Val::Bool(x >= y)),
+        "+" => x + y,
+        "-" => x - y,
+        "*" => x * y,
+        "/" => x / y,
+        "%" => x % y,
+        _ => return None,
+    };
+    float(v, ty)
+}
+
+fn float(v: f64, ty: &str) -> Option<Val> {
+    let v = if ty == "f32" { v as f32 as f64 } else { v };
+    v.is_finite().then_some(Val::Float(v))
+}
+
+pub(crate) fn unary(op: &str, v: &Val, ty: &str) -> Option<Val> {
+    match (op, v) {
+        (_, Val::List(items)) => {
+            let r: Option<Vec<Val>> = items.iter().map(|i| unary(op, i, ty)).collect();
+            r.map(Val::List)
+        }
+        ("-", Val::Int(i)) => Some(wrap(i.checked_neg()?, ty)),
+        ("-", Val::Float(f)) => Some(Val::Float(-*f)),
+        ("!", Val::Bool(b)) => Some(Val::Bool(!*b)),
+        ("~", Val::Int(i)) => Some(wrap(!*i, ty)),
+        _ => None,
+    }
+}
+
+/// The value of a builtin function whose arguments were converted to one type with the scalar
+/// `ty`; `None` for the functions that are left to the driver.
+pub(crate) fn builtin(name: &str, args: &[Val], ty: &str) -> Option<Val> {
+    let numbers = |v: &Val| -> Option<Vec<f64>> {
+        match v {
+            Val::List(items) => items.iter().map(|i| i.as_f64()).collect(),
+            _ => None,
+        }
+    };
+    match name {
+        "length" => {
+            let v = numbers(args.first()?)?;
+            return float(v.iter().map(|x| x * x).sum::<f64>().sqrt(), ty);
+        }
+        "dot" => {
+            let (a, b) = (numbers(args.first()?)?, numbers(args.get(1)?)?);
+            let sum: f64 = a.iter().zip(b.iter()).map(|(x, y)| x * y).sum();
+            return if matches!(ty, "f32" | "f16" | "_float") {
+                float(sum, ty)
+            } else {
+                None
+            };
+        }
+        "normalize" => {
+            let v = numbers(args.first()?)?;
+            let length = v.iter().map(|x| x * x).sum::<f64>().sqrt();
+            let r: Option<Vec<Val>> = v.iter().map(|x| float(x / length, ty)).collect();
+            return r.map(Val::List);
+        }
+        _ => {}
+    }
+    let lanes = args.iter().find_map(|a| match a {
+        Val::List(items) => Some(items.len()),
+        _ => None,
+    });
+    if let Some(n) = lanes {
+        let mut out = Vec::with_capacity(n);
+        for i in 0..n {
+            let mut lane = Vec::with_capacity(args.len());
+            for a in args.iter() {
+                lane.push(match a {
+                    Val::List(items) => items.get(i)?.clone(),
+                    scalar => scalar.clone(),
+                });
+            }
+            out.push(builtin(name, &lane, ty)?);
+        }
+        return Some(Val::List(out));
+    }
+    let ints: Option<Vec<i64>> = args.iter().map(|a| a.as_int()).collect();
+    if let Some(v) = ints {
+        let r = match (name, v.as_slice()) {
+            ("abs", [x]) => x.checked_abs()?,
+            ("sign", [x]) => x.signum(),
+            ("min", [x, y]) => *x.min(y),
+            ("max", [x, y]) => *x.max(y),
+            ("clamp", [x, low, high]) => *x.max(low).min(high),
+            _ if matches!(ty, "i32" | "u32" | "_int") => return None,
+            _ => return builtin_float(name, args, ty),
+        };
+        return Some(wrap(r, ty));
+    }
+    builtin_float(name, args, ty)
+}
+
+fn builtin_float(name: &str, args: &[Val], ty: &str) -> Option<Val> {
+    let v: Option<Vec<f64>> = args.iter().map(|a| a.as_f64()).collect();
+    let v = v?;
+    let r = match (name, v.as_slice()) {
+        ("abs", [x]) => x.abs(),
+        ("sign", [x]) => {
+            if *x > 0.0 {
+                1.0
+            } else if *x < 0.0 {
+                -1.0
+            } else {
+                0.0
+            }
+        }
+        ("min", [x, y]) => x.min(*y),
+        ("max", [x, y]) => x.max(*y),
+        ("clamp", [x, low, high]) => x.max(*low).min(*high),
+        ("saturate", [x]) => x.max(0.0).min(1.0),
+        ("floor", [x]) => x.floor(),
+        ("ceil", [x]) => x.ceil(),
+        ("trunc", [x]) => x.trunc(),
+        ("fract", [x]) => x - x.floor(),
+        ("sqrt", [x]) => x.sqrt(),
+        ("inverseSqrt", [x]) => 1.0 / x.sqrt(),
+        ("sin", [x]) => x.sin(),
+        ("cos", [x]) => x.cos(),
+        ("tan", [x]) => x.tan(),
+        ("asin", [x]) => x.asin(),
+        ("acos", [x]) => x.acos(),
+        ("atan", [x]) => x.atan(),
+        ("atan2", [y, x]) => y.atan2(*x),
+        ("exp", [x]) => x.exp(),
+        ("exp2", [x]) => x.exp2(),
+        ("log", [x]) => x.ln(),
+        ("log2", [x]) => x.log2(),
+        ("pow", [x, y]) => x.powf(*y),
+        ("radians", [x]) => x * (std::f64::consts::PI / 180.0),
+        ("degrees", [x]) => x * (180.0 / std::f64::consts::PI),
+        ("mix", [x, y, t]) => x * (1.0 - *t) + y * t,
+        ("fma", [x, y, z]) => x * y + z,
+        ("step", [edge, x]) => {
+            if x < edge {
+                0.0
+            } else {
+                1.0
+            }
+        }
+        _ => return None,
+    };
+    float(r, ty)
+}
+
+/// The number in a literal, without its suffix.
+pub(crate) fn parse_literal(text: &str, is_float: bool) -> Option<Val> {
+    let lower = text.to_ascii_lowercase();
+    if let Some(hex) = lower.strip_prefix("0x") {
+        if !is_float {
+            let digits = hex.trim_end_matches(|c| c == 'u' || c == 'i');
+            return i64::from_str_radix(digits, 16).ok().map(Val::Int);
+        }
+        return parse_hex_float(hex).map(Val::Float);
+    }
+    if is_float {
+        let digits = lower.trim_end_matches(|c| c == 'f' || c == 'h');
+        let v: f64 = digits.parse().ok()?;
+        return v.is_finite().then_some(Val::Float(v));
+    }
+    let digits = lower.trim_end_matches(|c| c == 'u' || c == 'i');
+    digits.parse::<i64>().ok().map(Val::Int)
+}
+
+/// `1.8p3`, the part behind `0x`.
+fn parse_hex_float(text: &str) -> Option<f64> {
+    let (mantissa, exponent) = match text.split_once('p') {
+        Some((m, e)) => {
+            let e = e.trim_end_matches(|c| c == 'f' || c == 'h');
+            (m, e.parse::<i32>().ok()?)
+        }
+        None => (text, 0),
+    };
+    let mut value = 0.0f64;
+    let mut scale = 0;
+    let mut behind_point = false;
+    for c in mantissa.chars() {
+        if c == '.' {
+            behind_point = true;
+            continue;
+        }
+        value = value * 16.0 + c.to_digit(16)? as f64;
+        if behind_point {
+            scale -= 4;
+        }
+    }
+    let v = value * 2f64.powi(exponent.saturating_add(scale));
+    v.is_finite().then_some(v)
+}
+
+/// Why a value cannot have a type.
+pub(crate) fn literal_error(v: &Val, ty: &str) -> String {
+    match v {
+        Val::Int(i) => format!("the number {} does not fit in {}", i, ty),
+        Val::Float(f) => format!("the number {:?} cannot be a value of type {}", f, ty),
+        Val::Bool(b) => format!("`{}` cannot be a value of type {}", b, ty),
+        Val::List(_) => format!("the value cannot have the type {}", ty),
+    }
+}
+
+/// The expression for `v` as a value of the concrete type `ty`. Unlike `convert`, this only makes
+/// the conversions WGSL does by itself, which keep the value.
+pub(crate) fn literal(v: &Val, ty: &TypeExpr) -> Result<Expr, String> {
+    if let Val::List(items) = v {
+        let (inner, count) = if vec_size(ty).is_some() || ty.name == "array" {
+            (element(ty).cloned(), items.len() as u32)
+        } else if let Some((c, r)) = mat_size(ty) {
+            (
+                element(ty).map(|e| crate::shader::types::vec_of(r, e.clone())),
+                c,
+            )
+        } else {
+            (None, 0)
+        };
+        let expected = match (vec_size(ty), ty.generics.get(1)) {
+            (Some(n), _) => n,
+            (None, Some(TypeArg::Int(n))) => *n,
+            _ => count,
+        };
+        let Some(inner) = inner else {
+            return Err(literal_error(v, &crate::shader::types::display(ty)));
+        };
+        if expected as usize != items.len() {
+            return Err(literal_error(v, &crate::shader::types::display(ty)));
+        }
+        let mut args = Vec::with_capacity(items.len());
+        let same = vec_size(ty).is_some() && items.windows(2).all(|w| w[0] == w[1]);
+        for i in items.iter().take(if same { 1 } else { items.len() }) {
+            args.push(literal(i, &inner)?);
+        }
+        return Ok(Expr::Call {
+            callee: ty.clone(),
+            args,
+        });
+    }
+    let name = ty.name.as_str();
+    let fail = || Err(literal_error(v, name));
+    match v {
+        Val::Bool(b) if name == "bool" => Ok(Expr::BoolLit(*b)),
+        Val::Int(i) if name == "u32" => {
+            if *i < 0 || *i > u32::MAX as i64 {
+                return fail();
+            }
+            Ok(Expr::IntLit(format!("{}u", i)))
+        }
+        Val::Int(i) if name == "i32" => {
+            if *i < i32::MIN as i64 || *i > i32::MAX as i64 {
+                return fail();
+            }
+            if *i == i32::MIN as i64 {
+                // `-2147483648` is the negation of a number that does not fit in C-like languages.
+                return Ok(Expr::Binary {
+                    op: "-".to_string(),
+                    lhs: Box::new(negative(Expr::IntLit(i32::MAX.to_string()))),
+                    rhs: Box::new(Expr::IntLit("1".to_string())),
+                });
+            }
+            let digits = Expr::IntLit(i.unsigned_abs().to_string());
+            Ok(if *i < 0 { negative(digits) } else { digits })
+        }
+        Val::Int(_) | Val::Float(_) if is_float(ty) && !is_bool(ty) => {
+            let Some(f) = v.as_f64() else {
+                return fail();
+            };
+            let limit = if name == "f16" {
+                65504.0
+            } else {
+                f32::MAX as f64
+            };
+            if !f.is_finite() || f.abs() > limit {
+                return fail();
+            }
+            let mut text = format!("{:?}", f.abs());
+            if !text.contains(|c| c == '.' || c == 'e') {
+                text.push_str(".0");
+            }
+            if scalar_of(ty).name == "f16" {
+                text.push('h');
+            }
+            let digits = Expr::FloatLit(text);
+            Ok(if f.is_sign_negative() && f != 0.0 {
+                negative(digits)
+            } else {
+                digits
+            })
+        }
+        _ => fail(),
+    }
+}
+
+fn negative(e: Expr) -> Expr {
+    Expr::Unary {
+        op: "-".to_string(),
+        expr: Box::new(e),
+    }
+}

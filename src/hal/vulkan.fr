@@ -4298,11 +4298,11 @@ impl HalDevice {
     fn make_group_ready(&self, ctx: &mut SubmitContext, entries: &[BoundEntry]) {
         for e in entries.iter() {
             let views = match &e.resource {
-                BoundResource::TextureView(v) => std::slice::from_ref(v),
-                BoundResource::TextureViewArray(views) => &views[..],
+                BoundResource::TextureView(v) => vec![v],
+                BoundResource::TextureViewArray(views) => views.iter().collect(),
                 _ => continue,
             };
-            for v in views.iter() {
+            for v in views {
                 if let Some(vi) = vk_view(v).and_then(|v| v.inner.as_ref()) {
                     self.make_ready(ctx, &vi.image);
                 }

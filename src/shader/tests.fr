@@ -275,10 +275,10 @@ fn fs_main(in: VertexOut) -> @location(0) vec4<f32> {
     assert!(r_hlsl.contains("SamplerState smp : register(s1, space1);"));
     assert!(r_hlsl.contains("float4 pos : SV_Position;"));
     assert!(r_hlsl.contains("nointerpolation uint id : TEXCOORD1;"));
-    assert!(r_hlsl.contains("uint vid : SV_VertexID"));
+    assert!(r_hlsl.contains("uint _wgsl_b_vertex_index : SV_VertexID"));
     // Uniforms are raw 16-byte registers decoded at WGSL offsets: mvp@0 (4 regs), tint@64.
     assert!(r_hlsl.contains("uint4 u[5];"));
-    assert!(r_hlsl.contains("mul(__fero_uld_u_float4x4_b0(0u), float4(v.pos, 1.0))"));
+    assert!(r_hlsl.contains("mul(float4(v.pos, 1.0), __fero_uld_u_float4x4_b0(0u))"));
     assert!(r_hlsl.contains("float4x4 __fero_uld_u_float4x4_b0(uint reg) {"));
     assert!(r_hlsl.contains("asfloat(u[(reg + 3u)].xyzw)"));
     assert!(r_hlsl.contains("tex.Sample(smp, _wgsl_in.uv)"));
@@ -318,7 +318,7 @@ fn fs_shadow(in: FragIn) -> @location(0) vec4<f32> {
     assert!(hlsl.contains("const float3 shifted = (rgb + float3(0.1, 0.2, 0.3));"));
     assert!(hlsl.contains("const float2 xy = shifted.xy;"));
     assert!(hlsl.contains(
-        "const float lit = shadow_map.SampleCmpLevelZero(shadow_smp, _wgsl_in.uv, 0.5);"
+        "const float lit = shadow_map.SampleCmp(shadow_smp, _wgsl_in.uv, 0.5);"
     ));
 
     let msl = wgsl_to_msl(wgsl).unwrap();
@@ -399,7 +399,7 @@ fn sub_reduce(
         if op == 350 {
             has_fadd = true;
         }
-        if op == 340 {
+        if op == 337 {
             has_bcast = true;
         }
         if op == 333 {
@@ -451,19 +451,20 @@ fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
     assert!(hlsl.contains("v.c = asfloat(src.Load3((off + 16u)));"));
     assert!(hlsl.contains("v.d = src.Load((off + 28u));"));
     assert!(hlsl.contains("v.m = __fero_ld_src_float3x3((off + 32u));"));
-    assert!(hlsl.contains("transpose(float3x3(asfloat(src.Load3((off + 0u))), asfloat(src.Load3((off + 16u))), asfloat(src.Load3((off + 32u)))))"));
+    // A row in HLSL is a column in WGSL.
+    assert!(hlsl.contains("return float3x3(asfloat(src.Load3((off + 0u))), asfloat(src.Load3((off + 16u))), asfloat(src.Load3((off + 32u))));"));
     assert!(hlsl.contains("const Q q = __fero_ld_src_Q((0u + (80u * (uint)(i))));"));
     // Matrix * vector loaded from storage uses mul().
-    assert!(hlsl.contains("r.c = mul(__fero_ld_src_float3x3("));
+    assert!(hlsl.contains("r.c = mul(q.c, __fero_ld_src_float3x3("));
     // Header: count@0, items@16 (array of Q aligned to 16).
     assert!(hlsl.contains("__fero_st_dst_Q(((0u + 16u) + (80u * (uint)(i))), r);"));
     assert!(hlsl.contains("dst.Store((((0u + 16u) + (80u * (uint)(i))) + 28u), (q.d + 1u));"));
-    // Component write is a read-modify-write of the containing vector.
-    assert!(hlsl.contains("{ float2 __fero_tmp = asfloat(dst.Load2((((0u + 16u) + (80u * (uint)(i))) + 8u))); __fero_tmp.y = 5.0; dst.Store2((((0u + 16u) + (80u * (uint)(i))) + 8u), asuint(__fero_tmp)); }"));
+    // A component is written alone: others may write its neighbours.
+    assert!(hlsl.contains("dst.Store(((((0u + 16u) + (80u * (uint)(i))) + 8u) + 4u), asuint(5.0));"));
     // arrayLength / atomics map onto GetDimensions and Interlocked* helpers.
-    assert!(hlsl.contains("((__fero_dims_src() - (0u)) / 80u)"));
-    assert!(hlsl.contains("__fero_atomic_add_dst((0u + 0u), 1u)"));
-    assert!(hlsl.contains("uint __fero_atomic_add_dst(uint off, uint v) { uint o; dst.InterlockedAdd(off, v, o); return o; }"));
+    assert!(hlsl.contains("((__fero_dims_src() - 0u) / 80u)"));
+    assert!(hlsl.contains("dst.InterlockedAdd((0u + 0u), 1u, old);"));
+    assert!(hlsl.contains("const uint prev = old;"));
     // Runtime-sized array fields do not appear in the HLSL struct definition.
     assert!(hlsl.contains("struct Header {\n    uint count;\n};"));
 }
@@ -475,7 +476,7 @@ struct U {
     a: f32,
     b: vec2<f32>,
     m2: mat2x2<f32>,
-    arr: array<vec2<f32>, 2>,
+    arr: array<vec4<f32>, 2>,
     c: vec3<f32>,
 };
 
@@ -492,13 +493,13 @@ fn vs(@builtin(vertex_index) vid: u32) -> @builtin(position) vec4<f32> {
     let hlsl = wgsl_to_hlsl(wgsl).unwrap();
     // a@0, b@8, m2@16 (two 8-byte columns, one register), arr@32 (stride 16), c@64 -> 80 bytes.
     assert!(hlsl.contains("uint4 u[5];"));
-    assert!(hlsl.contains("asfloat(u[((0u + 2u) + (1u * (uint)(vid)))].xy).x"));
-    assert!(hlsl.contains("asfloat(u[0u].zw).y"));
+    assert!(hlsl.contains("asfloat(u[((0u + 2u) + (1u * (uint)(vid)))].x)"));
+    assert!(hlsl.contains("asfloat(u[0u].w)"));
     assert!(hlsl.contains("asfloat(u[0u].x)"));
-    assert!(hlsl.contains("mul(__fero_uld_u_float2x2_b0((0u + 1u)), asfloat(u[0u].zw))"));
-    assert!(hlsl.contains("return transpose(float2x2(asfloat(u[reg].xy), asfloat(u[reg].zw)));"));
+    assert!(hlsl.contains("mul(asfloat(u[0u].zw), __fero_uld_u_float2x2_b0((0u + 1u)))"));
+    assert!(hlsl.contains("return float2x2(asfloat(u[reg].xy), asfloat(u[reg].zw));"));
     assert!(hlsl.contains("const float2 col = asfloat(u[(0u + 1u)].zw);"));
-    assert!(hlsl.contains("asfloat(u[(0u + 4u)].xyz).x"));
+    assert!(hlsl.contains("asfloat(u[(0u + 4u)].x)"));
 }
 
 /// WGSL source exercising (nearly) the whole builtin-function surface on every backend. Kept in
@@ -645,17 +646,17 @@ fn builtin_coverage_all_backends() {
         ".SampleBias(smp,",
         ".SampleGrad(smp,",
         ".SampleCmpLevelZero(csmp,",
-        "__fero_tex_dims_tex(",
-        "__fero_tex_levels_tex()",
+        "__fero_dimensions_texture_2d_f32(",
+        "__fero_numlevels_texture_2d_f32(",
         "__fero_dims_out_f()",
-        "stex[uint2(",
-        "InterlockedAdd(wg_counter, 1u, __fero_atomic_tmp_u), __fero_atomic_tmp_u)",
+        "stex[int2(",
+        "InterlockedAdd(wg_counter, 1u, old",
         "InterlockedMin(wg_counter,",
         "InterlockedExchange(wg_counter,",
-        "__fero_atomic_add_counter(",
-        "__fero_atomic_max_counter(",
+        "counter.InterlockedAdd(",
+        "counter.InterlockedMax(",
         "GroupMemoryBarrierWithGroupSync()",
-        "AllMemoryBarrierWithGroupSync()",
+        "DeviceMemoryBarrierWithGroupSync()",
         "determinant(",
         "transpose(",
         "saturate(",
@@ -773,7 +774,6 @@ fn builtin_coverage_all_backends() {
         (213, "OpDPdxCoarse"),
         (211, "OpDPdyFine"),
         (209, "OpFwidth"),
-        (77, "OpVectorExtractDynamic"),
     ] {
         assert!(seen.contains(&op), "SPIR-V missing {}", what);
     }
@@ -888,7 +888,7 @@ fn main() -> Out {
     for needle in [
         "float4 color [[color(0)]]",
         "float4 id [[color(1)]]",
-        "fragment Out _wgsl_main(",
+        "fragment _wgsl_out_main _wgsl_main(",
         "constant uint* _wgsl_sizes [[buffer(23)]]",
         "uint total(",
         "constant uint* _wgsl_sizes)",
@@ -929,27 +929,7 @@ fn main() {
 #[test]
 fn wgsl_1_0_cts_validation_suite() {
     // --- Negative CTS cases (MUST fail validation) ---
-    let invalid_cases: [(&str, &str); 18] = [
-        (
-            "expr/dynamic_index_let_array",
-            r#"
-@vertex
-fn vs(@builtin(vertex_index) vid: u32) -> @builtin(position) vec4<f32> {
-    let corners = array<vec2<f32>, 3>(vec2<f32>(0.0, 0.0), vec2<f32>(1.0, 0.0), vec2<f32>(0.0, 1.0));
-    return vec4<f32>(corners[vid], 0.0, 1.0);
-}
-"#,
-        ),
-        (
-            "expr/dynamic_index_const_array",
-            r#"
-const PTS: array<vec2<f32>, 3> = array<vec2<f32>, 3>(vec2<f32>(0.0, 0.0), vec2<f32>(1.0, 0.0), vec2<f32>(0.0, 1.0));
-@vertex
-fn vs(@builtin(vertex_index) vid: u32) -> @builtin(position) vec4<f32> {
-    return vec4<f32>(PTS[vid], 0.0, 1.0);
-}
-"#,
-        ),
+    let invalid_cases: [(&str, &str); 16] = [
         (
             "expr/const_index_out_of_bounds",
             r#"
@@ -1100,7 +1080,7 @@ fn vs() -> @builtin(position) vec4<f32> {
     ];
 
     for (name, src) in invalid_cases.iter() {
-        let res = crate::shader::parser::parse_wgsl(src);
+        let res = crate::shader::wgsl_to_msl(src);
         assert!(
             res.is_err(),
             "WGSL CTS negative case `{}` should have been rejected",
@@ -1109,7 +1089,28 @@ fn vs() -> @builtin(position) vec4<f32> {
     }
 
     // --- Positive CTS cases (MUST pass validation) ---
-    let valid_cases: [(&str, &str); 4] = [
+    let valid_cases: [(&str, &str); 6] = [
+        // WGSL allows any index into a value of an array.
+        (
+            "expr/dynamic_index_let_array",
+            r#"
+@vertex
+fn vs(@builtin(vertex_index) vid: u32) -> @builtin(position) vec4<f32> {
+    let corners = array<vec2<f32>, 3>(vec2<f32>(0.0, 0.0), vec2<f32>(1.0, 0.0), vec2<f32>(0.0, 1.0));
+    return vec4<f32>(corners[vid], 0.0, 1.0);
+}
+"#,
+        ),
+        (
+            "expr/dynamic_index_const_array",
+            r#"
+const PTS: array<vec2<f32>, 3> = array<vec2<f32>, 3>(vec2<f32>(0.0, 0.0), vec2<f32>(1.0, 0.0), vec2<f32>(0.0, 1.0));
+@vertex
+fn vs(@builtin(vertex_index) vid: u32) -> @builtin(position) vec4<f32> {
+    return vec4<f32>(PTS[vid], 0.0, 1.0);
+}
+"#,
+        ),
         (
             "expr/const_index_let_array_ok",
             r#"
@@ -1157,7 +1158,7 @@ fn vs() -> @builtin(position) vec4<f32> {
     ];
 
     for (name, src) in valid_cases.iter() {
-        let res = crate::shader::parser::parse_wgsl(src);
+        let res = crate::shader::wgsl_to_msl(src);
         assert!(
             res.is_ok(),
             "WGSL CTS positive case `{}` should pass: {:?}",
@@ -1213,7 +1214,7 @@ fn fs_main(frag: VsOut) -> @location(0) vec4<f32> {
     let fs = crate::shader::compile_wgsl_to_glsl_stage(wgsl, "fs_main", true).unwrap();
     assert!(vs.source.starts_with("#version 300 es"), "{}", vs.source);
     assert!(vs.source.contains("layout(std140) uniform _ub_0_0"), "{}", vs.source);
-    assert!(vs.source.contains("layout(location = 0) in vec4 _in_rect;"), "{}", vs.source);
+    assert!(vs.source.contains("layout(location = 0) in vec4 _in_loc_0;"), "{}", vs.source);
     assert!(vs.source.contains("uint(gl_VertexID)"), "{}", vs.source);
     assert!(vs.source.contains("out vec2 _v_loc_0;"), "{}", vs.source);
     assert!(vs.source.contains("gl_Position.y = gl_Position.y * _fero_y_flip;"), "{}", vs.source);
@@ -1317,7 +1318,7 @@ fn fs_pbr(in: VsOut, @builtin(front_facing) is_front: bool) -> @location(0) vec4
     assert!(
         fs_pbr
             .source
-            .contains("float shadow = texture(shadow_map, vec3(_wgsl_in.uv, 0.5));"),
+            .contains("float shadow = textureLod(shadow_map, vec3(_wgsl_in.uv, 0.5), 0.0);"),
         "{}",
         fs_pbr.source
     );
@@ -1345,4 +1346,234 @@ fn fs_pbr(in: VsOut, @builtin(front_facing) is_front: bool) -> @location(0) vec4
     assert_eq!(shadow_sb.tex_binding, 1);
     assert_eq!(shadow_sb.smp_group, Some(0));
     assert_eq!(shadow_sb.smp_binding, Some(2));
+}
+
+/// Translates for every back end: MSL, HLSL, SPIR-V and the GLSL of each stage.
+fn translate_all(wgsl: &str) -> [Result<String, GpuError>; 4] {
+    let mut glsl = Ok(String::new());
+    for (attr, is_fragment) in [("@vertex", false), ("@fragment", true)] {
+        for part in wgsl.split(attr).skip(1) {
+            let name = part
+                .split("fn ")
+                .nth(1)
+                .unwrap_or("")
+                .split('(')
+                .next()
+                .unwrap_or("");
+            match crate::shader::compile_wgsl_to_glsl_stage(wgsl, name, is_fragment) {
+                Ok(t) => {
+                    if let Ok(all) = glsl.as_mut() {
+                        all.push_str(&t.source);
+                    }
+                }
+                Err(e) => glsl = Err(e),
+            }
+        }
+    }
+    [
+        wgsl_to_msl(wgsl),
+        wgsl_to_hlsl(wgsl),
+        wgsl_to_spirv(wgsl).map(|words| format!("{} words", words.len())),
+        glsl,
+    ]
+}
+
+#[test]
+fn samples_on_every_backend() {
+    let targets = ["MSL", "HLSL", "SPIR-V", "GLSL"];
+    let mut wrong = Vec::new();
+    for (name, wgsl, expected) in crate::shader::samples::SAMPLES.iter() {
+        for (i, result) in translate_all(wgsl).into_iter().enumerate() {
+            let got = match result {
+                Ok(_) => String::new(),
+                Err(e) => e.to_string(),
+            };
+            if got.is_empty() != expected[i].is_empty() || !got.contains(expected[i]) {
+                wrong.push(format!("{} for {}: {}", name, targets[i], got));
+            }
+        }
+    }
+    assert!(wrong.is_empty(), "{}", wrong.join("\n"));
+}
+
+/// A compute shader with this body and `o`, a buffer of `f32`.
+fn compute(items: &str, body: &str) -> String {
+    format!(
+        "{}\n@group(0) @binding(0) var<storage, read_write> o: array<f32>;\n@compute @workgroup_size(1)\nfn main(@builtin(global_invocation_id) id: vec3<u32>) {{\n    let x = o[id.x];\n    {}\n}}\n",
+        items, body
+    )
+}
+
+#[test]
+fn errors_are_reported_and_not_dropped() {
+    let cases = [
+        (compute("", "o[0] = nosuch(x);"), "`nosuch`"),
+        (compute("", "o[0] = nosuch;"), "`nosuch`"),
+        (compute("", "o[0] = x + 1u;"), "u32"),
+        (compute("", "let y: i32 = 1.5;"), "i32"),
+        (compute("", "let y = 1u; y = 2u;"), "y"),
+        (compute("", "if (x) { }"), "bool"),
+        (
+            compute("struct S { a: f32 }", "var s: S; s.b = 1.0;"),
+            "`b`",
+        ),
+        (compute("struct A { a: A }", ""), "contains itself"),
+        (compute("alias A = array<A, 2>;", ""), "stands for itself"),
+        (compute("fn a() { b(); } fn b() { a(); }", ""), "recurs"),
+        (compute("", "o[0] = f32(4294967296u);"), "u32"),
+        (
+            compute(
+                "@group(0) @binding(1) var<storage> p: array<vec4<f32>, 4294967295>;",
+                "o[0] = p[1].x;",
+            ),
+            "too large",
+        ),
+        (compute("fn f(p: ptr<function, f32>) {}", "f(x);"), "f"),
+    ];
+    for (wgsl, expected) in cases.iter() {
+        for result in translate_all(wgsl).into_iter().take(3) {
+            match result {
+                Err(GpuError::ShaderCompilation(e)) if e.contains(*expected) => {}
+                other => panic!("{}\n{:?} without `{}`", wgsl, other, expected),
+            }
+        }
+    }
+    let size = "@compute @workgroup_size(N) fn main() {}";
+    for text in [size, "@compute @workgroup_size(0) fn main() {}"] {
+        assert!(translate_all(text).into_iter().take(3).all(|r| r.is_err()));
+    }
+}
+
+#[test]
+fn deep_and_long_shaders_do_not_overflow_the_stack() {
+    // A stack as small as that of a thread.
+    let thread = std::thread::Builder::new().stack_size(2 << 20).spawn(|| {
+        let n = 100_000;
+        let deep = [
+            format!("o[0] = {}x{};", "(".repeat(n), ")".repeat(n)),
+            format!("o[0] = {}x;", "-".repeat(n)),
+            format!("{}{}", "if (x > 0.0) { ".repeat(n), "}".repeat(n)),
+            format!("{}{}", "{ ".repeat(n), "}".repeat(n)),
+            format!("var v: {}f32{};", "array<".repeat(n), ", 2>".repeat(n)),
+            format!("o[0] = 1.0{};", " + 1.0".repeat(n)),
+            format!("o[0] = x{};", " + x".repeat(n)),
+            format!("{} {{ }}", "if (x > 1.0) { } else ".repeat(n)),
+            format!("o[0] = {}x{};", "max(x, ".repeat(n), ")".repeat(n)),
+            format!("let v = vec4(x){};", ".xyzw".repeat(n)),
+        ];
+        for body in deep.iter() {
+            for result in translate_all(&compute("", body)).into_iter().take(3) {
+                assert!(result.is_err(), "{}", &body[..40]);
+            }
+        }
+        // Just inside of the limits.
+        let fine = [
+            format!("o[0] = {}x{};", "(".repeat(120), ")".repeat(120)),
+            format!("o[0] = {}x{};", "max(x, ".repeat(120), ")".repeat(120)),
+            format!("o[0] = {}x{};", "max(x, x + ".repeat(60), ")".repeat(60)),
+            format!("o[0] = x{};", " + x".repeat(240)),
+            format!("{}{}", "if (x > 0.0) { ".repeat(120), "}".repeat(120)),
+            format!("{}{}", "for (var i = 0; i < 3; i++) { ".repeat(60), "}".repeat(60)),
+        ];
+        for body in fine.iter() {
+            for result in translate_all(&compute("", body)).into_iter().take(3) {
+                assert!(result.is_ok(), "{:?}", result);
+            }
+        }
+        // 2^40 paths from the last function to the first.
+        let mut calls = String::from("fn f0() -> f32 { return 1.0; }\n");
+        for i in 1..40 {
+            let f = format!("fn f{}() -> f32 {{ return f{}() + f{}(); }}\n", i, i - 1, i - 1);
+            calls.push_str(&f);
+        }
+        for result in translate_all(&compute(&calls, "o[0] = f39();"))
+            .into_iter()
+            .take(3)
+        {
+            assert!(result.is_ok(), "{:?}", result);
+        }
+    });
+    thread.unwrap().join().unwrap();
+}
+
+#[test]
+fn numbers_take_the_type_of_the_other_side() {
+    let wgsl = compute(
+        "const N = 10; const UP = vec3<f32>(0, 1, 0);",
+        "let y = 1 - x; let z = max(0, x); let q = f32(N / 4); let u = vec2(id.xy) / 2; o[0] = y + z + q + UP.y + f32(u.x); o[1] = 1;",
+    );
+    let hlsl = wgsl_to_hlsl(&wgsl).unwrap();
+    assert!(hlsl.contains("const float y = (1.0 - x);"), "{}", hlsl);
+    assert!(hlsl.contains("const float z = max(0.0, x);"), "{}", hlsl);
+    assert!(hlsl.contains("const float q = 2.0;"), "{}", hlsl);
+    assert!(hlsl.contains("const uint2 u = (id.xy / "), "{}", hlsl);
+    let msl = wgsl_to_msl(&wgsl).unwrap();
+    assert!(msl.contains("const float y = (1.0 - x);"), "{}", msl);
+    assert!(msl.contains("const uint2 u = (id.xy / "), "{}", msl);
+}
+
+#[test]
+fn a_name_means_the_nearest_declaration() {
+    let wgsl = compute(
+        "@group(0) @binding(1) var<uniform> light: vec4<f32>;\nfn f(light: f32) -> f32 { return light * 2.0; }",
+        "let d = x; if (x > 0.0) { let d = d * 2.0; o[1] = d; } o[0] = f(d) + light.x;",
+    );
+    let msl = wgsl_to_msl(&wgsl).unwrap();
+    assert!(msl.contains("return (light_1 * 2.0);"), "{}", msl);
+    assert!(msl.contains("float d_1 = (d * 2.0);"), "{}", msl);
+    assert!(wgsl_to_spirv(&wgsl).is_ok());
+}
+
+#[test]
+fn align_and_size_move_the_fields() {
+    let wgsl = compute(
+        "struct S { @size(16) a: f32, b: f32, @align(32) c: vec2<f32> }\n@group(0) @binding(1) var<storage, read_write> s: S;",
+        "s.a = x; s.b = x; s.c.y = x;",
+    );
+    let hlsl = wgsl_to_hlsl(&wgsl).unwrap();
+    assert!(hlsl.contains("s.Store((0u + 16u), asuint(x));"), "{}", hlsl);
+    assert!(hlsl.contains("s.Store(((0u + 32u) + 4u), asuint(x));"), "{}", hlsl);
+    let spv = wgsl_to_spirv(&wgsl).unwrap();
+    // OpMemberDecorate, type, member, Offset, value.
+    let offsets: Vec<(u32, u32)> = spv
+        .windows(5)
+        .filter(|w| w[0] == (5 << 16 | 72) && w[3] == 35)
+        .map(|w| (w[2], w[4]))
+        .collect();
+    for expected in [(1, 16), (2, 32)] {
+        assert!(offsets.contains(&expected), "{:?}", offsets);
+    }
+}
+
+#[test]
+fn glsl_uniform_blocks_and_samplers() {
+    let wgsl = r#"
+struct Light { @size(32) pos: vec3<f32>, power: f32, }
+struct U { a: f32, @align(16) b: vec2<f32>, lights: array<Light, 2>, }
+@group(0) @binding(0) var<uniform> u: U;
+@group(0) @binding(1) var t: texture_2d<f32>;
+@group(0) @binding(2) var s1: sampler;
+@group(0) @binding(3) var s2: sampler;
+@group(0) @binding(4) var ids: texture_2d<u32>;
+@fragment
+fn fs(@builtin(position) input: vec4<f32>) -> @location(0) vec4<f32> {
+    let id = textureLoad(ids, vec2<i32>(0, 0), 0);
+    let c = textureSample(t, s1, input.xy) + textureSample(t, s2, input.xy);
+    return c + vec4<f32>(u.lights[1].power + dpdy(input.x) + f32(id.x));
+}
+"#;
+    let t = crate::shader::compile_wgsl_to_glsl_stage(wgsl, "fs", true).unwrap();
+    let src = &t.source;
+    // Without them `b` would stand at 8, and `power` at 12.
+    assert!(src.contains("float a;\n    float _wgsl_gap1_0;\n"), "{}", src);
+    assert!(src.contains("vec3 pos;\n    float _wgsl_gap1_0;\n"), "{}", src);
+    assert!(src.contains("uniform usampler2D ids;"), "{}", src);
+    let pairs: Vec<(&str, Option<u32>)> = t
+        .samplers
+        .iter()
+        .map(|s| (s.uniform_name.as_str(), s.smp_binding))
+        .collect();
+    assert_eq!(pairs, vec![("ids", None), ("t", Some(2)), ("_wgsl_t_s2", Some(3))]);
+    assert!(src.contains("(_fero_fb_height > 0.0 ? -1.0 : 1.0)"), "{}", src);
+    assert!(!src.contains(" input"), "{}", src);
 }

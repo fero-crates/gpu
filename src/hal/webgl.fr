@@ -941,6 +941,7 @@ impl HalDevice {
                     smp_group: sb.smp_group,
                     smp_binding: sb.smp_binding,
                     unit,
+                    kind: sb.kind,
                 });
             }
         }

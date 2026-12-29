@@ -631,3 +631,124 @@ fn a_pass_fills_several_occlusion_sets() {
     let got = read(&device, &result, 128);
     assert_eq!((got[0], got[64]), (0, 16));
 }
+
+/// The values of expressions, computed on the device. The statements stand in front of each.
+#[test]
+fn shaders_compute_what_wgsl_says() {
+    let Some((device, queue)) = device() else {
+        return;
+    };
+    let cases: Vec<(&str, &str, Num)> = vec![
+        ("", "f32(1 - x)", Num::F(-1.5)),
+        ("", "max(0, x)", Num::F(2.5)),
+        ("let q = -n;", "q % 4", Num::I(3)),
+        ("", "n % 4", Num::I(-3)),
+        ("", "-5.5 % x", Num::F(-0.5)),
+        ("var m = mat2x2(1.0, 2.0, 3.0, 4.0);", "(m * vec2(x, 1.0)).x", Num::F(5.5)),
+        ("var m = mat2x2(1.0, 2.0, 3.0, 4.0);", "(vec2(x, 1.0) * m).x", Num::F(4.5)),
+        ("var m = mat2x3(1.0, 2.0, 3.0, 4.0, 5.0, 6.0);", "(m * vec2(1.0, 2.0)).z", Num::F(15.0)),
+        ("var m = mat2x3(1.0, 2.0, 3.0, 4.0, 5.0, 6.0); m[i - 2][u - 5u] = x;", "m[1].x", Num::F(2.5)),
+        ("var v = vec4(1, 2, 3, 4); v[i] *= 3;", "v.w", Num::I(12)),
+        ("var s = 0; for (var k = 0; k < 9; k++) { switch k { case 1, 2: { continue; } case 7: { break; } default: { s += k; } } }", "s", Num::I(26)),
+        ("var s = 0; var k = 0; loop { if (k == 2) { continue; } s += k; continuing { k++; break if k > i + 1; } }", "s", Num::I(8)),
+        ("var s = 0; for (var k = i; k > 0 && next() < 100; k -= 1) { s += k; }", "s", Num::I(5)),
+        ("var s = 1; let p = &s; *p += 4; bump(p);", "s", Num::I(6)),
+        ("var a = array(1, 2, 3); let b = a; a[1] = 9;", "b[1] + a[1]", Num::I(11)),
+        ("var t: T; t.b[1].y = x; let c = t; t.b[1].y = 0.0;", "c.b[1].y + t.b[1].y + f32(t.a)", Num::F(2.5)),
+        ("", "select(1, 2, x > 2.0)", Num::I(2)),
+        ("", "select(vec2(1, 2), vec2(3, 4), vec2(false, x > 2.0)).y", Num::I(4)),
+        ("let r = modf(-x);", "r.fract + r.whole * 10.0", Num::F(-20.5)),
+        ("let r = frexp(x);", "r.fract + f32(r.exp)", Num::F(2.625)),
+        ("", "ldexp(x, i)", Num::F(20.0)),
+        ("", "countLeadingZeros(u)", Num::I(29)),
+        ("", "firstLeadingBit(n)", Num::I(2)),
+        ("", "firstTrailingBit(u << 2u)", Num::I(2)),
+        ("", "reverseBits(u) >> 28u", Num::I(10)),
+        ("", "countOneBits(n)", Num::I(30)),
+        ("", "extractBits(u * 8u, 3u, 2u)", Num::I(1)),
+        ("", "extractBits(n, 0u, 3u)", Num::I(1)),
+        ("", "insertBits(0u, u, 4u, 3u)", Num::I(80)),
+        ("", "extractBits(u, 30u, u + 5u)", Num::I(0)),
+        ("", "dot(vec3(1, 2, i), vec3(4, 5, 6))", Num::I(32)),
+        ("", "i32(all(vec2(i, n) != vec2(3, 3)))", Num::I(0)),
+        ("", "i32(any(vec2(i, n) != vec2(3, 3)))", Num::I(1)),
+        ("", "round(x) + round(x + 1.0)", Num::F(6.0)),
+        ("", "sign(n) + i32(sign(x))", Num::I(0)),
+        ("", "trunc(-x) + fract(x)", Num::F(-1.5)),
+        ("", "bitcast<i32>(1.0 * x) >> 22u", Num::I(256)),
+        ("", "unpack4x8unorm(pack4x8unorm(vec4(0.0, 1.0, 0.0, 1.0))).y", Num::F(1.0)),
+        ("", "unpack2x16float(pack2x16float(vec2(x, 1.5))).x", Num::F(2.5)),
+        ("", "smoothstep(0, 5, x) + mix(1, 3, 0.5)", Num::F(2.5)),
+        ("", "f32(u / 2) + f32(i) / 2", Num::F(3.5)),
+        ("var v = vec3(x); v.y = 1.0; v.x -= 2;", "v.x + v.y + v.z", Num::F(4.0)),
+        ("let x = i; { let x = x * 2; seed = x; }", "seed + x", Num::I(9)),
+        ("", "SUM + i", Num::I(13)),
+        ("var h = 0x80000000u; h >>= 31u;", "h", Num::I(1)),
+        ("", "n >> 1u", Num::I(-4)),
+        ("var c = vec2(x) == vec2(2.5, 1.0);", "i32(c.x) - i32(c.y)", Num::I(1)),
+        ("", "-2147483648 + i", Num::I(-2147483645)),
+        ("", "f32(vec4(1.0, 2.0, 3.0, 4.0).wzyx.y)", Num::F(3.0)),
+        ("", "early(i) + early(-i)", Num::I(7)),
+    ];
+    let mut wgsl = String::from(
+        r#"
+struct T { a: i32, b: array<vec2<f32>, 2> }
+const SUM = TABLE[0] + TABLE[1] * 2;
+const TABLE = array(4, 3);
+@group(0) @binding(0) var<storage, read_write> o: array<u32>;
+@group(0) @binding(1) var<storage> input: array<i32>;
+var<private> seed = 0;
+fn next() -> i32 { seed += 40; return seed; }
+fn bump(p: ptr<function, i32>) { *p += 1; }
+fn early(v: i32) -> i32 { if (v > 0) { return 4; } return 3; }
+@compute @workgroup_size(1)
+fn main() {
+    let i = input[0];
+    let n = input[1];
+    let u = u32(input[2]);
+    let x = bitcast<f32>(input[3]);
+"#,
+    );
+    for (k, (before, value, expected)) in cases.iter().enumerate() {
+        let word = match expected {
+            Num::I(_) => format!("bitcast<u32>(i32({}))", value),
+            Num::F(_) => format!("bitcast<u32>(f32({}))", value),
+        };
+        let line = format!("    {{ {} o[{}] = {}; }}\n", before, k, word);
+        wgsl.push_str(&line);
+    }
+    wgsl.push_str("}\n");
+    let out = buffer(&device, 1024);
+    let input = buffer(&device, 256);
+    let mut bytes = Vec::new();
+    for v in [3i32, -7, 5, 2.5f32.to_bits() as i32] {
+        bytes.extend_from_slice(&v.to_le_bytes());
+    }
+    queue.write_buffer(&input, 0, &bytes).unwrap();
+    let read_only = BindingType::Buffer {
+        ty: BufferBindingType::Storage { read_only: true },
+    };
+    let groups = [vec![(0, STORAGE, whole(&out)), (1, read_only, whole(&input))]];
+    let (pipeline, bound) = compute(&device, &wgsl, &groups);
+    run(&device, &queue, &pipeline, &bound);
+    let words = read(&device, &out, cases.len() as u64);
+    let mut wrong = Vec::new();
+    for ((_, value, expected), word) in cases.iter().zip(words) {
+        let (ok, got) = match expected {
+            Num::I(v) => (word as i32 == *v, (word as i32).to_string()),
+            Num::F(v) => {
+                let got = f32::from_bits(word);
+                ((got - *v).abs() < 1e-3, got.to_string())
+            }
+        };
+        if !ok {
+            wrong.push(format!("{} = {}", value, got));
+        }
+    }
+    assert!(wrong.is_empty(), "{:?}", wrong);
+}
+
+enum Num {
+    I(i32),
+    F(f32),
+}

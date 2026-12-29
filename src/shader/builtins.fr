@@ -1,0 +1,1150 @@
+//! Lowering of calls to the builtin functions of WGSL: which arguments they take, and which of
+//! them a target language does not have.
+
+use crate::{
+    error::GpuResult,
+    shader::{
+        constant::{self, Val},
+        lower::{Ev, Lowering, Target, call, root, transposed, type_key},
+        parser::{Expr, Stmt, TypeArg, TypeExpr},
+        types::{
+            TexInfo, builtin_type, display, element, is_bool, is_float, is_int, is_runtime_array,
+            is_scalar, mat_size, named, scalar_of, tex_info, vec_of, vec_size, with_scalar,
+        },
+    },
+};
+
+/// The functions of one kind of number that take and give values of one type.
+const FLOAT_1: &[&str] = &[
+    "acos",
+    "acosh",
+    "asin",
+    "asinh",
+    "atan",
+    "atanh",
+    "ceil",
+    "cos",
+    "cosh",
+    "degrees",
+    "exp",
+    "exp2",
+    "floor",
+    "fract",
+    "inverseSqrt",
+    "log",
+    "log2",
+    "quantizeToF16",
+    "radians",
+    "round",
+    "saturate",
+    "sin",
+    "sinh",
+    "sqrt",
+    "tan",
+    "tanh",
+    "trunc",
+];
+
+const DERIVATIVES: &[&str] = &[
+    "dpdx",
+    "dpdxCoarse",
+    "dpdxFine",
+    "dpdy",
+    "dpdyCoarse",
+    "dpdyFine",
+    "fwidth",
+    "fwidthCoarse",
+    "fwidthFine",
+];
+
+const BITS_1: &[&str] = &[
+    "countLeadingZeros",
+    "countOneBits",
+    "countTrailingZeros",
+    "firstLeadingBit",
+    "firstTrailingBit",
+    "reverseBits",
+];
+
+const OTHER: &[&str] = &[
+    "abs",
+    "all",
+    "any",
+    "arrayLength",
+    "atan2",
+    "atomicAdd",
+    "atomicAnd",
+    "atomicCompareExchangeWeak",
+    "atomicExchange",
+    "atomicLoad",
+    "atomicMax",
+    "atomicMin",
+    "atomicOr",
+    "atomicStore",
+    "atomicSub",
+    "atomicXor",
+    "bitcast",
+    "clamp",
+    "cross",
+    "determinant",
+    "distance",
+    "dot",
+    "extractBits",
+    "faceForward",
+    "fma",
+    "frexp",
+    "insertBits",
+    "ldexp",
+    "length",
+    "max",
+    "min",
+    "mix",
+    "modf",
+    "normalize",
+    "pack2x16float",
+    "pack2x16snorm",
+    "pack2x16unorm",
+    "pack4x8snorm",
+    "pack4x8unorm",
+    "pow",
+    "reflect",
+    "refract",
+    "select",
+    "sign",
+    "smoothstep",
+    "step",
+    "storageBarrier",
+    "subgroupAdd",
+    "subgroupAll",
+    "subgroupAny",
+    "subgroupBallot",
+    "subgroupBroadcast",
+    "subgroupElect",
+    "subgroupExclusiveAdd",
+    "subgroupInclusiveAdd",
+    "subgroupMax",
+    "subgroupMin",
+    "subgroupShuffle",
+    "textureBarrier",
+    "textureDimensions",
+    "textureGather",
+    "textureGatherCompare",
+    "textureLoad",
+    "textureNumLayers",
+    "textureNumLevels",
+    "textureNumSamples",
+    "textureSample",
+    "textureSampleBias",
+    "textureSampleCompare",
+    "textureSampleCompareLevel",
+    "textureSampleGrad",
+    "textureSampleLevel",
+    "textureStore",
+    "transpose",
+    "unpack2x16float",
+    "unpack2x16snorm",
+    "unpack2x16unorm",
+    "unpack4x8snorm",
+    "unpack4x8unorm",
+    "workgroupBarrier",
+    "workgroupUniformLoad",
+];
+
+/// Whether the name is one of a builtin function.
+pub(crate) fn is_builtin(name: &str) -> bool {
+    FLOAT_1.contains(&name)
+        || DERIVATIVES.contains(&name)
+        || BITS_1.contains(&name)
+        || OTHER.contains(&name)
+}
+
+/// What the arguments of a function have to be made of.
+#[derive(Copy, Clone, PartialEq)]
+enum Numbers {
+    Float,
+    Int,
+    Any,
+}
+
+impl Lowering {
+    fn wants(&self, name: &str, args: &[Ev], n: usize) -> GpuResult<()> {
+        if args.len() == n {
+            return Ok(());
+        }
+        self.err(&format!("`{}` takes {} arguments, not {}", name, n, args.len()))
+    }
+
+    fn no_overload<T>(&self, name: &str, args: &[Ev]) -> GpuResult<T> {
+        let types: Vec<String> = args.iter().map(|a| display(&a.ty)).collect();
+        self.err(&format!("no function `{}` for ({})", name, types.join(", ")))
+    }
+
+    /// Gives all arguments one type, a scalar or a vector. Scalars next to vectors are repeated,
+    /// which WGSL does not do but older versions accepted.
+    fn same_type(&mut self, name: &str, args: Vec<Ev>, numbers: Numbers) -> GpuResult<Vec<Ev>> {
+        let mut size = None;
+        let mut concrete: Option<TypeExpr> = None;
+        let mut any_float = numbers == Numbers::Float;
+        for a in args.iter() {
+            if !is_scalar(&a.ty) && vec_size(&a.ty).is_none() {
+                return self.no_overload(name, &args);
+            }
+            match (size, vec_size(&a.ty)) {
+                (Some(x), Some(y)) if x != y => return self.no_overload(name, &args),
+                (None, n) => size = n,
+                _ => {}
+            }
+            match scalar_of(&a.ty).name.as_str() {
+                "_int" => {}
+                "_float" => any_float = true,
+                _ => {
+                    let s = scalar_of(&a.ty);
+                    if concrete.as_ref().is_some_and(|c| c != s) {
+                        return self.no_overload(name, &args);
+                    }
+                    concrete = Some(s.clone());
+                }
+            }
+        }
+        let scalar = match concrete {
+            Some(s) => s,
+            None => named(if any_float { "_float" } else { "_int" }),
+        };
+        let fits = match numbers {
+            Numbers::Float => is_float(&scalar),
+            Numbers::Int => is_int(&scalar),
+            Numbers::Any => true,
+        };
+        if !fits {
+            return self.no_overload(name, &args);
+        }
+        let mut out = Vec::with_capacity(args.len());
+        for a in args {
+            let ty = with_scalar(&a.ty, scalar.clone());
+            let a = if scalar.name.starts_with('_') {
+                Ev { ty, ..a }
+            } else {
+                self.to_type(a, &ty)?
+            };
+            out.push(match (size, vec_size(&a.ty)) {
+                (Some(n), None) => self.splat(a, n),
+                _ => a,
+            });
+        }
+        Ok(out)
+    }
+
+    /// Computes the call now if the arguments are constant, or builds it.
+    fn finish(&mut self, callee: &TypeExpr, args: Vec<Ev>) -> GpuResult<Ev> {
+        let vals: Option<Vec<Val>> = args.iter().map(|a| a.val.clone()).collect();
+        let scalar = args
+            .first()
+            .map_or("", |a| scalar_of(&a.ty).name.as_str())
+            .to_string();
+        let val = vals.and_then(|v| constant::builtin(&callee.name, &v, &scalar));
+        if scalar.starts_with('_') {
+            let types: Vec<TypeExpr> = args.iter().map(|a| a.ty.clone()).collect();
+            if let (Some(val), Some(ty)) = (val, builtin_type(callee, &types)) {
+                return Ok(Self::untyped(val, ty));
+            }
+            let mut concrete = Vec::with_capacity(args.len());
+            for a in args {
+                concrete.push(self.concrete(a)?);
+            }
+            return self.finish(callee, concrete);
+        }
+        let mut v = self.build(callee, args)?;
+        v.val = val;
+        Ok(v)
+    }
+
+    fn build(&mut self, callee: &TypeExpr, args: Vec<Ev>) -> GpuResult<Ev> {
+        let types: Vec<TypeExpr> = args.iter().map(|a| a.ty.clone()).collect();
+        let Some(ty) = builtin_type(callee, &types) else {
+            return self.no_overload(&callee.name, &args);
+        };
+        Ok(Ev::new(
+            call(callee.clone(), args.into_iter().map(|a| a.e).collect()),
+            ty,
+        ))
+    }
+
+    pub(crate) fn builtin(&mut self, callee: &TypeExpr, mut args: Vec<Ev>) -> GpuResult<Ev> {
+        let name = callee.name.as_str();
+        if name != "bitcast" && !callee.generics.is_empty() {
+            return self.err(&format!("`{}` has no template list", name));
+        }
+        if name.starts_with("texture") && name != "textureBarrier" {
+            return self.texture(callee, args);
+        }
+        if name.starts_with("atomic") {
+            return self.atomic(callee, args);
+        }
+        if name.starts_with("subgroup") {
+            return self.subgroup(callee, args);
+        }
+        if FLOAT_1.contains(&name) {
+            self.wants(name, &args, 1)?;
+            let args = self.same_type(name, args, Numbers::Float)?;
+            if name == "quantizeToF16" && self.target == Target::Glsl {
+                return self.replaced(name, args);
+            }
+            return self.finish(callee, args);
+        }
+        if DERIVATIVES.contains(&name) {
+            self.wants(name, &args, 1)?;
+            let a = args.remove(0);
+            let a = self.concrete(a)?;
+            let args = self.same_type(name, vec![a], Numbers::Float)?;
+            return self.build(callee, args);
+        }
+        if BITS_1.contains(&name) {
+            self.wants(name, &args, 1)?;
+            let a = args.remove(0);
+            let a = self.concrete(a)?;
+            let args = self.same_type(name, vec![a], Numbers::Int)?;
+            return self.replaced(name, args);
+        }
+        match name {
+            "abs" | "sign" => {
+                self.wants(name, &args, 1)?;
+                let mut args = self.same_type(name, args, Numbers::Any)?;
+                if scalar_of(&args[0].ty).name == "u32" && name == "abs" {
+                    return Ok(args.remove(0));
+                }
+                if is_bool(&args[0].ty) || scalar_of(&args[0].ty).name == "u32" {
+                    return self.no_overload(name, &args);
+                }
+                self.finish(callee, args)
+            }
+            "min" | "max" | "clamp" => {
+                self.wants(name, &args, if name == "clamp" { 3 } else { 2 })?;
+                let args = self.same_type(name, args, Numbers::Any)?;
+                if is_bool(&args[0].ty) {
+                    return self.no_overload(name, &args);
+                }
+                self.finish(callee, args)
+            }
+            "atan2" | "pow" | "step" => {
+                self.wants(name, &args, 2)?;
+                let args = self.same_type(name, args, Numbers::Float)?;
+                self.finish(callee, args)
+            }
+            "fma" | "smoothstep" => {
+                self.wants(name, &args, 3)?;
+                let args = self.same_type(name, args, Numbers::Float)?;
+                self.finish(callee, args)
+            }
+            "length" => {
+                self.wants(name, &args, 1)?;
+                let args = self.same_type(name, args, Numbers::Float)?;
+                if is_scalar(&args[0].ty) {
+                    return self.finish(&named("abs"), args);
+                }
+                self.finish(callee, args)
+            }
+            "distance" => {
+                self.wants(name, &args, 2)?;
+                let mut args = self.same_type(name, args, Numbers::Float)?;
+                if is_scalar(&args[0].ty) {
+                    let b = args.remove(1);
+                    let b = self.concrete(b)?;
+                    let a = args.remove(0);
+                    let a = self.concrete(a)?;
+                    let e = Expr::Binary {
+                        op: "-".to_string(),
+                        lhs: Box::new(a.e),
+                        rhs: Box::new(b.e),
+                    };
+                    return self.build(&named("abs"), vec![Ev::new(e, a.ty)]);
+                }
+                self.finish(callee, args)
+            }
+            "normalize" | "reflect" | "faceForward" | "cross" => {
+                let n = match name {
+                    "normalize" => 1,
+                    "faceForward" => 3,
+                    _ => 2,
+                };
+                self.wants(name, &args, n)?;
+                let args = self.same_type(name, args, Numbers::Float)?;
+                let size = vec_size(&args[0].ty);
+                if size.is_none() || (name == "cross" && size != Some(3)) {
+                    return self.no_overload(name, &args);
+                }
+                self.finish(callee, args)
+            }
+            "dot" => {
+                self.wants(name, &args, 2)?;
+                let args = self.same_type(name, args, Numbers::Any)?;
+                if vec_size(&args[0].ty).is_none() || is_bool(&args[0].ty) {
+                    return self.no_overload(name, &args);
+                }
+                if is_int(&args[0].ty) && self.target != Target::Hlsl {
+                    let mut parts = Vec::with_capacity(2);
+                    for a in args {
+                        parts.push(self.concrete(a)?);
+                    }
+                    return self.replaced(name, parts);
+                }
+                self.finish(callee, args)
+            }
+            "mix" => {
+                self.wants(name, &args, 3)?;
+                let is_scalar_t = is_scalar(&args[2].ty);
+                let mut all = self.same_type(name, args, Numbers::Float)?;
+                // `mix(vec, vec, f32)` is a form of its own.
+                if is_scalar_t && vec_size(&all[2].ty).is_some() {
+                    let t = all.remove(2);
+                    all.push(unsplat(t));
+                }
+                self.finish(callee, all)
+            }
+            "refract" => {
+                self.wants(name, &args, 3)?;
+                let eta = args.remove(2);
+                let mut ab = self.same_type(name, args, Numbers::Float)?;
+                for a in ab.iter_mut() {
+                    *a = self.concrete(a.clone())?;
+                }
+                if vec_size(&ab[0].ty).is_none() {
+                    return self.no_overload(name, &ab);
+                }
+                let scalar = scalar_of(&ab[0].ty).clone();
+                ab.push(self.to_type(eta, &scalar)?);
+                self.build(callee, ab)
+            }
+            "ldexp" => {
+                self.wants(name, &args, 2)?;
+                let exponent = args.remove(1);
+                let exponent = self.concrete(exponent)?;
+                let base = args.remove(0);
+                let base = self.concrete(base)?;
+                if !is_float(&base.ty) || exponent.ty != with_scalar(&base.ty, named("i32")) {
+                    return self.no_overload(name, &[base, exponent]);
+                }
+                self.replaced(name, vec![base, exponent])
+            }
+            "all" | "any" => {
+                self.wants(name, &args, 1)?;
+                if !is_bool(&args[0].ty) {
+                    return self.no_overload(name, &args);
+                }
+                if is_scalar(&args[0].ty) {
+                    return Ok(args.remove(0));
+                }
+                self.build(callee, args)
+            }
+            "select" => self.select(callee, args),
+            "extractBits" | "insertBits" => {
+                let values = if name == "extractBits" { 1 } else { 2 };
+                self.wants(name, &args, values + 2)?;
+                let rest = args.split_off(values);
+                let mut all = Vec::with_capacity(4);
+                for a in self.same_type(name, args, Numbers::Int)? {
+                    all.push(self.concrete(a)?);
+                }
+                for a in rest {
+                    all.push(self.to_type(a, &named("u32"))?);
+                }
+                self.replaced(name, all)
+            }
+            "determinant" | "transpose" => {
+                self.wants(name, &args, 1)?;
+                let Some((c, r)) = mat_size(&args[0].ty) else {
+                    return self.no_overload(name, &args);
+                };
+                if name == "determinant" {
+                    if c != r {
+                        return self.no_overload(name, &args);
+                    }
+                    return self.build(callee, args);
+                }
+                let ty = transposed(&args[0].ty).unwrap_or_else(|| args[0].ty.clone());
+                let m = args.remove(0);
+                Ok(Ev::new(call(callee.clone(), vec![m.e]), ty))
+            }
+            "pack4x8snorm" | "pack4x8unorm" => {
+                self.convert_all(name, args, &[vec_of(4, named("f32"))])
+            }
+            "pack2x16snorm" | "pack2x16unorm" | "pack2x16float" => {
+                self.convert_all(name, args, &[vec_of(2, named("f32"))])
+            }
+            "unpack4x8snorm" | "unpack4x8unorm" | "unpack2x16snorm" | "unpack2x16unorm"
+            | "unpack2x16float" => self.convert_all(name, args, &[named("u32")]),
+            "bitcast" => {
+                self.wants(name, &args, 1)?;
+                let Some(to) = element(callee).cloned() else {
+                    return self.err("`bitcast` needs a type: bitcast<u32>(x)");
+                };
+                let to = self.resolve_type(&to)?;
+                let v = args.remove(0);
+                let v = self.concrete(v)?;
+                let bits = |t: &TypeExpr| {
+                    let scalar = match scalar_of(t).name.as_str() {
+                        "f32" | "i32" | "u32" => 32,
+                        "f16" => 16,
+                        _ => return None,
+                    };
+                    match vec_size(t) {
+                        Some(n) => Some(n * scalar),
+                        None if is_scalar(t) => Some(scalar),
+                        None => None,
+                    }
+                };
+                if bits(&to).is_none() || bits(&to) != bits(&v.ty) {
+                    return self.no_overload(&format!("bitcast<{}>", display(&to)), &[v]);
+                }
+                if to == v.ty {
+                    return Ok(v);
+                }
+                let callee = TypeExpr {
+                    name: "bitcast".to_string(),
+                    generics: vec![TypeArg::Type(to.clone())],
+                };
+                Ok(Ev::new(call(callee, vec![v.e]), to))
+            }
+            "modf" | "frexp" => {
+                self.wants(name, &args, 1)?;
+                let a = args.remove(0);
+                let a = self.concrete(a)?;
+                if scalar_of(&a.ty).name != "f32" || mat_size(&a.ty).is_some() {
+                    return self.no_overload(name, &[a]);
+                }
+                self.replaced(name, vec![a])
+            }
+            "arrayLength" => {
+                self.wants(name, &args, 1)?;
+                let runtime = element_of_pointer(&args[0].ty).is_some_and(is_runtime_array);
+                if !runtime {
+                    return self.no_overload(name, &args);
+                }
+                self.build(callee, args)
+            }
+            "workgroupBarrier" | "storageBarrier" | "textureBarrier" => {
+                self.wants(name, &args, 0)?;
+                Ok(Ev::new(call(callee.clone(), Vec::new()), named("_void")))
+            }
+            "workgroupUniformLoad" => {
+                self.wants(name, &args, 1)?;
+                let p = args.remove(0);
+                let ty = match (p.ty.generics.first(), element_of_pointer(&p.ty)) {
+                    (Some(TypeArg::Type(space)), Some(t)) if space.name == "workgroup" => t.clone(),
+                    _ => return self.no_overload(name, &[p]),
+                };
+                let barrier = || Stmt::Expr(call(named("workgroupBarrier"), Vec::new()));
+                self.put_before(barrier())?;
+                let v = if ty.name == "atomic" {
+                    self.atomic(&named("atomicLoad"), vec![p])?
+                } else {
+                    match p.e {
+                        Expr::Unary { expr, .. } => Ev::new(*expr, ty),
+                        e => Ev::new(e, ty),
+                    }
+                };
+                let ty = v.ty.clone();
+                let kept = self.keep(v, "loaded")?;
+                self.put_before(barrier())?;
+                Ok(Ev::new(kept, ty))
+            }
+            _ => self.err(&format!("`{}` is not supported", name)),
+        }
+    }
+
+    /// Converts each argument to the type at its place.
+    fn convert_all(&mut self, name: &str, args: Vec<Ev>, types: &[TypeExpr]) -> GpuResult<Ev> {
+        self.wants(name, &args, types.len())?;
+        let mut out = Vec::with_capacity(args.len());
+        for (a, t) in args.into_iter().zip(types.iter()) {
+            out.push(self.to_type(a, t)?);
+        }
+        self.replaced(name, out)
+    }
+
+    fn select(&mut self, callee: &TypeExpr, mut args: Vec<Ev>) -> GpuResult<Ev> {
+        self.wants("select", &args, 3)?;
+        let cond = args.remove(2);
+        let ab = self.same_type("select", args, Numbers::Any)?;
+        let mut all = Vec::with_capacity(3);
+        for a in ab {
+            all.push(self.concrete(a)?);
+        }
+        let size = vec_size(&all[0].ty);
+        let fits = cond.ty.name == "bool" || (is_bool(&cond.ty) && vec_size(&cond.ty) == size);
+        if !fits {
+            all.push(cond);
+            return self.no_overload("select", &all);
+        }
+        all.push(cond);
+        self.build(callee, all)
+    }
+
+    fn atomic(&mut self, callee: &TypeExpr, mut args: Vec<Ev>) -> GpuResult<Ev> {
+        let name = callee.name.as_str();
+        let n = match name {
+            "atomicLoad" => 1,
+            "atomicCompareExchangeWeak" => 3,
+            _ => 2,
+        };
+        self.wants(name, &args, n)?;
+        if self.target == Target::Glsl {
+            return self.err("atomics are not supported on WebGL2");
+        }
+        let scalar = match element_of_pointer(&args[0].ty) {
+            Some(t) if t.name == "atomic" => scalar_of(t).clone(),
+            _ => return self.no_overload(name, &args),
+        };
+        let rest = args.split_off(1);
+        let pointer = args.remove(0);
+        let mut all = vec![pointer.e];
+        for a in rest {
+            all.push(self.to_type(a, &scalar)?.e);
+        }
+        let ty = match name {
+            "atomicStore" => named("_void"),
+            "atomicCompareExchangeWeak" => {
+                let result = format!("_wgsl_cas_{}", scalar.name);
+                let source = format!(
+                    "struct {} {{ old_value: {}, exchanged: bool }}",
+                    result, scalar.name
+                );
+                self.add_helper(&result, &source)?;
+                named(&result)
+            }
+            _ => scalar,
+        };
+        let v = Ev::new(call(callee.clone(), all), ty);
+        if self.target == Target::Hlsl && !matches!(name, "atomicLoad" | "atomicStore") {
+            // HLSL gives back the old value by a parameter, so the call stands alone.
+            let ty = v.ty.clone();
+            return Ok(Ev::new(self.keep(v, "old")?, ty));
+        }
+        Ok(v)
+    }
+
+    fn subgroup(&mut self, callee: &TypeExpr, mut args: Vec<Ev>) -> GpuResult<Ev> {
+        let name = callee.name.as_str();
+        if self.target == Target::Glsl {
+            return self.err("subgroups are not supported on WebGL2");
+        }
+        match name {
+            "subgroupElect" => {
+                self.wants(name, &args, 0)?;
+                Ok(Ev::new(call(callee.clone(), Vec::new()), named("bool")))
+            }
+            "subgroupAll" | "subgroupAny" | "subgroupBallot" => {
+                self.wants(name, &args, 1)?;
+                let a = args.remove(0);
+                let a = self.to_type(a, &named("bool"))?;
+                self.build(callee, vec![a])
+            }
+            _ => {
+                let has_index = matches!(name, "subgroupBroadcast" | "subgroupShuffle");
+                self.wants(name, &args, if has_index { 2 } else { 1 })?;
+                let index = args.split_off(1);
+                let a = args.remove(0);
+                let a = self.concrete(a)?;
+                if is_bool(&a.ty) || !(is_scalar(&a.ty) || vec_size(&a.ty).is_some()) {
+                    return self.no_overload(name, &[a]);
+                }
+                let mut all = vec![a];
+                for i in index {
+                    all.push(self.to_type(i, &named("u32"))?);
+                }
+                self.build(callee, all)
+            }
+        }
+    }
+
+    // -----------------------------------------------------------------------
+    // Textures
+    // -----------------------------------------------------------------------
+
+    /// Texture functions keep the order of the arguments in WGSL. Behind the lowering, levels are
+    /// `f32` for sampling, coordinates for sampling are `f32`, those for loading `i32` or `u32`.
+    fn texture(&mut self, callee: &TypeExpr, args: Vec<Ev>) -> GpuResult<Ev> {
+        let name = callee.name.as_str();
+        let mut args = args.into_iter().peekable();
+        let mut out: Vec<Ev> = Vec::new();
+        if name == "textureGather" {
+            // The first argument picks a component, except for depth textures.
+            if let Some(c) = args.next_if(|a| is_int(&a.ty) && is_scalar(&a.ty)) {
+                let c = self.concrete(c)?;
+                match c.val {
+                    Some(Val::Int(n)) if (0..4).contains(&n) => {}
+                    _ => return self.err("the component of `textureGather` must be 0, 1, 2 or 3"),
+                }
+                out.push(c);
+            }
+        }
+        let Some((t, info)) = args.next().and_then(|t| tex_info(&t.ty).map(|i| (t, i))) else {
+            return self.err(&format!("`{}` needs a texture", name));
+        };
+        if name == "textureGather" && out.is_empty() != info.depth {
+            return self.err("`textureGather` needs a component, except for depth textures");
+        }
+        let shown = display(&t.ty);
+        out.push(t);
+        let wrong = |l: &Lowering| -> GpuResult<Ev> {
+            l.err(&format!("`{}` cannot be used with {}", name, shown))
+        };
+        let gather = name.starts_with("textureGather");
+        let samples = gather || name.starts_with("textureSample");
+        if samples {
+            let compare = name.contains("Compare");
+            let float = info.sample == "f32" || (gather && !compare);
+            if info.multisampled || info.storage.is_some() || !float || (compare && !info.depth) {
+                return wrong(&*self);
+            }
+            if info.depth && matches!(name, "textureSampleBias" | "textureSampleGrad") {
+                return wrong(&*self);
+            }
+            let kind = if compare {
+                "sampler_comparison"
+            } else {
+                "sampler"
+            };
+            match args.next() {
+                Some(s) if s.ty.name == kind => out.push(s),
+                _ => return self.err(&format!("`{}` needs a {} behind the texture", name, kind)),
+            }
+        }
+        let mut next = |l: &Lowering| match args.next() {
+            Some(a) => Ok(a),
+            None => l.err(&format!("`{}` needs more arguments", name)),
+        };
+        let float_coords = shape(info.coords(), named("f32"));
+        match name {
+            "textureNumLevels" if info.storage.is_none() && !info.multisampled => {}
+            "textureNumLayers" if info.arrayed => {}
+            "textureNumSamples" if info.multisampled => {}
+            "textureNumLevels" | "textureNumLayers" | "textureNumSamples" => return wrong(&*self),
+            "textureDimensions" => {
+                if let Ok(level) = next(&*self) {
+                    if info.storage.is_some() || info.multisampled {
+                        return wrong(&*self);
+                    }
+                    out.push(self.integer(level, None)?);
+                }
+            }
+            "textureLoad" => {
+                let c = next(&*self)?;
+                out.push(self.integer(c, Some(info.coords()))?);
+                if info.arrayed {
+                    let layer = next(&*self)?;
+                    out.push(self.integer(layer, None)?);
+                }
+                if let Some((_, access)) = &info.storage {
+                    if access == "write" {
+                        return wrong(&*self);
+                    }
+                } else {
+                    // The level, or the sample.
+                    let level = match next(&*self) {
+                        Ok(v) => v,
+                        Err(_) if !info.multisampled => Self::untyped(Val::Int(0), named("_int")),
+                        Err(e) => return Err(e),
+                    };
+                    out.push(self.integer(level, None)?);
+                }
+            }
+            "textureStore" => {
+                match &info.storage {
+                    Some((_, access)) if access != "read" => {}
+                    _ => return wrong(&*self),
+                }
+                let c = next(&*self)?;
+                out.push(self.integer(c, Some(info.coords()))?);
+                if info.arrayed {
+                    let layer = next(&*self)?;
+                    out.push(self.integer(layer, None)?);
+                }
+                let v = next(&*self)?;
+                out.push(self.to_type(v, &vec_of(4, named(info.sample)))?);
+            }
+            _ => {
+                let c = next(&*self)?;
+                out.push(self.to_type(c, &float_coords)?);
+                if info.arrayed {
+                    let layer = next(&*self)?;
+                    out.push(self.integer(layer, None)?);
+                }
+                match name {
+                    "textureSampleLevel" => {
+                        // The level of a depth texture is an integer in WGSL.
+                        let level = next(&*self)?;
+                        let level = if is_int(&level.ty) {
+                            self.cast_to_f32(level)?
+                        } else {
+                            self.to_type(level, &named("f32"))?
+                        };
+                        out.push(level);
+                    }
+                    "textureSampleBias"
+                    | "textureSampleCompare"
+                    | "textureSampleCompareLevel"
+                    | "textureGatherCompare" => {
+                        let v = next(&*self)?;
+                        out.push(self.to_type(v, &named("f32"))?);
+                    }
+                    "textureSampleGrad" => {
+                        for _ in 0..2 {
+                            let v = next(&*self)?;
+                            out.push(self.to_type(v, &float_coords)?);
+                        }
+                    }
+                    _ => {}
+                }
+                if let Ok(offset) = next(&*self) {
+                    let ty = shape(info.coords(), named("i32"));
+                    if info.dim == crate::shader::types::TexDim::Cube {
+                        return wrong(&*self);
+                    }
+                    let offset = self.to_type(offset, &ty)?;
+                    if offset.val.is_none() {
+                        return self.err("the offset in a texture must be constant");
+                    }
+                    out.push(offset);
+                }
+            }
+        }
+        if args.next().is_some() {
+            return self.err(&format!("too many arguments for `{}`", name));
+        }
+        self.check_glsl_texture(name, &info)?;
+        self.build(callee, out)
+    }
+
+    fn check_glsl_texture(&self, name: &str, info: &TexInfo) -> GpuResult<()> {
+        if self.target != Target::Glsl {
+            return Ok(());
+        }
+        let missing = name.starts_with("textureGather")
+            || matches!(name, "textureNumLevels" | "textureNumSamples")
+            || info.storage.is_some()
+            || info.multisampled;
+        if missing {
+            return self.err(&format!("`{}` with this texture is not supported on WebGL2", name));
+        }
+        Ok(())
+    }
+
+    /// An integer or a vector of `size` integers.
+    fn integer(&mut self, v: Ev, size: Option<u32>) -> GpuResult<Ev> {
+        let v = self.concrete(v)?;
+        let ok = is_int(&v.ty) && v.ty.name != "atomic" && {
+            match size {
+                Some(n) if n > 1 => vec_size(&v.ty) == Some(n),
+                _ => is_scalar(&v.ty),
+            }
+        };
+        if !ok {
+            return self.err(
+                &format!(
+                "expected {} whole numbers, found {}",
+                size.unwrap_or(1),
+                display(&v.ty)
+            ),
+            );
+        }
+        Ok(v)
+    }
+
+    fn cast_to_f32(&mut self, v: Ev) -> GpuResult<Ev> {
+        if v.ty.name.starts_with('_') {
+            return self.to_type(v, &named("f32"));
+        }
+        Ok(Ev::new(call(named("f32"), vec![v.e]), named("f32")))
+    }
+
+    // -----------------------------------------------------------------------
+    // Builtins which a target language does not have
+    // -----------------------------------------------------------------------
+
+    /// Calls the builtin, or a function written in WGSL where the target has none. The arguments
+    /// are lowered and have their final types.
+    fn replaced(&mut self, name: &str, args: Vec<Ev>) -> GpuResult<Ev> {
+        let ty = args[0].ty.clone();
+        let native = match name {
+            "modf" | "frexp" | "dot" => false,
+            "countLeadingZeros" | "countTrailingZeros" => {
+                !matches!(self.target, Target::Spirv | Target::Glsl)
+            }
+            "pack2x16snorm" | "pack2x16unorm" | "pack2x16float" | "unpack2x16snorm"
+            | "unpack2x16unorm" | "unpack2x16float" => true,
+            // Metal and Vulkan leave it undefined when the bits reach over the end.
+            "extractBits" | "insertBits" if self.target != Target::Hlsl => {
+                let bits: Option<i64> = args[args.len() - 2..]
+                    .iter()
+                    .map(|a| match a.val {
+                        Some(Val::Int(n)) => Some(n),
+                        _ => None,
+                    })
+                    .sum();
+                self.target != Target::Glsl && bits.is_some_and(|n| n <= 32)
+            }
+            _ => self.target != Target::Glsl,
+        };
+        if native {
+            return self.build(&named(name), args);
+        }
+        let key = format!("_wgsl_{}_{}", name, type_key(&ty));
+        let has_counts = self.target != Target::Glsl;
+        let Some(source) = helper_source(name, &key, &ty, has_counts) else {
+            return self.err(&format!("`{}` is not supported on this system", name));
+        };
+        // A helper may use others.
+        for used in helper_uses(name, &ty) {
+            let args = vec![Ev::new(call(ty.clone(), Vec::new()), ty.clone())];
+            self.replaced(used, args)?;
+        }
+        self.add_helper(&key, &source)?;
+        let result = match name {
+            "modf" | "frexp" => named(&format!("{}_result", key)),
+            "dot" => scalar_of(&ty).clone(),
+            _ => {
+                let types: Vec<TypeExpr> = args.iter().map(|a| a.ty.clone()).collect();
+                match builtin_type(&named(name), &types) {
+                    Some(t) => t,
+                    None => return self.no_overload(name, &args),
+                }
+            }
+        };
+        Ok(Ev::new(
+            call(named(&key), args.into_iter().map(|a| a.e).collect()),
+            result,
+        ))
+    }
+}
+
+/// `vecN<scalar>`, or the scalar for one component.
+fn shape(size: u32, scalar: TypeExpr) -> TypeExpr {
+    if size == 1 {
+        scalar
+    } else {
+        vec_of(size, scalar)
+    }
+}
+
+fn element_of_pointer(ty: &TypeExpr) -> Option<&TypeExpr> {
+    match (ty.name.as_str(), ty.generics.get(1)) {
+        ("ptr", Some(TypeArg::Type(t))) => Some(t),
+        _ => None,
+    }
+}
+
+/// The scalar that a vector was made of by `splat`.
+fn unsplat(v: Ev) -> Ev {
+    let ty = scalar_of(&v.ty).clone();
+    let val = match v.val {
+        Some(Val::List(items)) => items.into_iter().next(),
+        other => other,
+    };
+    let e = match v.e {
+        Expr::Call {
+            ref callee,
+            ref args,
+        } if args.len() == 1 && vec_size(callee).is_some() && root(&v.e).is_none() => {
+            args[0].clone()
+        }
+        e => e,
+    };
+    Ev { e, ty, val }
+}
+
+/// Other functions that the helper for `name` calls.
+fn helper_uses(name: &str, _ty: &TypeExpr) -> &'static [&'static str] {
+    match name {
+        "countLeadingZeros" | "countTrailingZeros" | "firstLeadingBit" | "firstTrailingBit" => {
+            &["countOneBits"]
+        }
+        _ => &[],
+    }
+}
+
+/// WGSL for the builtin `name` on values of type `ty`, under the name `key`. `has_counts` tells
+/// that the target has `countOneBits`.
+fn helper_source(name: &str, key: &str, ty: &TypeExpr, has_counts: bool) -> Option<String> {
+    let t = display(ty);
+    let of = |scalar: &str| display(&with_scalar(ty, named(scalar)));
+    let (u, i, f) = (of("u32"), of("i32"), of("f32"));
+    let count = if has_counts {
+        "countOneBits".to_string()
+    } else {
+        format!("_wgsl_countOneBits_{}", type_key(ty))
+    };
+    Some(match name {
+        "modf" => {
+            format!(
+            "struct {key}_result {{ fract: {t}, whole: {t} }}
+fn {key}(x: {t}) -> {key}_result {{
+    let whole = trunc(x);
+    return {key}_result(x - whole, whole);
+}}"
+        )
+        }
+        // Numbers below the smallest normal one count as zero, which WGSL allows.
+        "frexp" => {
+            format!(
+            "struct {key}_result {{ fract: {t}, exp: {i} }}
+fn {key}(x: {t}) -> {key}_result {{
+    let bits = bitcast<{u}>(x);
+    let e = (bits >> {u}(23u)) & {u}(255u);
+    let zero = e == {u}(0u);
+    let fract = bitcast<{t}>((bits & {u}(0x807fffffu)) | {u}(0x3f000000u));
+    return {key}_result(select(fract, x, zero), select({i}(e) - {i}(126), {i}(0), zero));
+}}"
+        )
+        }
+        "dot" => {
+            let parts: Vec<String> = "xyzw"
+                .chars()
+                .take(vec_size(ty)? as usize)
+                .map(|c| format!("a.{c} * b.{c}"))
+                .collect();
+            format!(
+                "fn {key}(a: {t}, b: {t}) -> {} {{ return {}; }}",
+                display(scalar_of(ty)),
+                parts.join(" + ")
+            )
+        }
+        "countOneBits" => {
+            format!(
+            "fn {key}(x: {t}) -> {t} {{
+    var v = {u}(x);
+    v = v - ((v >> {u}(1u)) & {u}(0x55555555u));
+    v = (v & {u}(0x33333333u)) + ((v >> {u}(2u)) & {u}(0x33333333u));
+    v = (v + (v >> {u}(4u))) & {u}(0x0f0f0f0fu);
+    return {t}((v * {u}(0x01010101u)) >> {u}(24u));
+}}"
+        )
+        }
+        "countTrailingZeros" => {
+            format!(
+            "fn {key}(x: {t}) -> {t} {{ return {count}(~x & (x - {t}(1))); }}"
+        )
+        }
+        "firstTrailingBit" => {
+            format!(
+            "fn {key}(x: {t}) -> {t} {{
+    return select({count}(~x & (x - {t}(1))), ~{t}(0), x == {t}(0));
+}}"
+        )
+        }
+        "countLeadingZeros" | "firstLeadingBit" => {
+            let signed = scalar_of(ty).name == "i32";
+            let start = if name == "firstLeadingBit" && signed {
+                format!("{u}(select(x, ~x, x < {t}(0)))")
+            } else {
+                format!("{u}(x)")
+            };
+            let result = if name == "firstLeadingBit" {
+                format!("{count}({t}(v)) - {t}(1)")
+            } else {
+                format!("{t}(32) - {count}({t}(v))")
+            };
+            format!(
+                "fn {key}(x: {t}) -> {t} {{
+    var v = {start};
+    v = v | (v >> {u}(1u));
+    v = v | (v >> {u}(2u));
+    v = v | (v >> {u}(4u));
+    v = v | (v >> {u}(8u));
+    v = v | (v >> {u}(16u));
+    return {result};
+}}"
+            )
+        }
+        "reverseBits" => {
+            format!(
+            "fn {key}(x: {t}) -> {t} {{
+    var v = {u}(x);
+    v = ((v >> {u}(1u)) & {u}(0x55555555u)) | ((v & {u}(0x55555555u)) << {u}(1u));
+    v = ((v >> {u}(2u)) & {u}(0x33333333u)) | ((v & {u}(0x33333333u)) << {u}(2u));
+    v = ((v >> {u}(4u)) & {u}(0x0f0f0f0fu)) | ((v & {u}(0x0f0f0f0fu)) << {u}(4u));
+    v = ((v >> {u}(8u)) & {u}(0x00ff00ffu)) | ((v & {u}(0x00ff00ffu)) << {u}(8u));
+    return {t}((v >> {u}(16u)) | (v << {u}(16u)));
+}}"
+        )
+        }
+        "extractBits" => {
+            format!(
+            "fn {key}(e: {t}, offset: u32, count: u32) -> {t} {{
+    let o = min(offset, 32u);
+    let c = min(count, 32u - o);
+    if c == 0u {{ return {t}(0); }}
+    return (e << {u}(32u - o - c)) >> {u}(32u - c);
+}}"
+        )
+        }
+        "insertBits" => {
+            format!(
+            "fn {key}(e: {t}, n: {t}, offset: u32, count: u32) -> {t} {{
+    let o = min(offset, 32u);
+    let c = min(count, 32u - o);
+    if c == 0u {{ return e; }}
+    let mask = {u}((0xffffffffu >> (32u - c)) << o);
+    return {t}((({u}(n) << {u}(o)) & mask) | ({u}(e) & ~mask));
+}}"
+        )
+        }
+        "ldexp" => {
+            format!(
+            "fn {key}(x: {t}, e: {i}) -> {t} {{
+    let limited = clamp(e, {i}(-252), {i}(254));
+    let first = limited / {i}(2);
+    let a = bitcast<{f}>((first + {i}(127)) << {u}(23u));
+    let b = bitcast<{f}>((limited - first + {i}(127)) << {u}(23u));
+    return x * a * b;
+}}"
+        )
+        }
+        "quantizeToF16" => {
+            let parts: Vec<String> = match vec_size(ty) {
+                Some(n) => "xyzw"
+                    .chars()
+                    .take(n as usize)
+                    .map(|c| format!("x.{c}"))
+                    .collect(),
+                None => vec!["x".to_string()],
+            };
+            let parts: Vec<String> = parts
+                .iter()
+                .map(|p| format!("unpack2x16float(pack2x16float(vec2<f32>({p}, 0.0))).x"))
+                .collect();
+            format!("fn {key}(x: {t}) -> {t} {{ return {t}({}); }}", parts.join(", "))
+        }
+        "pack4x8unorm" => {
+            format!(
+            "fn {key}(x: {t}) -> u32 {{
+    let v = vec4<u32>(floor(clamp(x, {t}(0.0), {t}(1.0)) * 255.0 + 0.5));
+    return v.x | (v.y << 8u) | (v.z << 16u) | (v.w << 24u);
+}}"
+        )
+        }
+        "pack4x8snorm" => {
+            format!(
+            "fn {key}(x: {t}) -> u32 {{
+    let v = vec4<u32>(vec4<i32>(floor(clamp(x, {t}(-1.0), {t}(1.0)) * 127.0 + 0.5))) & vec4<u32>(255u);
+    return v.x | (v.y << 8u) | (v.z << 16u) | (v.w << 24u);
+}}"
+        )
+        }
+        "unpack4x8unorm" => {
+            format!(
+            "fn {key}(x: u32) -> vec4<f32> {{
+    return vec4<f32>(vec4<u32>(x & 255u, (x >> 8u) & 255u, (x >> 16u) & 255u, x >> 24u)) / 255.0;
+}}"
+        )
+        }
+        "unpack4x8snorm" => {
+            format!(
+            "fn {key}(x: u32) -> vec4<f32> {{
+    let v = vec4<i32>(vec4<u32>(x << 24u, x << 16u, x << 8u, x)) >> vec4<u32>(24u);
+    return max(vec4<f32>(v) / 127.0, vec4<f32>(-1.0));
+}}"
+        )
+        }
+        _ => return None,
+    })
+}

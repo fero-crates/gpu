@@ -1,4 +1,4 @@
-//! WGSL AST -> Apple Metal Shading Language (MSL) backend.
+//! Lowered WGSL -> Apple Metal Shading Language (MSL) backend.
 
 use std::{collections::HashMap, fmt::Write};
 
@@ -6,25 +6,19 @@ use crate::{
     error::{GpuError, GpuResult},
     shader::{
         MslSlot, SlotKind,
+        lower::root,
         parser::{
-            AddressSpace, Attr, Expr, FuncDecl, GlobalVar, Module, ShaderStage, Stmt, StructDecl,
-            TypeArg, TypeExpr, parse_u32_lit,
+            AddressSpace, Expr, FuncDecl, GlobalVar, Module, ShaderStage, Stmt, StructDecl,
+            TypeArg, TypeExpr,
+        },
+        types::{
+            IoVar, TexDim, Types, array_stride, attr_u32, element, entry_inputs, entry_outputs,
+            field_offset, find_struct, is_float, is_runtime_array, is_type_name, layout, mat_size,
+            round_up, struct_layout, tex_info, unsupported, vec_size,
         },
         zero::{collect_stmt_refs, compute_helper_globals_for},
     },
 };
-
-struct MslCtx<'a> {
-    structs: &'a [StructDecl],
-    helper_globals: &'a HashMap<String, Vec<String>>,
-    globals: &'a [GlobalVar],
-    slots: &'a [MslSlot],
-    helpers: &'a [String],
-    /// The module calls `arrayLength`: every function gets the sizes of the bound buffers.
-    uses_sizes: bool,
-    /// Fields with a packed type; reading one gives the packed vector, not a `float3`.
-    packed: Vec<String>,
-}
 
 /// Result of translating WGSL into Apple MSL.
 pub(crate) struct MslTranslation {
@@ -77,10 +71,10 @@ fn assign_slots(globals: &[GlobalVar]) -> GpuResult<Vec<MslSlot>> {
         SlotKind::Sampler => SAMPLER_SLOTS,
     };
     for g in globals.iter() {
-        let Some(binding) = get_attr_u32(&g.attrs, "binding") else {
+        let Some(binding) = attr_u32(&g.attrs, "binding") else {
             continue;
         };
-        let group = get_attr_u32(&g.attrs, "group").unwrap_or(0);
+        let group = attr_u32(&g.attrs, "group").unwrap_or(0);
         let (kind, count) = slot_kind(&g.ty);
         let slot = kind.natural(group, binding);
         if count <= limit(kind) && slot <= limit(kind) - count && free(&taken, kind, slot, count) {
@@ -119,65 +113,242 @@ fn assign_slots(globals: &[GlobalVar]) -> GpuResult<Vec<MslSlot>> {
     Ok(slots)
 }
 
-/// WGSL allows these names, but in MSL they are keywords, types, macros or the functions which
-/// this backend emits calls to.
+/// WGSL allows these names, but in MSL they are keywords, types, macros or functions of the
+/// standard library, which would make calls ambiguous.
 pub(crate) const MSL_RESERVED: &[&str] = &[
+    "HUGE_VALF",
+    "INFINITY",
+    "MAXFLOAT",
+    "M_PI_F",
+    "M_PI_H",
+    "NAN",
+    "NULL",
+    "absdiff",
     "access",
+    "acospi",
+    "address",
+    "addsat",
+    "alignas",
+    "alignof",
+    "and",
+    "and_eq",
+    "as_type",
+    "asinpi",
+    "asm",
+    "atan2pi",
+    "atanpi",
+    "atomic_bool",
+    "atomic_int",
+    "atomic_uint",
+    "auto",
+    "bias",
+    "bitand",
+    "bitor",
     "bool2",
     "bool3",
     "bool4",
+    "catch",
     "char",
+    "char2",
+    "char3",
+    "char4",
+    "class",
     "clz",
+    "compl",
+    "component",
+    "const_cast",
     "constant",
+    "constexpr",
+    "coord",
+    "copysign",
+    "cospi",
     "ctz",
+    "decltype",
+    "delete",
+    "depth2d",
     "device",
     "dfdx",
     "dfdy",
+    "discard_fragment",
+    "distance_squared",
+    "divide",
     "double",
+    "dynamic_cast",
+    "enum",
+    "exp10",
+    "explicit",
+    "export",
+    "extern",
     "extract_bits",
+    "fabs",
     "faceforward",
+    "fdim",
+    "filter",
     "float",
     "float2",
+    "float2x2",
+    "float2x3",
+    "float2x4",
     "float3",
+    "float3x2",
+    "float3x3",
+    "float3x4",
     "float4",
+    "float4x2",
+    "float4x3",
+    "float4x4",
+    "fmax",
+    "fmax3",
+    "fmedian3",
+    "fmin",
+    "fmin3",
+    "fmod",
     "fragment",
+    "friend",
+    "goto",
+    "gradient2d",
+    "gradient3d",
+    "gradientcube",
+    "hadd",
     "half",
     "half2",
     "half3",
     "half4",
+    "ilogb",
+    "inline",
     "insert_bits",
     "int",
+    "int16_t",
     "int2",
     "int3",
+    "int32_t",
     "int4",
+    "int64_t",
+    "int8_t",
+    "interpolant",
+    "intersection",
+    "is_function_constant_defined",
+    "isfinite",
+    "isinf",
+    "isnan",
+    "isnormal",
+    "isordered",
+    "isunordered",
     "kernel",
+    "length_squared",
     "level",
+    "log10",
     "long",
+    "mad24",
+    "madhi",
+    "madsat",
+    "matrix",
+    "max3",
+    "median3",
+    "mem_flags",
+    "mesh",
     "metal",
+    "min3",
+    "min_lod_clamp",
+    "mul24",
+    "mulhi",
+    "mutable",
+    "namespace",
+    "nan",
+    "new",
+    "nextafter",
+    "noexcept",
+    "norm",
+    "not",
+    "not_eq",
+    "nullptr",
     "object",
+    "operator",
+    "or",
+    "or_eq",
+    "packed_float2",
+    "packed_float3",
+    "packed_float4",
+    "patch",
+    "payload",
     "popcount",
+    "powr",
+    "private",
+    "protected",
+    "ptrdiff_t",
+    "public",
+    "quad",
     "ray_data",
+    "register",
+    "reinterpret_cast",
     "reverse_bits",
+    "rhadd",
     "rint",
+    "rotate",
     "rsqrt",
+    "sampler",
     "short",
+    "short2",
+    "short3",
+    "short4",
+    "signbit",
     "signed",
+    "simd_all",
+    "simd_any",
+    "simd_max",
+    "simd_min",
+    "simd_sum",
+    "sincos",
+    "sinpi",
+    "size_t",
+    "sizeof",
+    "static",
+    "static_assert",
+    "static_cast",
+    "subsat",
+    "tanpi",
+    "template",
+    "texture2d",
+    "this",
     "thread",
     "threadgroup",
     "threadgroup_imageblock",
+    "throw",
+    "try",
+    "typedef",
+    "typeid",
+    "typename",
     "uchar",
+    "uchar2",
+    "uchar3",
+    "uchar4",
     "uint",
+    "uint16_t",
     "uint2",
     "uint3",
+    "uint32_t",
     "uint4",
+    "uint64_t",
+    "uint8_t",
     "ulong",
+    "union",
     "unsigned",
     "ushort",
+    "ushort2",
+    "ushort3",
+    "ushort4",
+    "using",
+    "vec",
     "vertex",
+    "virtual",
+    "visible",
     "void",
+    "volatile",
+    "wchar_t",
+    "xor",
+    "xor_eq",
 ];
 
-/// Translates a parsed WGSL [`Module`] into Apple Metal Shading Language (MSL).
 /// WGSL builtins that have no direct Metal Shading Language counterpart.
 const MSL_PRELUDE: &str = r#"// fero-gpu prelude: WGSL builtins without an MSL counterpart
 template <typename T> inline T __fero_radians(T d) { return d * T(0.017453292519943295); }
@@ -234,6 +405,11 @@ pub(crate) fn entry_name(name: &str) -> &str {
     if name == "main" { "_wgsl_main" } else { name }
 }
 
+/// `T{}`, zero for every type.
+fn zero(ty: &str) -> String {
+    format!("{}{{}}", ty)
+}
+
 fn calls_array_length(module: &Module) -> bool {
     let target = ["arrayLength".to_string()];
     module.functions.iter().any(|f| {
@@ -252,42 +428,66 @@ fn calls_array_length(module: &Module) -> bool {
 
 /// The slot of a resource.
 fn slot_of(g: &GlobalVar, slots: &[MslSlot]) -> Option<u32> {
-    let group = get_attr_u32(&g.attrs, "group").unwrap_or(0);
-    let binding = get_attr_u32(&g.attrs, "binding")?;
+    let group = attr_u32(&g.attrs, "group").unwrap_or(0);
+    let binding = attr_u32(&g.attrs, "binding")?;
     slots
         .iter()
         .find(|s| s.group == group && s.binding == binding)
         .map(|s| s.slot)
 }
 
-/// `arrayLength(&buffer)` or `arrayLength(&buffer.last_field)`, from the size of the binding.
-fn emit_array_length(pointer: &Expr, ctx: &MslCtx) -> String {
-    let place = match pointer {
-        Expr::Unary { op, expr } if op == "&" => expr.as_ref(),
-        other => other,
-    };
-    let root = match place {
-        Expr::Field { base, .. } => base.as_ref(),
-        other => other,
-    };
-    let global = match root {
-        Expr::Ident(name) => ctx.globals.iter().find(|g| &g.name == name),
-        _ => None,
-    };
-    let Some(g) = global else {
-        return "0u".to_string();
-    };
-    let slot = slot_of(g, ctx.slots).unwrap_or(0);
-    let p = emit_expr(place, ctx);
-    match place {
-        Expr::Field { .. } => {
-            let r = emit_expr(root, ctx);
-            format!(
-                "((({SIZES_NAME}[{slot}]) - uint((device const uchar*)(&{p}) - (device const uchar*)(&{r}))) / uint(sizeof({p}[0])))"
-            )
+/// How the fields of a struct in a buffer are declared, so that they lie where WGSL puts them.
+struct Placement {
+    /// Fields of type `packed_float3` and the like: an MSL `float3` takes 16 bytes, but in WGSL
+    /// the next field can start in its last 4 bytes.
+    packed: Vec<bool>,
+    /// Unused bytes in front of each field, and behind the last one.
+    gaps: Vec<u64>,
+}
+
+fn placement(st: &StructDecl, structs: &[StructDecl]) -> Option<Placement> {
+    let (offsets, _, size) = struct_layout(st, structs)?;
+    let mut packed = Vec::with_capacity(st.fields.len());
+    let mut gaps = Vec::with_capacity(st.fields.len() + 1);
+    let mut end = 0u64;
+    let mut align = 1u64;
+    for (i, f) in st.fields.iter().enumerate() {
+        let (a, mut bytes) = layout(&f.ty, structs)?;
+        let next = offsets.get(i + 1).copied().unwrap_or(size);
+        let mut is_packed = false;
+        if vec_size(&f.ty) == Some(3) {
+            is_packed = next < offsets[i] + round_up(bytes, a);
+            if !is_packed {
+                bytes = round_up(bytes, a);
+            }
         }
-        _ => format!("({SIZES_NAME}[{slot}] / uint(sizeof({p}[0])))"),
+        packed.push(is_packed);
+        gaps.push(if round_up(end, a) == offsets[i] {
+            0
+        } else {
+            offsets[i] - end
+        });
+        end = offsets[i] + bytes;
+        align = align.max(a);
     }
+    gaps.push(if round_up(end, align) >= size {
+        0
+    } else {
+        size - end
+    });
+    Some(Placement { packed, gaps })
+}
+
+struct Msl<'a> {
+    module: &'a Module,
+    types: Types<'a>,
+    slots: &'a [MslSlot],
+    /// The variables of the module that each function uses, itself or by its calls.
+    uses: &'a HashMap<String, Vec<String>>,
+    /// The structs which are in buffers.
+    placements: &'a HashMap<String, Placement>,
+    /// The module calls `arrayLength`: every function gets the sizes of the bound buffers.
+    uses_sizes: bool,
 }
 
 pub(crate) fn emit_msl(module: &Module) -> GpuResult<MslTranslation> {
@@ -296,987 +496,905 @@ pub(crate) fn emit_msl(module: &Module) -> GpuResult<MslTranslation> {
     out.push_str(MSL_PRELUDE);
 
     let slots = assign_slots(&module.globals)?;
-    let helper_globals = compute_helper_globals(module);
-    let helpers: Vec<String> = module
-        .functions
-        .iter()
-        .filter(|f| f.stage == ShaderStage::Helper)
-        .map(|f| f.name.clone())
-        .collect();
-    let ctx = MslCtx {
-        structs: &module.structs,
-        helper_globals: &helper_globals,
-        globals: &module.globals,
+    let mut placements = HashMap::new();
+    for g in module.globals.iter() {
+        if matches!(
+            g.space,
+            AddressSpace::Uniform | AddressSpace::StorageRead | AddressSpace::StorageReadWrite
+        ) {
+            collect_placements(&g.ty, module, &mut placements);
+        }
+    }
+    // Every function gets what it uses as parameters, the bodies of the entry points too.
+    let mut all_helpers = module.clone();
+    for f in all_helpers.functions.iter_mut() {
+        f.stage = ShaderStage::Helper;
+    }
+    let forwardable: Vec<&GlobalVar> = module.globals.iter().collect();
+    let uses = compute_helper_globals_for(&all_helpers, &forwardable);
+    let mut m = Msl {
+        module,
+        types: Types { module, func: None },
         slots: &slots,
-        helpers: &helpers,
+        uses: &uses,
+        placements: &placements,
         uses_sizes: calls_array_length(module),
-        packed: packed_fields(module),
     };
 
-    // Determine which structs are used as vertex inputs (attributes) vs inter-stage.
-    let mut vertex_input_structs: Vec<String> = Vec::new();
-    for f in module.functions.iter() {
-        if f.stage == ShaderStage::Vertex {
-            for p in f.params.iter() {
-                if !has_builtin(&p.attrs) && !has_location(&p.attrs) {
-                    vertex_input_structs.push(p.ty.name.clone());
-                }
-            }
-        }
-    }
-
-    let fragment_outputs: Vec<String> = module
-        .functions
-        .iter()
-        .filter(|f| f.stage == ShaderStage::Fragment)
-        .filter_map(|f| f.ret_ty.as_ref().map(|t| t.name.clone()))
-        .collect();
-
-    // Type aliases
-    for a in module.aliases.iter() {
-        out.push_str("using ");
-        out.push_str(&a.name);
-        out.push_str(" = ");
-        out.push_str(&msl_type(&a.ty));
-        out.push_str(";\n");
-    }
-    if !module.aliases.is_empty() {
-        out.push('\n');
-    }
-
-    // Struct definitions
     for st in module.structs.iter() {
-        let role = if vertex_input_structs.iter().any(|n| n == &st.name) {
-            StructRole::VertexInput
-        } else if fragment_outputs.iter().any(|n| n == &st.name) {
-            StructRole::FragmentOutput
-        } else {
-            StructRole::Other
-        };
-        emit_struct(&mut out, st, role, module);
+        m.struct_decl(&mut out, st)?;
         out.push('\n');
     }
 
-    // Module-level constants
     for c in module.consts.iter() {
-        out.push_str("constant ");
-        if let Some(ref ty) = c.ty {
-            out.push_str(&msl_type(ty));
-        } else {
-            out.push_str("auto");
+        if let (Some(ty), Some(value)) = (&c.ty, &c.value) {
+            let _ = writeln!(out, "constant {} {} = {};", msl_type(ty)?, c.name, m.expr(value)?);
         }
-        out.push(' ');
-        out.push_str(&c.name);
-        out.push_str(" = ");
-        out.push_str(&emit_expr(&c.value, &ctx));
-        out.push_str(";\n");
     }
     if !module.consts.is_empty() {
         out.push('\n');
     }
 
-    // Functions & entry points
     let mut workgroup_sizes = HashMap::new();
     for f in module.functions.iter() {
+        m.types = Types {
+            module,
+            func: Some(f),
+        };
         if f.stage == ShaderStage::Compute {
             workgroup_sizes.insert(f.name.clone(), f.workgroup_size);
         }
-        emit_func(&mut out, f, module, &ctx);
+        m.function(&mut out, f)?;
         out.push('\n');
+        if f.stage != ShaderStage::Helper {
+            m.entry_point(&mut out, f)?;
+            out.push('\n');
+        }
     }
 
     Ok(MslTranslation {
         source: out,
         workgroup_sizes,
-        uses_sizes: ctx.uses_sizes,
+        uses_sizes: m.uses_sizes,
         slots,
     })
 }
 
-fn is_forwardable_global(g: &GlobalVar) -> bool {
-    g.space == AddressSpace::Workgroup || emit_global_param_inner(g, None).is_some()
-}
-
-fn compute_helper_globals(module: &Module) -> HashMap<String, Vec<String>> {
-    let forwardable: Vec<&GlobalVar> = module
-        .globals
-        .iter()
-        .filter(|g| is_forwardable_global(g))
-        .collect();
-    compute_helper_globals_for(module, &forwardable)
-}
-
-/// What the `@location` fields of a struct stand for.
-#[derive(Clone, Copy, PartialEq)]
-enum StructRole {
-    VertexInput,
-    FragmentOutput,
-    /// Passed between the stages, or without locations.
-    Other,
-}
-
-/// `ty` with aliases replaced by what they stand for.
-fn resolved<'a>(ty: &'a TypeExpr, module: &'a Module) -> &'a TypeExpr {
-    let mut t = ty;
-    while let Some(a) = module.aliases.iter().find(|a| a.name == t.name) {
-        t = &a.ty;
-    }
-    t
-}
-
-/// Whether WGSL aligns `ty` to 4 bytes, so that it can start right behind a `vec3`.
-fn aligned_to_4(ty: &TypeExpr, module: &Module) -> bool {
-    let t = resolved(ty, module);
-    match t.name.as_str() {
-        "f32" | "i32" | "u32" | "atomic" => true,
-        "array" => matches!(t.generics.first(), Some(TypeArg::Type(e)) if aligned_to_4(e, module)),
-        name => module
-            .structs
-            .iter()
-            .find(|s| s.name == name)
-            .is_some_and(|s| s.fields.iter().all(|f| aligned_to_4(&f.ty, module))),
-    }
-}
-
-/// The packed MSL type of field `i`, if it needs one. An MSL `float3` takes 16 bytes, but in WGSL
-/// a scalar behind a `vec3<f32>` fills its last 4 bytes.
-fn packed_type(st: &StructDecl, i: usize, module: &Module) -> Option<&'static str> {
-    if st
-        .fields
-        .iter()
-        .any(|f| has_builtin(&f.attrs) || has_location(&f.attrs))
-    {
-        return None;
-    }
-    let next = st.fields.get(i + 1)?;
-    if !aligned_to_4(&next.ty, module) {
-        return None;
-    }
-    match msl_type(resolved(&st.fields[i].ty, module)).as_str() {
-        "float3" => Some("packed_float3"),
-        "int3" => Some("packed_int3"),
-        "uint3" => Some("packed_uint3"),
-        _ => None,
-    }
-}
-
-/// The names of all fields with a packed type.
-fn packed_fields(module: &Module) -> Vec<String> {
-    let mut names = Vec::new();
-    for st in module.structs.iter() {
-        for (i, f) in st.fields.iter().enumerate() {
-            if packed_type(st, i, module).is_some() && !names.contains(&f.name) {
-                names.push(f.name.clone());
-            }
+fn collect_placements(ty: &TypeExpr, module: &Module, out: &mut HashMap<String, Placement>) {
+    if ty.name == "array" {
+        if let Some(e) = element(ty) {
+            collect_placements(e, module, out);
         }
+        return;
     }
-    names
+    let Some(st) = find_struct(&module.structs, &ty.name) else {
+        return;
+    };
+    if let Some(p) = placement(st, &module.structs) {
+        out.insert(st.name.clone(), p);
+    }
+    for f in st.fields.iter() {
+        collect_placements(&f.ty, module, out);
+    }
 }
 
-fn emit_struct(out: &mut String, st: &StructDecl, role: StructRole, module: &Module) {
-    out.push_str("struct ");
-    out.push_str(&st.name);
-    out.push_str(" {\n");
-    for (i, field) in st.fields.iter().enumerate() {
-        out.push_str("    ");
-        if let Some(packed) = packed_type(st, i, module) {
-            out.push_str("alignas(16) ");
-            out.push_str(packed);
-        } else {
-            out.push_str(&msl_type(&field.ty));
-        }
-        out.push(' ');
-        out.push_str(&field.name);
-        if let Some(b) = get_builtin(&field.attrs) {
-            out.push_str(" [[");
-            out.push_str(map_builtin_attr(b));
-            out.push_str("]]");
-        } else if let Some(loc) = get_location(&field.attrs) {
-            let _ = match role {
-                StructRole::VertexInput => write!(out, " [[attribute({})]]", loc),
-                StructRole::FragmentOutput => write!(out, " [[color({})]]", loc),
-                StructRole::Other => write!(out, " [[user(loc{})]]", loc),
-            };
-        }
-        if has_flat_interpolate(&field.attrs) {
-            out.push_str(" [[flat]]");
-        }
-        out.push_str(";\n");
-    }
-    out.push_str("};\n");
-}
-
-fn emit_func(out: &mut String, f: &FuncDecl, module: &Module, ctx: &MslCtx) {
-    // Metal requires [[attribute(N)]] / [[user(locN)]] inputs on vertex/fragment entry points to
-    // live inside a [[stage_in]] struct rather than bare function parameters.
-    let mut bare_loc_params: Vec<(String, String, u32, bool)> = Vec::new();
-    if f.stage == ShaderStage::Vertex || f.stage == ShaderStage::Fragment {
-        for p in f.params.iter() {
-            if !has_builtin(&p.attrs) && !is_struct_name(&p.ty.name, &module.structs) {
-                if let Some(loc) = get_location(&p.attrs) {
-                    bare_loc_params.push((
-                        p.name.clone(),
-                        msl_type(&p.ty),
-                        loc,
-                        has_flat_interpolate(&p.attrs),
-                    ));
-                }
-            }
-        }
-    }
-    if !bare_loc_params.is_empty() {
-        let _ = writeln!(out, "struct __stage_in_{} {{", f.name);
-        for (pname, pty, loc, is_flat) in bare_loc_params.iter() {
-            let attr = if f.stage == ShaderStage::Vertex {
-                format!("[[attribute({})]]", loc)
-            } else {
-                format!("[[user(loc{})]]", loc)
-            };
-            let flat = if *is_flat { " [[flat]]" } else { "" };
-            let _ = writeln!(out, "    {} {} {}{};", pty, pname, attr, flat);
-        }
-        out.push_str("};\n");
-    }
-
-    match f.stage {
-        ShaderStage::Vertex => out.push_str("vertex "),
-        ShaderStage::Fragment => out.push_str("fragment "),
-        ShaderStage::Compute => out.push_str("kernel "),
-        ShaderStage::Helper => {}
-    }
-
-    if let Some(ref rt) = f.ret_ty {
-        out.push_str(&msl_type(rt));
+/// The name of the function with the body of an entry point.
+fn inner_name(f: &FuncDecl) -> String {
+    if f.stage == ShaderStage::Helper {
+        f.name.clone()
     } else {
-        out.push_str("void");
+        format!("_wgsl_body_{}", f.name)
     }
-    out.push(' ');
-    out.push_str(entry_name(&f.name));
-    out.push('(');
-
-    let mut params = Vec::new();
-    if !bare_loc_params.is_empty() {
-        params.push(format!("__stage_in_{} __stage_in [[stage_in]]", f.name));
-    }
-    for p in f.params.iter() {
-        if !bare_loc_params.is_empty()
-            && !has_builtin(&p.attrs)
-            && !is_struct_name(&p.ty.name, &module.structs)
-            && has_location(&p.attrs)
-        {
-            continue;
-        }
-        let mut s = String::new();
-        s.push_str(&msl_type(&p.ty));
-        s.push(' ');
-        s.push_str(&p.name);
-        if let Some(b) = get_builtin(&p.attrs) {
-            s.push_str(" [[");
-            s.push_str(map_builtin_attr(b));
-            s.push_str("]]");
-        } else if (f.stage == ShaderStage::Vertex || f.stage == ShaderStage::Fragment)
-            && is_struct_name(&p.ty.name, &module.structs)
-        {
-            s.push_str(" [[stage_in]]");
-        }
-        params.push(s);
-    }
-
-    // Inject @group/@binding module globals into entry-point parameter list,
-    // or forward referenced globals as untagged parameters into helper functions.
-    if f.stage != ShaderStage::Helper {
-        for g in module.globals.iter() {
-            if let Some(pstr) = emit_global_param_inner(g, Some(ctx.slots)) {
-                params.push(pstr);
-            }
-        }
-    } else if let Some(fwd) = ctx.helper_globals.get(&f.name) {
-        for gname in fwd.iter() {
-            if let Some(g) = module.globals.iter().find(|x| &x.name == gname) {
-                if g.space == AddressSpace::Workgroup {
-                    params.push(format!("threadgroup {}& {}", msl_type(&g.ty), g.name));
-                } else if let Some(pstr) = emit_global_param_inner(g, None) {
-                    params.push(pstr);
-                }
-            }
-        }
-    }
-
-    if ctx.uses_sizes {
-        params.push(if f.stage == ShaderStage::Helper {
-            format!("constant uint* {}", SIZES_NAME)
-        } else {
-            format!("constant uint* {} [[buffer({})]]", SIZES_NAME, SIZES_SLOT)
-        });
-    }
-
-    out.push_str(&params.join(", "));
-    out.push_str(") {\n");
-    for (pname, pty, _, _) in bare_loc_params.iter() {
-        let _ = writeln!(out, "    const {} {} = __stage_in.{};", pty, pname, pname);
-    }
-    if f.stage == ShaderStage::Compute {
-        for g in module.globals.iter() {
-            if g.space == AddressSpace::Workgroup {
-                let _ = writeln!(out, "    threadgroup {} {};", msl_type(&g.ty), g.name);
-            }
-        }
-    }
-    for stmt in f.body.iter() {
-        emit_stmt(out, stmt, 1, ctx);
-    }
-    out.push_str("}\n");
 }
 
-/// The parameter for a resource. With `slots` it is one of an entry point and names its slot.
-fn emit_global_param_inner(g: &GlobalVar, slots: Option<&[MslSlot]>) -> Option<String> {
-    get_attr_u32(&g.attrs, "binding")?;
-    let attr = match slots {
-        Some(slots) => {
-            let table = match slot_kind(&g.ty).0 {
-                SlotKind::Buffer => "buffer",
-                SlotKind::Texture => "texture",
-                SlotKind::Sampler => "sampler",
-            };
-            format!(" [[{}({})]]", table, slot_of(g, slots)?)
+fn io_attribute(v: &IoVar, stage: ShaderStage, is_input: bool) -> GpuResult<String> {
+    if let Some(b) = v.builtin.as_deref() {
+        return Ok(match b {
+            "position" => "position",
+            "vertex_index" => "vertex_id",
+            "instance_index" => "instance_id",
+            "front_facing" => "front_facing",
+            "sample_index" => "sample_id",
+            "sample_mask" => "sample_mask",
+            "frag_depth" => "depth(any)",
+            "global_invocation_id" => "thread_position_in_grid",
+            "local_invocation_id" => "thread_position_in_threadgroup",
+            "local_invocation_index" => "thread_index_in_threadgroup",
+            "workgroup_id" => "threadgroup_position_in_grid",
+            "num_workgroups" => "threadgroups_per_grid",
+            "subgroup_invocation_id" => "thread_index_in_simdgroup",
+            "subgroup_size" => "threads_per_simdgroup",
+            other => return unsupported(&format!("@builtin({})", other), "Metal"),
         }
-        None => String::new(),
-    };
-    let ty = msl_type(&g.ty);
-    if slot_kind(&g.ty).0 != SlotKind::Buffer {
-        return Some(format!("{} {}{}", ty, g.name, attr));
+        .to_string());
     }
-    if g.ty.name == "acceleration_structure" {
-        return Some(
-            format!(
-            "metal::raytracing::instance_acceleration_structure {}{}",
-            g.name, attr
-        ),
-        );
-    }
-    let place = match g.space {
-        AddressSpace::Uniform => "constant",
-        AddressSpace::StorageRead => "device const",
-        AddressSpace::StorageReadWrite => "device",
-        _ => return None,
-    };
-    if g.space != AddressSpace::Uniform && g.ty.name == "array" && g.ty.generics.len() == 1 {
-        // A runtime array: `ty` is the type of its elements.
-        return Some(format!("{} {}* {}{}", place, ty, g.name, attr));
-    }
-    Some(format!("{} {}& {}{}", place, ty, g.name, attr))
+    let n = v.location.unwrap_or(0);
+    Ok(match (stage, is_input) {
+        (ShaderStage::Vertex, true) => format!("attribute({})", n),
+        (ShaderStage::Fragment, false) => format!("color({})", n),
+        _ => format!("user(loc{})", n),
+    })
 }
 
-fn emit_stmt(out: &mut String, stmt: &Stmt, indent: usize, ctx: &MslCtx) {
-    let pad = "    ".repeat(indent);
-    match stmt {
-        Stmt::Var {
-            is_let,
-            name,
-            ty,
-            init,
-        } => {
-            out.push_str(&pad);
-            if *is_let {
-                out.push_str("const ");
+/// How a fragment input is interpolated, if not in the usual way.
+fn interpolation(v: &IoVar) -> &'static str {
+    if v.is_flat() {
+        return " [[flat]]";
+    }
+    let part = |i: usize| v.interpolate.get(i).map_or("", |s| s.as_str());
+    match (part(0), part(1)) {
+        ("linear", "centroid") => " [[centroid_no_perspective]]",
+        ("linear", "sample") => " [[sample_no_perspective]]",
+        ("linear", _) => " [[center_no_perspective]]",
+        (_, "centroid") => " [[centroid_perspective]]",
+        (_, "sample") => " [[sample_perspective]]",
+        _ => "",
+    }
+}
+
+impl Msl<'_> {
+    fn struct_decl(&self, out: &mut String, st: &StructDecl) -> GpuResult<()> {
+        let place = self.placements.get(&st.name);
+        let gap = |out: &mut String, i: usize| {
+            let bytes = place.map_or(0, |p| p.gaps[i]);
+            if bytes > 0 {
+                let _ = writeln!(out, "    char _wgsl_gap{}[{}];", i, bytes);
             }
-            if let Some(t) = ty {
-                out.push_str(&msl_type(t));
+        };
+        let _ = writeln!(out, "struct {} {{", st.name);
+        for (i, f) in st.fields.iter().enumerate() {
+            gap(&mut *out, i);
+            let ty = msl_type(&f.ty)?;
+            if place.is_some_and(|p| p.packed[i]) {
+                let _ = writeln!(out, "    alignas(16) packed_{} {};", ty, f.name);
+            } else if is_runtime_array(&f.ty) {
+                let _ = writeln!(out, "    {} {}[1];", ty, f.name);
             } else {
-                out.push_str("auto");
+                let _ = writeln!(out, "    {} {};", ty, f.name);
             }
-            out.push(' ');
-            out.push_str(name);
-            if let Some(expr) = init {
-                out.push_str(" = ");
-                out.push_str(&emit_expr(expr, ctx));
-            }
-            out.push_str(";\n");
         }
-        Stmt::Assign { target, op, value } => {
-            out.push_str(&pad);
-            out.push_str(&emit_assign(target, op, value, ctx));
-            out.push_str(";\n");
-        }
-        Stmt::Return(expr) => {
-            out.push_str(&pad);
-            if let Some(e) = expr {
-                out.push_str("return ");
-                out.push_str(&emit_expr(e, ctx));
-                out.push_str(";\n");
+        gap(&mut *out, st.fields.len());
+        out.push_str("};\n");
+        if let Some(scalar) = st.name.strip_prefix("_wgsl_cas_") {
+            let (atomic, value) = if scalar == "i32" {
+                ("atomic_int", "int")
             } else {
-                out.push_str("return;\n");
-            }
-        }
-        Stmt::If {
-            cond,
-            then_body,
-            else_body,
-        } => {
-            out.push_str(&pad);
-            out.push_str("if (");
-            out.push_str(&emit_expr(cond, ctx));
-            out.push_str(") {\n");
-            for s in then_body.iter() {
-                emit_stmt(out, s, indent + 1, ctx);
-            }
-            out.push_str(&pad);
-            out.push('}');
-            if let Some(eb) = else_body {
-                out.push_str(" else {\n");
-                for s in eb.iter() {
-                    emit_stmt(out, s, indent + 1, ctx);
-                }
-                out.push_str(&pad);
-                out.push('}');
-            }
-            out.push('\n');
-        }
-        Stmt::Switch { selector, cases } => {
-            out.push_str(&pad);
-            out.push_str("switch (");
-            out.push_str(&emit_expr(selector, ctx));
-            out.push_str(") {\n");
-            let cpad = "    ".repeat(indent + 1);
-            for c in cases.iter() {
-                for sel_e in c.selectors.iter() {
-                    out.push_str(&cpad);
-                    out.push_str("case ");
-                    out.push_str(&emit_expr(sel_e, ctx));
-                    out.push_str(":\n");
-                }
-                if c.is_default {
-                    out.push_str(&cpad);
-                    out.push_str("default:\n");
-                }
-                out.push_str(&cpad);
-                out.push_str("{\n");
-                for s in c.body.iter() {
-                    emit_stmt(out, s, indent + 2, ctx);
-                }
-                out.push_str(&cpad);
-                out.push_str("    break;\n");
-                out.push_str(&cpad);
-                out.push_str("}\n");
-            }
-            out.push_str(&pad);
-            out.push_str("}\n");
-        }
-        Stmt::Loop { body } => {
-            out.push_str(&pad);
-            out.push_str("while (true) {\n");
-            for s in body.iter() {
-                emit_stmt(out, s, indent + 1, ctx);
-            }
-            out.push_str(&pad);
-            out.push_str("}\n");
-        }
-        Stmt::While { cond, body } => {
-            out.push_str(&pad);
-            out.push_str("while (");
-            out.push_str(&emit_expr(cond, ctx));
-            out.push_str(") {\n");
-            for s in body.iter() {
-                emit_stmt(out, s, indent + 1, ctx);
-            }
-            out.push_str(&pad);
-            out.push_str("}\n");
-        }
-        Stmt::For {
-            init,
-            cond,
-            update,
-            body,
-        } => {
-            out.push_str(&pad);
-            out.push_str("for (");
-            if let Some(i) = init {
-                out.push_str(&emit_inline_stmt(i, ctx));
-            }
-            out.push_str("; ");
-            if let Some(c) = cond {
-                out.push_str(&emit_expr(c, ctx));
-            }
-            out.push_str("; ");
-            if let Some(u) = update {
-                out.push_str(&emit_inline_stmt(u, ctx));
-            }
-            out.push_str(") {\n");
-            for s in body.iter() {
-                emit_stmt(out, s, indent + 1, ctx);
-            }
-            out.push_str(&pad);
-            out.push_str("}\n");
-        }
-        Stmt::Break => {
-            out.push_str(&pad);
-            out.push_str("break;\n");
-        }
-        Stmt::Continue => {
-            out.push_str(&pad);
-            out.push_str("continue;\n");
-        }
-        Stmt::Discard => {
-            out.push_str(&pad);
-            out.push_str("discard_fragment();\n");
-        }
-        Stmt::Expr(e) => {
-            out.push_str(&pad);
-            out.push_str(&emit_expr(e, ctx));
-            out.push_str(";\n");
-        }
-    }
-}
-
-fn emit_inline_stmt(stmt: &Stmt, ctx: &MslCtx) -> String {
-    match stmt {
-        Stmt::Var { name, ty, init, .. } => {
-            let t = match ty {
-                Some(t) => msl_type(t),
-                None => "auto".to_string(),
+                ("atomic_uint", "uint")
             };
-            match init {
-                Some(e) => format!("{} {} = {}", t, name, emit_expr(e, ctx)),
-                None => format!("{} {}", t, name),
-            }
-        }
-        Stmt::Assign { target, op, value } => emit_assign(target, op, value, ctx),
-        Stmt::Expr(e) => emit_expr(e, ctx),
-        _ => String::new(),
-    }
-}
-
-fn is_packed(expr: &Expr, ctx: &MslCtx) -> bool {
-    matches!(expr, Expr::Field { field, .. } if ctx.packed.contains(field))
-}
-
-fn emit_assign(target: &Expr, op: &str, value: &Expr, ctx: &MslCtx) -> String {
-    let place = emit_place(target, ctx);
-    let value = emit_expr(value, ctx);
-    // Packed vectors have no compound assignment with every operand.
-    match op.strip_suffix('=') {
-        Some(binary) if !binary.is_empty() && is_packed(target, ctx) => {
-            format!("{} = {} {} ({})", place, emit_expr(target, ctx), binary, value)
-        }
-        _ => format!("{} {} {}", place, op, value),
-    }
-}
-
-/// An expression which is written to or whose address is taken.
-fn emit_place(expr: &Expr, ctx: &MslCtx) -> String {
-    match expr {
-        Expr::Field { base, field } => {
-            let component = match field.as_str() {
-                "x" | "r" => Some(0),
-                "y" | "g" => Some(1),
-                "z" | "b" => Some(2),
-                _ => None,
-            };
-            match component {
-                Some(i) if is_packed(base, ctx) => format!("{}[{}]", emit_place(base, ctx), i),
-                _ => format!("{}.{}", emit_place(base, ctx), field),
-            }
-        }
-        Expr::Index { base, index } => {
-            format!("{}[{}]", emit_place(base, ctx), emit_expr(index, ctx))
-        }
-        e => emit_expr(e, ctx),
-    }
-}
-
-fn emit_expr(expr: &Expr, ctx: &MslCtx) -> String {
-    match expr {
-        Expr::Ident(s) => s.clone(),
-        Expr::IntLit(s) => s
-            .strip_suffix('i')
-            .map_or_else(|| s.clone(), |v| v.to_string()),
-        Expr::FloatLit(s) => s.clone(),
-        Expr::BoolLit(b) => if *b { "true" } else { "false" }.to_string(),
-        Expr::Unary { op, expr } if op == "&" => format!("(&{})", emit_place(expr, ctx)),
-        Expr::Unary { op, expr } => format!("({}{})", op, emit_expr(expr, ctx)),
-        Expr::Binary { op, lhs, rhs } => {
-            format!("({} {} {})", emit_expr(lhs, ctx), op, emit_expr(rhs, ctx))
-        }
-        Expr::Field { .. } if is_packed(expr, ctx) => {
-            format!("__fero_unpack({})", emit_place(expr, ctx))
-        }
-        Expr::Field { base, field } => format!("{}.{}", emit_expr(base, ctx), field),
-        Expr::Index { base, index } => {
-            format!("{}[{}]", emit_place(base, ctx), emit_expr(index, ctx))
-        }
-        Expr::Call { callee, args } => {
-            let mut rendered_args: Vec<String> = args.iter().map(|a| emit_expr(a, ctx)).collect();
-            if callee.name == "workgroupBarrier" && rendered_args.is_empty() {
-                return "threadgroup_barrier(mem_flags::mem_threadgroup)".to_string();
-            }
-            if callee.name == "storageBarrier" && rendered_args.is_empty() {
-                return "threadgroup_barrier(mem_flags::mem_device)".to_string();
-            }
-            // WGSL subgroup operations -> Metal SIMD-group intrinsics
-            if callee.name == "subgroupAdd" && rendered_args.len() == 1 {
-                return format!("simd_sum({})", rendered_args[0]);
-            }
-            if callee.name == "subgroupMin" && rendered_args.len() == 1 {
-                return format!("simd_min({})", rendered_args[0]);
-            }
-            if callee.name == "subgroupMax" && rendered_args.len() == 1 {
-                return format!("simd_max({})", rendered_args[0]);
-            }
-            if callee.name == "subgroupExclusiveAdd" && rendered_args.len() == 1 {
-                return format!("simd_prefix_exclusive_sum({})", rendered_args[0]);
-            }
-            if callee.name == "subgroupInclusiveAdd" && rendered_args.len() == 1 {
-                return format!("simd_prefix_inclusive_sum({})", rendered_args[0]);
-            }
-            if callee.name == "subgroupBroadcast" && rendered_args.len() == 2 {
-                return format!("simd_broadcast({}, {})", rendered_args[0], rendered_args[1]);
-            }
-            if callee.name == "subgroupShuffle" && rendered_args.len() == 2 {
-                return format!("simd_shuffle({}, {})", rendered_args[0], rendered_args[1]);
-            }
-            if callee.name == "subgroupAll" && rendered_args.len() == 1 {
-                return format!("simd_all({})", rendered_args[0]);
-            }
-            if callee.name == "subgroupAny" && rendered_args.len() == 1 {
-                return format!("simd_any({})", rendered_args[0]);
-            }
-            if callee.name == "subgroupElect" && rendered_args.is_empty() {
-                return "simd_is_first()".to_string();
-            }
-            if callee.name == "subgroupBallot" && rendered_args.len() == 1 {
-                return format!(
-                    "uint4(uint(uint64_t(simd_ballot({})) & 0xffffffffu), uint(uint64_t(simd_ballot({})) >> 32u), 0u, 0u)",
-                    rendered_args[0], rendered_args[0]
+            for space in ["device", "threadgroup"] {
+                let _ = writeln!(
+                    out,
+                    "inline {0} __fero_compare_exchange({1} {2}* p, {3} expected, {3} value) {{ bool ok = atomic_compare_exchange_weak_explicit(p, &expected, value, memory_order_relaxed, memory_order_relaxed); return {0}{{expected, ok}}; }}",
+                    st.name, space, atomic, value
                 );
             }
-            if callee.name == "textureBarrier" && rendered_args.is_empty() {
-                return "threadgroup_barrier(mem_flags::mem_texture)".to_string();
+        }
+        Ok(())
+    }
+
+    /// The parameters for the variables of the module that `f` uses. An entry point names their
+    /// slots.
+    fn resource_params(&self, f: &FuncDecl, is_entry: bool) -> GpuResult<Vec<String>> {
+        let mut params = Vec::new();
+        for name in self.uses.get(&f.name).into_iter().flatten() {
+            let Some(g) = self.module.globals.iter().find(|g| &g.name == name) else {
+                continue;
+            };
+            let ty = msl_type(&g.ty)?;
+            match g.space {
+                AddressSpace::Workgroup | AddressSpace::Private if is_entry => {}
+                AddressSpace::Workgroup => params.push(format!("threadgroup {}& {}", ty, name)),
+                AddressSpace::Private => params.push(format!("thread {}& {}", ty, name)),
+                _ => {
+                    let slot = match (is_entry, slot_of(g, self.slots)) {
+                        (false, _) => String::new(),
+                        (true, Some(slot)) => {
+                            let table = match slot_kind(&g.ty).0 {
+                                SlotKind::Buffer => "buffer",
+                                SlotKind::Texture => "texture",
+                                SlotKind::Sampler => "sampler",
+                            };
+                            format!(" [[{}({})]]", table, slot)
+                        }
+                        (true, None) => return unsupported(&format!("`{}`", name), "Metal"),
+                    };
+                    let place = match g.space {
+                        AddressSpace::Uniform => "constant ",
+                        AddressSpace::StorageRead => "device const ",
+                        AddressSpace::StorageReadWrite => "device ",
+                        _ => "",
+                    };
+                    let by = match g.space {
+                        AddressSpace::None => "",
+                        _ if is_runtime_array(&g.ty) => "*",
+                        _ => "&",
+                    };
+                    params.push(format!("{}{}{} {}{}", place, ty, by, name, slot));
+                }
             }
-            if callee.name.starts_with("atomic") && !rendered_args.is_empty() {
-                let fetch = match callee.name.as_str() {
-                    "atomicAdd" => Some("atomic_fetch_add_explicit"),
-                    "atomicSub" => Some("atomic_fetch_sub_explicit"),
-                    "atomicMin" => Some("atomic_fetch_min_explicit"),
-                    "atomicMax" => Some("atomic_fetch_max_explicit"),
-                    "atomicAnd" => Some("atomic_fetch_and_explicit"),
-                    "atomicOr" => Some("atomic_fetch_or_explicit"),
-                    "atomicXor" => Some("atomic_fetch_xor_explicit"),
-                    "atomicExchange" => Some("atomic_exchange_explicit"),
+        }
+        if self.uses_sizes {
+            params.push(if is_entry {
+                format!("constant uint* {} [[buffer({})]]", SIZES_NAME, SIZES_SLOT)
+            } else {
+                format!("constant uint* {}", SIZES_NAME)
+            });
+        }
+        Ok(params)
+    }
+
+    fn resource_args(&self, name: &str) -> Vec<String> {
+        let mut args: Vec<String> = self.uses.get(name).cloned().unwrap_or_default();
+        if self.uses_sizes {
+            args.push(SIZES_NAME.to_string());
+        }
+        args
+    }
+
+    fn function(&self, out: &mut String, f: &FuncDecl) -> GpuResult<()> {
+        let ret = match &f.ret_ty {
+            Some(t) => msl_type(t)?,
+            None => "void".to_string(),
+        };
+        let mut params = Vec::new();
+        for p in f.params.iter() {
+            params.push(match (p.ty.name.as_str(), p.ty.generics.get(1)) {
+                ("ptr", Some(TypeArg::Type(t))) => format!("thread {}& {}", msl_type(t)?, p.name),
+                _ => format!("{} {}", msl_type(&p.ty)?, p.name),
+            });
+        }
+        params.extend(self.resource_params(f, false)?);
+        let _ = writeln!(out, "{} {}({}) {{", ret, inner_name(f), params.join(", "));
+        self.stmts(out, &f.body, 1)?;
+        out.push_str("}\n");
+        Ok(())
+    }
+
+    /// The function that Metal calls: it gathers the inputs, runs the body and hands out what
+    /// that returns.
+    fn entry_point(&self, out: &mut String, f: &FuncDecl) -> GpuResult<()> {
+        let structs = &self.module.structs;
+        let inputs = entry_inputs(f, structs)?;
+        let outputs = entry_outputs(f, structs)?;
+        let name = entry_name(&f.name);
+        let has_stage_in = inputs.iter().any(|v| v.location.is_some());
+        if has_stage_in {
+            let _ = writeln!(out, "struct _wgsl_in_{} {{", f.name);
+            for v in inputs.iter() {
+                if let Some(n) = v.location {
+                    let how = if f.stage == ShaderStage::Fragment {
+                        interpolation(v)
+                    } else {
+                        ""
+                    };
+                    let _ = writeln!(
+                        out,
+                        "    {} loc{} [[{}]]{};",
+                        msl_type(&v.ty)?,
+                        n,
+                        io_attribute(v, f.stage, true)?,
+                        how
+                    );
+                }
+            }
+            out.push_str("};\n");
+        }
+        if !outputs.is_empty() {
+            let _ = writeln!(out, "struct _wgsl_out_{} {{", f.name);
+            for v in outputs.iter() {
+                let _ = writeln!(
+                    out,
+                    "    {} {} [[{}]];",
+                    msl_type(&v.ty)?,
+                    v.name,
+                    io_attribute(v, f.stage, false)?
+                );
+            }
+            out.push_str("};\n");
+        }
+        let kind = match f.stage {
+            ShaderStage::Vertex => "vertex",
+            ShaderStage::Fragment => "fragment",
+            _ => "kernel",
+        };
+        let ret = if outputs.is_empty() {
+            "void".to_string()
+        } else {
+            format!("_wgsl_out_{}", f.name)
+        };
+        let mut params = Vec::new();
+        if has_stage_in {
+            params.push(format!("_wgsl_in_{} _wgsl_in_ [[stage_in]]", f.name));
+        }
+        // Two parameters can ask for the same builtin value, but Metal gives it once.
+        let mut builtins: Vec<&str> = Vec::new();
+        for v in inputs.iter() {
+            if let Some(b) = v.builtin.as_deref() {
+                if !builtins.contains(&b) {
+                    builtins.push(b);
+                    params.push(
+                        format!(
+                        "{} _wgsl_b_{} [[{}]]",
+                        msl_type(&v.ty)?,
+                        b,
+                        io_attribute(v, f.stage, true)?
+                    ),
+                    );
+                }
+            }
+        }
+        params.extend(self.resource_params(f, true)?);
+        let _ = writeln!(out, "{} {} {}({}) {{", kind, ret, name, params.join(", "));
+        for g in self.uses.get(&f.name).into_iter().flatten() {
+            let Some(g) = self.module.globals.iter().find(|x| &x.name == g) else {
+                continue;
+            };
+            let ty = msl_type(&g.ty)?;
+            match g.space {
+                AddressSpace::Workgroup => {
+                    let _ = writeln!(out, "    threadgroup {} {};", ty, g.name);
+                }
+                AddressSpace::Private => {
+                    let init = match &g.init {
+                        Some(e) => self.expr(e)?,
+                        None => zero(&ty),
+                    };
+                    let _ = writeln!(out, "    {} {} = {};", ty, g.name, init);
+                }
+                _ => {}
+            }
+        }
+        let mut args = Vec::new();
+        for (i, p) in f.params.iter().enumerate() {
+            let source = |v: &IoVar| match (&v.builtin, v.location) {
+                (Some(b), _) => format!("_wgsl_b_{}", b),
+                (None, n) => format!("_wgsl_in_.loc{}", n.unwrap_or(0)),
+            };
+            let mut parts = inputs.iter().filter(|v| v.param == i);
+            if find_struct(structs, &p.ty.name).is_none() {
+                args.extend(parts.next().map(source));
+                continue;
+            }
+            let _ = writeln!(out, "    {} _wgsl_p{};", msl_type(&p.ty)?, i);
+            for v in parts {
+                let _ = writeln!(out, "    _wgsl_p{}.{} = {};", i, v.name, source(v));
+            }
+            args.push(format!("_wgsl_p{}", i));
+        }
+        args.extend(self.resource_args(&f.name));
+        let call = format!("{}({})", inner_name(f), args.join(", "));
+        if outputs.is_empty() {
+            let _ = writeln!(out, "    {};\n}}", call);
+            return Ok(());
+        }
+        let ret_ty = match &f.ret_ty {
+            Some(t) => msl_type(t)?,
+            None => String::new(),
+        };
+        let _ = writeln!(out, "    {} _wgsl_r = {};", ret_ty, call);
+        let _ = writeln!(out, "    {} _wgsl_o;", ret);
+        for v in outputs.iter() {
+            let part = v
+                .field
+                .as_ref()
+                .map(|x| format!(".{}", x))
+                .unwrap_or_default();
+            let _ = writeln!(out, "    _wgsl_o.{} = _wgsl_r{};", v.name, part);
+        }
+        out.push_str("    return _wgsl_o;\n}\n");
+        Ok(())
+    }
+
+    fn stmts(&self, out: &mut String, body: &[Stmt], indent: usize) -> GpuResult<()> {
+        for s in body.iter() {
+            self.stmt(out, s, indent)?;
+        }
+        Ok(())
+    }
+
+    fn stmt(&self, out: &mut String, stmt: &Stmt, indent: usize) -> GpuResult<()> {
+        let pad = "    ".repeat(indent);
+        match stmt {
+            Stmt::Var { .. } | Stmt::Assign { .. } | Stmt::Expr(_) => {
+                let _ = writeln!(out, "{}{};", pad, self.simple(stmt)?);
+            }
+            Stmt::Return(Some(e)) => {
+                let _ = writeln!(out, "{}return {};", pad, self.expr(e)?);
+            }
+            Stmt::Return(None) => {
+                let _ = writeln!(out, "{}return;", pad);
+            }
+            Stmt::If {
+                cond,
+                then_body,
+                else_body,
+            } => {
+                let _ = writeln!(out, "{}if ({}) {{", pad, self.expr(cond)?);
+                self.stmts(out, then_body, indent + 1)?;
+                if let Some(eb) = else_body {
+                    let _ = writeln!(out, "{}}} else {{", pad);
+                    self.stmts(out, eb, indent + 1)?;
+                }
+                let _ = writeln!(out, "{}}}", pad);
+            }
+            Stmt::Switch { selector, cases } => {
+                let _ = writeln!(out, "{}switch ({}) {{", pad, self.expr(selector)?);
+                for c in cases.iter() {
+                    for s in c.selectors.iter() {
+                        let _ = writeln!(out, "{}    case {}:", pad, self.expr(s)?);
+                    }
+                    if c.is_default {
+                        let _ = writeln!(out, "{}    default:", pad);
+                    }
+                    let _ = writeln!(out, "{}    {{", pad);
+                    self.stmts(out, &c.body, indent + 2)?;
+                    let _ = writeln!(out, "{0}        break;\n{0}    }}", pad);
+                }
+                let _ = writeln!(out, "{}}}", pad);
+            }
+            Stmt::Block(body) => {
+                let _ = writeln!(out, "{}{{", pad);
+                self.stmts(out, body, indent + 1)?;
+                let _ = writeln!(out, "{}}}", pad);
+            }
+            Stmt::Loop { body, .. } => {
+                let _ = writeln!(out, "{}while (true) {{", pad);
+                self.stmts(out, body, indent + 1)?;
+                let _ = writeln!(out, "{}}}", pad);
+            }
+            Stmt::While { cond, body } => {
+                let _ = writeln!(out, "{}while ({}) {{", pad, self.expr(cond)?);
+                self.stmts(out, body, indent + 1)?;
+                let _ = writeln!(out, "{}}}", pad);
+            }
+            Stmt::For {
+                init,
+                cond,
+                update,
+                body,
+            } => {
+                let init = match init {
+                    Some(s) => self.simple(s)?,
+                    None => String::new(),
+                };
+                let cond = match cond {
+                    Some(e) => self.expr(e)?,
+                    None => String::new(),
+                };
+                let update = match update {
+                    Some(s) => self.simple(s)?,
+                    None => String::new(),
+                };
+                let _ = writeln!(out, "{}for ({}; {}; {}) {{", pad, init, cond, update);
+                self.stmts(out, body, indent + 1)?;
+                let _ = writeln!(out, "{}}}", pad);
+            }
+            Stmt::Break => {
+                let _ = writeln!(out, "{}break;", pad);
+            }
+            Stmt::Continue => {
+                let _ = writeln!(out, "{}continue;", pad);
+            }
+            Stmt::Discard => {
+                let _ = writeln!(out, "{}discard_fragment();", pad);
+            }
+            // Gone since the lowering.
+            Stmt::Line(_) | Stmt::Const { .. } | Stmt::ConstAssert(_) | Stmt::BreakIf(_) => {}
+        }
+        Ok(())
+    }
+
+    /// A declaration, assignment or call without the semicolon.
+    fn simple(&self, stmt: &Stmt) -> GpuResult<String> {
+        Ok(match stmt {
+            Stmt::Var {
+                is_let,
+                name,
+                ty: Some(ty),
+                init,
+            } => {
+                let ty = msl_type(ty)?;
+                let init = match init {
+                    Some(e) => self.expr(e)?,
+                    None => zero(&ty),
+                };
+                format!("{}{} {} = {}", if *is_let { "const " } else { "" }, ty, name, init)
+            }
+            Stmt::Assign { target, op, value } => {
+                let place = self.place(target)?;
+                let value = self.expr(value)?;
+                // Packed vectors have no compound assignment with every operand.
+                match op.strip_suffix('=') {
+                    Some(binary) if !binary.is_empty() && self.is_packed(target) => {
+                        format!("{} = {} {} ({})", place, self.expr(target)?, binary, value)
+                    }
+                    _ => format!("{} {} {}", place, op, value),
+                }
+            }
+            Stmt::Expr(e) => self.expr(e)?,
+            _ => String::new(),
+        })
+    }
+
+    /// Whether the field is declared with a packed type.
+    fn is_packed(&self, e: &Expr) -> bool {
+        let Expr::Field { base, field } = e else {
+            return false;
+        };
+        let Some(t) = self.types.of(base) else {
+            return false;
+        };
+        let (Some(st), Some(p)) = (
+            find_struct(&self.module.structs, &t.name),
+            self.placements.get(&t.name),
+        ) else {
+            return false;
+        };
+        st.fields
+            .iter()
+            .position(|f| &f.name == field)
+            .is_some_and(|i| p.packed[i])
+    }
+
+    /// An expression which is written to or whose address is taken.
+    fn place(&self, e: &Expr) -> GpuResult<String> {
+        Ok(match e {
+            Expr::Field { base, field } => {
+                let component = match field.as_str() {
+                    "x" | "r" => Some(0),
+                    "y" | "g" => Some(1),
+                    "z" | "b" => Some(2),
                     _ => None,
                 };
-                if let (Some(f), 2) = (fetch, rendered_args.len()) {
-                    return format!(
-                        "{}({}, {}, memory_order_relaxed)",
-                        f, rendered_args[0], rendered_args[1]
-                    );
-                }
-                if callee.name == "atomicLoad" && rendered_args.len() == 1 {
-                    return format!(
-                        "atomic_load_explicit({}, memory_order_relaxed)",
-                        rendered_args[0]
-                    );
-                }
-                if callee.name == "atomicStore" && rendered_args.len() == 2 {
-                    return format!(
-                        "atomic_store_explicit({}, {}, memory_order_relaxed)",
-                        rendered_args[0], rendered_args[1]
-                    );
+                match component {
+                    Some(i) if self.is_packed(base) => format!("{}[{}]", self.place(base)?, i),
+                    _ => format!("{}.{}", self.place(base)?, field),
                 }
             }
-            if callee.name == "bitcast" && rendered_args.len() == 1 {
-                let target = match callee.generics.first() {
-                    Some(TypeArg::Type(t)) => msl_type(t),
-                    _ => "float".to_string(),
+            Expr::Index { base, index } => format!("{}[{}]", self.place(base)?, self.expr(index)?),
+            e => self.expr(e)?,
+        })
+    }
+
+    fn exprs(&self, args: &[Expr]) -> GpuResult<Vec<String>> {
+        args.iter().map(|a| self.expr(a)).collect()
+    }
+
+    fn expr(&self, e: &Expr) -> GpuResult<String> {
+        Ok(match e {
+            Expr::Ident(s) | Expr::IntLit(s) | Expr::FloatLit(s) => s.clone(),
+            Expr::BoolLit(b) => b.to_string(),
+            Expr::Unary { op, expr } if op == "&" => format!("(&{})", self.place(expr)?),
+            Expr::Unary { op, expr } => format!("({}{})", op, self.expr(expr)?),
+            Expr::Binary { op, lhs, rhs } => {
+                let (l, r) = (self.expr(lhs)?, self.expr(rhs)?);
+                if op == "%" && is_float(&self.types.get(lhs)?) {
+                    // Both sides need the size of the result.
+                    let ty = msl_type(&self.types.get(e)?)?;
+                    return Ok(format!("fmod({0}({1}), {0}({2}))", ty, l, r));
+                }
+                format!("({} {} {})", l, op, r)
+            }
+            Expr::Field { .. } if self.is_packed(e) => format!("__fero_unpack({})", self.place(e)?),
+            Expr::Field { base, field } => format!("{}.{}", self.expr(base)?, field),
+            Expr::Index { base, index } => format!("{}[{}]", self.place(base)?, self.expr(index)?),
+            Expr::Call { callee, args } => self.call(callee, args)?,
+        })
+    }
+
+    fn call(&self, callee: &TypeExpr, args: &[Expr]) -> GpuResult<String> {
+        let name = callee.name.as_str();
+        if let Some(f) = self.module.functions.iter().find(|f| f.name == name) {
+            let mut out = Vec::with_capacity(args.len());
+            for a in args.iter() {
+                out.push(match a {
+                    Expr::Unary { op, expr } if op == "&" => self.place(expr)?,
+                    a => self.expr(a)?,
+                });
+            }
+            out.extend(self.resource_args(name));
+            return Ok(format!("{}({})", inner_name(f), out.join(", ")));
+        }
+        if let Some(st) = find_struct(&self.module.structs, name) {
+            let place = self.placements.get(name);
+            let mut out = Vec::with_capacity(args.len());
+            for (i, a) in args.iter().enumerate().take(st.fields.len()) {
+                if place.is_some_and(|p| p.gaps[i] > 0) {
+                    out.push("{}".to_string());
+                }
+                out.push(self.expr(a)?);
+            }
+            return Ok(format!("{}{{{}}}", name, out.join(", ")));
+        }
+        if name.starts_with("texture") && name != "textureBarrier" {
+            return self.texture(name, args);
+        }
+        let a = self.exprs(args)?;
+        if is_type_name(name) {
+            let ty = msl_type(callee)?;
+            return Ok(match a.len() {
+                0 => zero(&ty),
+                _ if name == "array" => format!("{} {{{{{}}}}}", ty, a.join(", ")),
+                _ => format!("{}({})", ty, a.join(", ")),
+            });
+        }
+        let fetch = match name {
+            "atomicAdd" => "add",
+            "atomicSub" => "sub",
+            "atomicMin" => "min",
+            "atomicMax" => "max",
+            "atomicAnd" => "and",
+            "atomicOr" => "or",
+            "atomicXor" => "xor",
+            _ => "",
+        };
+        if !fetch.is_empty() {
+            return Ok(format!(
+                "atomic_fetch_{}_explicit({}, memory_order_relaxed)",
+                fetch,
+                a.join(", ")
+            ));
+        }
+        Ok(match name {
+            "atomicExchange" => {
+                format!("atomic_exchange_explicit({}, memory_order_relaxed)", a.join(", "))
+            }
+            "atomicLoad" => format!("atomic_load_explicit({}, memory_order_relaxed)", a[0]),
+            "atomicStore" => {
+                format!("atomic_store_explicit({}, memory_order_relaxed)", a.join(", "))
+            }
+            "atomicCompareExchangeWeak" => format!("__fero_compare_exchange({})", a.join(", ")),
+            "workgroupBarrier" => "threadgroup_barrier(mem_flags::mem_threadgroup)".to_string(),
+            "storageBarrier" => "threadgroup_barrier(mem_flags::mem_device)".to_string(),
+            "textureBarrier" => "threadgroup_barrier(mem_flags::mem_texture)".to_string(),
+            "subgroupBallot" => {
+                format!(
+                "uint4(uint(uint64_t(simd_ballot({0})) & 0xffffffffu), uint(uint64_t(simd_ballot({0})) >> 32u), 0u, 0u)",
+                a[0]
+            )
+            }
+            "bitcast" => match element(callee) {
+                Some(t) => format!("as_type<{}>({})", msl_type(t)?, a[0]),
+                None => return unsupported("this bitcast", "Metal"),
+            },
+            "arrayLength" => return self.array_length(&args[0]),
+            _ => format!("{}({})", builtin_name(name), a.join(", ")),
+        })
+    }
+
+    /// `arrayLength(&buffer)` or `arrayLength(&buffer.last_field)`, from the size of the binding.
+    fn array_length(&self, pointer: &Expr) -> GpuResult<String> {
+        let place = match pointer {
+            Expr::Unary { op, expr } if op == "&" => expr.as_ref(),
+            other => other,
+        };
+        let global = root(place).and_then(|n| self.module.globals.iter().find(|g| g.name == n));
+        let Some(slot) = global.and_then(|g| slot_of(g, self.slots)) else {
+            return unsupported("this arrayLength", "Metal");
+        };
+        if let Expr::Field { base, field } = place {
+            let base = self.types.get(base)?;
+            let st = find_struct(&self.module.structs, &base.name);
+            let at = st.and_then(|st| field_offset(st, field, &self.module.structs));
+            let stride = at
+                .as_ref()
+                .and_then(|(_, t)| element(t))
+                .and_then(|t| array_stride(t, &self.module.structs));
+            if let (Some((offset, _)), Some(stride)) = (at, stride) {
+                return Ok(format!("(({SIZES_NAME}[{slot}] - {offset}u) / {stride}u)"));
+            }
+        }
+        let p = self.expr(place)?;
+        Ok(format!("({SIZES_NAME}[{slot}] / uint(sizeof({p}[0])))"))
+    }
+
+    fn texture(&self, name: &str, args: &[Expr]) -> GpuResult<String> {
+        let mut a = self.exprs(args)?;
+        let component = if name == "textureGather"
+            && !matches!(self.types.of(&args[0]), Some(t) if tex_info(&t).is_some())
+        {
+            Some(a.remove(0))
+        } else {
+            None
+        };
+        let skipped = args.len() - a.len();
+        let ty = self.types.get(&args[skipped])?;
+        let Some(info) = tex_info(&ty) else {
+            return unsupported("this texture", "Metal");
+        };
+        let t = a.remove(0);
+        let coords = |c: &str| match info.coords() {
+            1 => format!("uint({})", c),
+            n => format!("uint{}({})", n, c),
+        };
+        let layer = if info.arrayed { 1 } else { 0 };
+        match name {
+            "textureNumLevels" => return Ok(format!("{}.get_num_mip_levels()", t)),
+            "textureNumLayers" => return Ok(format!("{}.get_array_size()", t)),
+            "textureNumSamples" => return Ok(format!("{}.get_num_samples()", t)),
+            "textureDimensions" => {
+                let level = a.first().cloned().unwrap_or_default();
+                return Ok(match info.extent() {
+                    1 => format!("{}.get_width({})", t, level),
+                    2 => format!("uint2({0}.get_width({1}), {0}.get_height({1}))", t, level),
+                    _ => {
+                        format!(
+                        "uint3({0}.get_width({1}), {0}.get_height({1}), {0}.get_depth({1}))",
+                        t, level
+                    )
+                    }
+                });
+            }
+            "textureLoad" => {
+                a[0] = coords(&a[0]);
+                if info.dim == TexDim::D1 && info.storage.is_none() {
+                    // One-dimensional textures have a single level.
+                    a.truncate(1);
+                }
+                return Ok(format!("{}.read({})", t, a.join(", ")));
+            }
+            "textureStore" => {
+                let value = a.pop().unwrap_or_default();
+                a[0] = coords(&a[0]);
+                return Ok(format!("{}.write({}, {})", t, value, a.join(", ")));
+            }
+            _ => {}
+        }
+        // The sampler, the coordinates and the layer are in the same order in MSL.
+        let mut rest = a.split_off(2 + layer);
+        let method = match name {
+            "textureSample" => "sample",
+            "textureSampleLevel" => {
+                rest[0] = format!("level({})", rest[0]);
+                if info.dim == TexDim::D1 {
+                    rest.remove(0);
+                }
+                "sample"
+            }
+            "textureSampleBias" => {
+                rest[0] = format!("bias({})", rest[0]);
+                "sample"
+            }
+            "textureSampleGrad" => {
+                let kind = match info.dim {
+                    TexDim::D3 => "gradient3d",
+                    TexDim::Cube => "gradientcube",
+                    _ => "gradient2d",
                 };
-                return format!("as_type<{}>({})", target, rendered_args[0]);
+                let y = rest.remove(1);
+                rest[0] = format!("{}({}, {})", kind, rest[0], y);
+                "sample"
             }
-            if callee.name == "textureSampleLevel" && rendered_args.len() == 4 {
-                return format!(
-                    "{}.sample({}, {}, level({}))",
-                    rendered_args[0], rendered_args[1], rendered_args[2], rendered_args[3]
-                );
+            "textureSampleCompare" => "sample_compare",
+            "textureSampleCompareLevel" => {
+                rest.insert(1, "level(0)".to_string());
+                "sample_compare"
             }
-            if callee.name == "textureSampleBias" && rendered_args.len() == 4 {
-                return format!(
-                    "{}.sample({}, {}, bias({}))",
-                    rendered_args[0], rendered_args[1], rendered_args[2], rendered_args[3]
-                );
-            }
-            if callee.name == "textureSampleGrad" && rendered_args.len() == 5 {
-                return format!(
-                    "{}.sample({}, {}, gradient2d({}, {}))",
-                    rendered_args[0],
-                    rendered_args[1],
-                    rendered_args[2],
-                    rendered_args[3],
-                    rendered_args[4]
-                );
-            }
-            if callee.name == "textureSampleCompareLevel" && rendered_args.len() == 4 {
-                return format!(
-                    "{}.sample_compare({}, {}, {}, level(0))",
-                    rendered_args[0], rendered_args[1], rendered_args[2], rendered_args[3]
-                );
-            }
-            if callee.name == "textureNumLevels" && rendered_args.len() == 1 {
-                return format!("{}.get_num_mip_levels()", rendered_args[0]);
-            }
-            if callee.name == "textureNumLayers" && rendered_args.len() == 1 {
-                return format!("{}.get_array_size()", rendered_args[0]);
-            }
-            if callee.name == "textureDimensions" && rendered_args.len() == 2 {
-                return format!(
-                    "uint2({}.get_width({}), {}.get_height({}))",
-                    rendered_args[0], rendered_args[1], rendered_args[0], rendered_args[1]
-                );
-            }
-            // Built-in WGSL texture operations
-            if callee.name == "textureSample" && rendered_args.len() == 3 {
-                return format!(
-                    "{}.sample({}, {})",
-                    rendered_args[0], rendered_args[1], rendered_args[2]
-                );
-            }
-            if callee.name == "textureSampleCompare" && rendered_args.len() == 4 {
-                return format!(
-                    "{}.sample_compare({}, {}, {})",
-                    rendered_args[0], rendered_args[1], rendered_args[2], rendered_args[3]
-                );
-            }
-            if callee.name == "textureStore" && rendered_args.len() == 3 {
-                return format!(
-                    "{}.write({}, uint2({}))",
-                    rendered_args[0], rendered_args[2], rendered_args[1]
-                );
-            }
-            if callee.name == "textureLoad" && rendered_args.len() >= 2 {
-                if rendered_args.len() >= 3 {
-                    return format!(
-                        "{}.read(uint2({}), {})",
-                        rendered_args[0], rendered_args[1], rendered_args[2]
-                    );
+            "textureGatherCompare" => "gather_compare",
+            "textureGather" => {
+                if let Some(c) = component {
+                    if rest.is_empty() && info.dim != TexDim::Cube {
+                        rest.push("int2(0)".to_string());
+                    }
+                    let c = match c.trim_end_matches('u') {
+                        "0" => "x",
+                        "1" => "y",
+                        "2" => "z",
+                        _ => "w",
+                    };
+                    rest.push(format!("component::{}", c));
                 }
-                return format!("{}.read(uint2({}))", rendered_args[0], rendered_args[1]);
+                "gather"
             }
-            if callee.name == "textureDimensions" && rendered_args.len() == 1 {
-                return format!(
-                    "uint2({}.get_width(), {}.get_height())",
-                    rendered_args[0], rendered_args[0]
-                );
-            }
-            if callee.name == "select" && rendered_args.len() == 3 {
-                return format!("__fero_select({})", rendered_args.join(", "));
-            }
-            if callee.name == "sign" && rendered_args.len() == 1 {
-                return format!("__fero_sign({})", rendered_args[0]);
-            }
-            if callee.name == "arrayLength" && args.len() == 1 {
-                return emit_array_length(&args[0], ctx);
-            }
-            // WGSL fixed array constructor: array<vec2<f32>, 3>(a, b, c) -> array<float2, 3>{{a, b,
-            // c}}
-            if callee.name == "array" {
-                return format!("{} {{{{{}}}}}", msl_type(callee), rendered_args.join(", "));
-            }
-            // Struct constructor: MyStruct(a, b) -> MyStruct{a, b}
-            if is_struct_name(&callee.name, ctx.structs) {
-                return format!("{}{{{}}}", callee.name, rendered_args.join(", "));
-            }
-            if let Some(fwd) = ctx.helper_globals.get(&callee.name) {
-                for gname in fwd.iter() {
-                    rendered_args.push(gname.clone());
-                }
-            }
-            if ctx.uses_sizes && ctx.helpers.iter().any(|h| h == &callee.name) {
-                rendered_args.push(SIZES_NAME.to_string());
-            }
-            let cname = msl_callee_name(callee);
-            format!("{}({})", cname, rendered_args.join(", "))
-        }
+            other => return unsupported(&format!("`{}`", other), "Metal"),
+        };
+        a.append(&mut rest);
+        Ok(format!("{}.{}({})", t, method, a.join(", ")))
     }
 }
 
-fn msl_callee_name(ty: &TypeExpr) -> String {
-    match ty.name.as_str() {
-        "f32" | "i32" | "u32" | "bool" | "vec2" | "vec3" | "vec4" | "vec2f" | "vec3f" | "vec4f"
-        | "vec2u" | "vec3u" | "vec4u" | "vec2i" | "vec3i" | "vec4i" | "mat2x2" | "mat3x3"
-        | "mat4x4" | "mat2x2f" | "mat3x3f" | "mat4x4f" => msl_type(ty),
-        "inverseSqrt" => "rsqrt".to_string(),
-        "faceForward" => "faceforward".to_string(),
-        "countOneBits" => "popcount".to_string(),
-        "reverseBits" => "reverse_bits".to_string(),
-        "countLeadingZeros" => "clz".to_string(),
-        "countTrailingZeros" => "ctz".to_string(),
-        "extractBits" => "extract_bits".to_string(),
-        "insertBits" => "insert_bits".to_string(),
-        "firstLeadingBit" => "__fero_first_leading_bit".to_string(),
-        "firstTrailingBit" => "__fero_first_trailing_bit".to_string(),
-        "dpdx" | "dpdxCoarse" | "dpdxFine" => "dfdx".to_string(),
-        "dpdy" | "dpdyCoarse" | "dpdyFine" => "dfdy".to_string(),
-        "fwidthCoarse" | "fwidthFine" => "fwidth".to_string(),
-        "round" | "roundEven" => "rint".to_string(),
-        "radians" => "__fero_radians".to_string(),
-        "degrees" => "__fero_degrees".to_string(),
-        "quantizeToF16" => "__fero_quantize_f16".to_string(),
-        "pack4x8snorm" => "pack_float_to_snorm4x8".to_string(),
-        "pack4x8unorm" => "pack_float_to_unorm4x8".to_string(),
-        "pack2x16snorm" => "pack_float_to_snorm2x16".to_string(),
-        "pack2x16unorm" => "pack_float_to_unorm2x16".to_string(),
-        "pack2x16float" => "__fero_pack2x16float".to_string(),
-        "unpack4x8snorm" => "unpack_snorm4x8_to_float".to_string(),
-        "unpack4x8unorm" => "unpack_unorm4x8_to_float".to_string(),
-        "unpack2x16snorm" => "unpack_snorm2x16_to_float".to_string(),
-        "unpack2x16unorm" => "unpack_unorm2x16_to_float".to_string(),
-        "unpack2x16float" => "__fero_unpack2x16float".to_string(),
-        _ => ty.name.clone(),
-    }
-}
-
-fn msl_type(ty: &TypeExpr) -> String {
-    match ty.name.as_str() {
-        "f32" => "float".to_string(),
-        "f16" => "half".to_string(),
-        "i32" => "int".to_string(),
-        "u32" => "uint".to_string(),
-        "bool" => "bool".to_string(),
-        "vec2f" => "float2".to_string(),
-        "vec3f" => "float3".to_string(),
-        "vec4f" => "float4".to_string(),
-        "vec2u" => "uint2".to_string(),
-        "vec3u" => "uint3".to_string(),
-        "vec4u" => "uint4".to_string(),
-        "vec2i" => "int2".to_string(),
-        "vec3i" => "int3".to_string(),
-        "vec4i" => "int4".to_string(),
-        "mat2x2f" => "float2x2".to_string(),
-        "mat3x3f" => "float3x3".to_string(),
-        "mat4x4f" => "float4x4".to_string(),
-        "vec2" | "vec3" | "vec4" => {
-            let n = &ty.name[3..];
-            let elem = match ty.generics.first() {
-                Some(TypeArg::Type(t)) => msl_type(t),
-                _ => "float".to_string(),
-            };
-            format!("{}{}", elem, n)
-        }
-        "mat2x2" => "float2x2".to_string(),
-        "mat3x3" => "float3x3".to_string(),
-        "mat4x4" => "float4x4".to_string(),
-        "array" | "binding_array" => {
-            let elem = match ty.generics.first() {
-                Some(TypeArg::Type(t)) => msl_type(t),
-                _ => "float".to_string(),
-            };
-            match ty.generics.get(1) {
-                Some(TypeArg::Int(n)) => format!("array<{}, {}>", elem, n),
-                _ => elem,
-            }
-        }
-        "texture_2d" => {
-            let elem = match ty.generics.first() {
-                Some(TypeArg::Type(t)) => msl_type(t),
-                _ => "float".to_string(),
-            };
-            format!("texture2d<{}>", elem)
-        }
-        "texture_cube" => {
-            let elem = match ty.generics.first() {
-                Some(TypeArg::Type(t)) => msl_type(t),
-                _ => "float".to_string(),
-            };
-            format!("texturecube<{}>", elem)
-        }
-        "texture_2d_array" => {
-            let elem = match ty.generics.first() {
-                Some(TypeArg::Type(t)) => msl_type(t),
-                _ => "float".to_string(),
-            };
-            format!("texture2d_array<{}>", elem)
-        }
-        "atomic" => match ty.generics.first() {
-            Some(TypeArg::Type(t)) if t.name == "i32" => "atomic_int".to_string(),
-            _ => "atomic_uint".to_string(),
-        },
-        "texture_storage_2d" => {
-            let access = match ty.generics.get(1) {
-                Some(TypeArg::Type(t)) => match t.name.as_str() {
-                    "read" => "access::read",
-                    "read_write" => "access::read_write",
-                    _ => "access::write",
-                },
-                _ => "access::write",
-            };
-            format!("texture2d<float, {}>", access)
-        }
-        "texture_depth_2d" => "depth2d<float>".to_string(),
-        "sampler" | "sampler_comparison" => "sampler".to_string(),
-        other => other.to_string(),
-    }
-}
-
-fn map_builtin_attr(name: &str) -> &str {
+/// The MSL function for a builtin.
+fn builtin_name(name: &str) -> &str {
     match name {
-        "position" => "position",
-        "vertex_index" => "vertex_id",
-        "instance_index" => "instance_id",
-        "front_facing" => "front_facing",
-        "frag_depth" => "depth(any)",
-        "global_invocation_id" => "thread_position_in_grid",
-        "local_invocation_id" => "thread_position_in_threadgroup",
-        "local_invocation_index" => "thread_index_in_threadgroup",
-        "workgroup_id" => "threadgroup_position_in_grid",
-        "num_workgroups" => "threadgroups_per_grid",
-        "subgroup_invocation_id" => "thread_index_in_simdgroup",
-        "subgroup_size" => "threads_per_simdgroup",
+        "inverseSqrt" => "rsqrt",
+        "faceForward" => "faceforward",
+        "countOneBits" => "popcount",
+        "reverseBits" => "reverse_bits",
+        "countLeadingZeros" => "clz",
+        "countTrailingZeros" => "ctz",
+        "extractBits" => "extract_bits",
+        "insertBits" => "insert_bits",
+        "firstLeadingBit" => "__fero_first_leading_bit",
+        "firstTrailingBit" => "__fero_first_trailing_bit",
+        "dpdx" | "dpdxCoarse" | "dpdxFine" => "dfdx",
+        "dpdy" | "dpdyCoarse" | "dpdyFine" => "dfdy",
+        "fwidthCoarse" | "fwidthFine" => "fwidth",
+        "round" => "rint",
+        "radians" => "__fero_radians",
+        "degrees" => "__fero_degrees",
+        "quantizeToF16" => "__fero_quantize_f16",
+        "select" => "__fero_select",
+        "sign" => "__fero_sign",
+        "pack4x8snorm" => "pack_float_to_snorm4x8",
+        "pack4x8unorm" => "pack_float_to_unorm4x8",
+        "pack2x16snorm" => "pack_float_to_snorm2x16",
+        "pack2x16unorm" => "pack_float_to_unorm2x16",
+        "pack2x16float" => "__fero_pack2x16float",
+        "unpack4x8snorm" => "unpack_snorm4x8_to_float",
+        "unpack4x8unorm" => "unpack_unorm4x8_to_float",
+        "unpack2x16snorm" => "unpack_snorm2x16_to_float",
+        "unpack2x16unorm" => "unpack_unorm2x16_to_float",
+        "unpack2x16float" => "__fero_unpack2x16float",
+        "subgroupAdd" => "simd_sum",
+        "subgroupMin" => "simd_min",
+        "subgroupMax" => "simd_max",
+        "subgroupExclusiveAdd" => "simd_prefix_exclusive_sum",
+        "subgroupInclusiveAdd" => "simd_prefix_inclusive_sum",
+        "subgroupBroadcast" => "simd_broadcast",
+        "subgroupShuffle" => "simd_shuffle",
+        "subgroupAll" => "simd_all",
+        "subgroupAny" => "simd_any",
+        "subgroupElect" => "simd_is_first",
         other => other,
     }
 }
 
-fn get_builtin(attrs: &[Attr]) -> Option<&str> {
-    for a in attrs.iter() {
-        if a.name == "builtin" {
-            return a.args.first().map(|s| s.as_str());
-        }
+fn msl_type(ty: &TypeExpr) -> GpuResult<String> {
+    let scalar = |name: &str| match name {
+        "f32" => "float",
+        "f16" => "half",
+        "i32" => "int",
+        "u32" => "uint",
+        _ => "bool",
+    };
+    let inner = element(ty);
+    if let (Some(n), Some(e)) = (vec_size(ty), inner) {
+        return Ok(format!("{}{}", scalar(&e.name), n));
     }
-    None
-}
-
-fn has_builtin(attrs: &[Attr]) -> bool {
-    get_builtin(attrs).is_some()
-}
-
-fn get_location(attrs: &[Attr]) -> Option<u32> {
-    get_attr_u32(attrs, "location")
-}
-
-fn has_location(attrs: &[Attr]) -> bool {
-    get_location(attrs).is_some()
-}
-
-fn get_attr_u32(attrs: &[Attr], name: &str) -> Option<u32> {
-    for a in attrs.iter() {
-        if a.name == name {
-            if let Some(arg) = a.args.first() {
-                return parse_u32_lit(arg);
+    if let (Some((c, r)), Some(e)) = (mat_size(ty), inner) {
+        return Ok(format!("{}{}x{}", scalar(&e.name), c, r));
+    }
+    if let Some(info) = tex_info(ty) {
+        let mut name = match (info.depth, info.dim) {
+            (false, TexDim::D1) => "texture1d",
+            (false, TexDim::D2) => "texture2d",
+            (false, TexDim::D3) => "texture3d",
+            (false, TexDim::Cube) => "texturecube",
+            (true, TexDim::Cube) => "depthcube",
+            (true, _) => "depth2d",
+        }
+        .to_string();
+        if info.multisampled {
+            name.push_str("_ms");
+        }
+        if info.arrayed {
+            name.push_str("_array");
+        }
+        let access = match &info.storage {
+            None => "",
+            Some((_, access)) => match access.as_str() {
+                "read" => ", access::read",
+                "read_write" => ", access::read_write",
+                _ => ", access::write",
+            },
+        };
+        return Ok(format!("{}<{}{}>", name, scalar(info.sample), access));
+    }
+    Ok(match (ty.name.as_str(), inner) {
+        ("f32" | "f16" | "i32" | "u32" | "bool", _) => scalar(&ty.name).to_string(),
+        ("array" | "binding_array", Some(e)) => {
+            let e = msl_type(e)?;
+            match ty.generics.get(1) {
+                Some(TypeArg::Int(n)) => format!("array<{}, {}>", e, n),
+                _ if ty.name == "array" => e,
+                _ => return unsupported("a binding_array without a size", "Metal"),
             }
         }
-    }
-    None
-}
-
-fn is_struct_name(name: &str, structs: &[StructDecl]) -> bool {
-    structs.iter().any(|s| s.name == name)
-}
-
-fn has_flat_interpolate(attrs: &[Attr]) -> bool {
-    for a in attrs.iter() {
-        if a.name == "interpolate" {
-            if let Some(arg) = a.args.first() {
-                if arg == "flat" {
-                    return true;
-                }
-            }
+        ("atomic", Some(e)) => format!("atomic_{}", scalar(&e.name)),
+        ("sampler" | "sampler_comparison", _) => "sampler".to_string(),
+        ("acceleration_structure", _) => {
+            "metal::raytracing::instance_acceleration_structure".to_string()
         }
-    }
-    false
+        (other, _) => other.to_string(),
+    })
 }

@@ -3,6 +3,34 @@
 
 #[cfg(all(
     feature = "wgsl",
+    any(
+        all(target_os = "macos", feature = "metal"),
+        all(target_os = "windows", feature = "dx12"),
+        all(
+            any(target_os = "linux", target_os = "windows", target_os = "android"),
+            feature = "vulkan"
+        ),
+        all(target_arch = "wasm32", feature = "webgl"),
+        test
+    )
+))]
+mod builtins;
+#[cfg(all(
+    feature = "wgsl",
+    any(
+        all(target_os = "macos", feature = "metal"),
+        all(target_os = "windows", feature = "dx12"),
+        all(
+            any(target_os = "linux", target_os = "windows", target_os = "android"),
+            feature = "vulkan"
+        ),
+        all(target_arch = "wasm32", feature = "webgl"),
+        test
+    )
+))]
+mod constant;
+#[cfg(all(
+    feature = "wgsl",
     any(all(target_arch = "wasm32", feature = "webgl"), test)
 ))]
 mod glsl;
@@ -27,6 +55,20 @@ mod hlsl;
 mod lexer;
 #[cfg(all(
     feature = "wgsl",
+    any(
+        all(target_os = "macos", feature = "metal"),
+        all(target_os = "windows", feature = "dx12"),
+        all(
+            any(target_os = "linux", target_os = "windows", target_os = "android"),
+            feature = "vulkan"
+        ),
+        all(target_arch = "wasm32", feature = "webgl"),
+        test
+    )
+))]
+mod lower;
+#[cfg(all(
+    feature = "wgsl",
     any(all(target_os = "macos", feature = "metal"), test)
 ))]
 mod msl;
@@ -44,6 +86,8 @@ mod msl;
     )
 ))]
 mod parser;
+#[cfg(all(test, feature = "wgsl"))]
+mod samples;
 #[cfg(all(
     feature = "wgsl",
     any(
@@ -70,6 +114,20 @@ mod tests;
         test
     )
 ))]
+mod types;
+#[cfg(all(
+    feature = "wgsl",
+    any(
+        all(target_os = "macos", feature = "metal"),
+        all(target_os = "windows", feature = "dx12"),
+        all(
+            any(target_os = "linux", target_os = "windows", target_os = "android"),
+            feature = "vulkan"
+        ),
+        all(target_arch = "wasm32", feature = "webgl"),
+        test
+    )
+))]
 mod validate;
 #[cfg(all(
     feature = "wgsl",
@@ -80,6 +138,7 @@ mod validate;
             any(target_os = "linux", target_os = "windows", target_os = "android"),
             feature = "vulkan"
         ),
+        all(target_arch = "wasm32", feature = "webgl"),
         test
     )
 ))]
@@ -124,7 +183,7 @@ use crate::error::GpuResult;
     any(target_os = "linux", target_os = "windows", target_os = "android"),
     feature = "vulkan"
 ))]
-use crate::shader::parser::{AddressSpace, parse_u32_lit};
+use crate::shader::parser::AddressSpace;
 
 /// The three tables of slots that a Metal stage has.
 #[cfg(any(
@@ -199,17 +258,34 @@ pub(crate) struct ReflectedBinding {
     pub(crate) vk_desc_type: u32,
 }
 
+/// Parses, checks and lowers WGSL for one of the back ends.
+#[cfg(all(
+    feature = "wgsl",
+    any(
+        all(target_os = "macos", feature = "metal"),
+        all(target_os = "windows", feature = "dx12"),
+        all(
+            any(target_os = "linux", target_os = "windows", target_os = "android"),
+            feature = "vulkan"
+        ),
+        test
+    )
+))]
+fn front_end(wgsl: &str, reserved: &[&str], target: lower::Target) -> GpuResult<parser::Module> {
+    lower::lower_module(parser::parse_wgsl_for(wgsl, reserved)?, target)
+}
+
 /// Parses WGSL source code and compiles it to Apple Metal Shading Language (MSL).
 #[cfg(all(test, feature = "wgsl"))]
 pub(crate) fn wgsl_to_msl(wgsl: &str) -> GpuResult<String> {
-    let module = parser::parse_wgsl_for(wgsl, msl::MSL_RESERVED)?;
+    let module = front_end(wgsl, msl::MSL_RESERVED, lower::Target::Msl)?;
     Ok(msl::emit_msl(&module)?.source)
 }
 
 /// Parses WGSL source code and returns both MSL source and `@workgroup_size` metadata.
 #[cfg(all(feature = "wgsl", target_os = "macos", feature = "metal"))]
 pub(crate) fn compile_wgsl_to_msl(wgsl: &str) -> GpuResult<MslTranslation> {
-    let module = parser::parse_wgsl_for(wgsl, msl::MSL_RESERVED)?;
+    let module = front_end(wgsl, msl::MSL_RESERVED, lower::Target::Msl)?;
     msl::emit_msl(&module)
 }
 
@@ -223,7 +299,7 @@ pub(crate) fn compile_wgsl_to_msl(_wgsl: &str) -> GpuResult<MslTranslation> {
 /// Parses WGSL source code and compiles it to Khronos SPIR-V 1.3 binary words.
 #[cfg(all(test, feature = "wgsl"))]
 pub(crate) fn wgsl_to_spirv(wgsl: &str) -> GpuResult<Vec<u32>> {
-    let module = parser::parse_wgsl(wgsl)?;
+    let module = front_end(wgsl, &[], lower::Target::Spirv)?;
     spirv::emit_spirv(&module)
 }
 
@@ -237,37 +313,27 @@ pub(crate) fn wgsl_to_spirv(wgsl: &str) -> GpuResult<Vec<u32>> {
 pub(crate) fn compile_wgsl_to_spirv_with_bindings(
     wgsl: &str,
 ) -> GpuResult<(Vec<u32>, Vec<ReflectedBinding>)> {
-    let module = parser::parse_wgsl(wgsl)?;
+    let module = front_end(wgsl, &[], lower::Target::Spirv)?;
     let mut bindings = Vec::new();
     for g in module.globals.iter() {
-        let mut group = 0u32;
-        let mut binding: Option<u32> = None;
-        for a in g.attrs.iter() {
-            if a.name == "group" {
-                if let Some(arg) = a.args.first().and_then(|s| parse_u32_lit(s)) {
-                    group = arg;
-                }
-            } else if a.name == "binding" {
-                binding = a.args.first().and_then(|s| parse_u32_lit(s));
-            }
-        }
-        let Some(b) = binding else {
+        let Some(binding) = types::attr_u32(&g.attrs, "binding") else {
             continue;
         };
-        let vk_desc_type = if g.ty.name == "sampler" || g.ty.name == "sampler_comparison" {
-            0u32 // SAMPLER
-        } else if g.ty.name == "texture_storage_2d" {
-            3u32 // STORAGE_IMAGE
-        } else if g.ty.name.starts_with("texture_") {
-            2u32 // SAMPLED_IMAGE
-        } else if g.space == AddressSpace::Uniform {
-            6u32 // UNIFORM_BUFFER
-        } else {
-            7u32 // STORAGE_BUFFER
+        let group = types::attr_u32(&g.attrs, "group").unwrap_or(0);
+        let mut ty = &g.ty;
+        if let ("binding_array", Some(e)) = (ty.name.as_str(), types::element(ty)) {
+            ty = e;
+        }
+        let vk_desc_type = match ty.name.as_str() {
+            "sampler" | "sampler_comparison" => 0,
+            t if t.starts_with("texture_storage_") => 3,
+            t if t.starts_with("texture_") => 2,
+            _ if g.space == AddressSpace::Uniform => 6,
+            _ => 7,
         };
         bindings.push(ReflectedBinding {
             group,
-            binding: b,
+            binding,
             vk_desc_type,
         });
     }
@@ -294,7 +360,7 @@ pub(crate) fn compile_wgsl_to_spirv_with_bindings(
     any(all(target_os = "windows", feature = "dx12"), test)
 ))]
 pub(crate) fn wgsl_to_hlsl(wgsl: &str) -> GpuResult<String> {
-    let module = parser::parse_wgsl_for(wgsl, hlsl::HLSL_RESERVED)?;
+    let module = front_end(wgsl, hlsl::HLSL_RESERVED, lower::Target::Hlsl)?;
     hlsl::emit_hlsl(&module)
 }
 
@@ -316,7 +382,9 @@ pub(crate) fn compile_wgsl_to_glsl_stage(
     entry_name: &str,
     is_fragment: bool,
 ) -> GpuResult<GlslStageTranslation> {
-    let module = parser::parse_wgsl_for(wgsl, glsl::GLSL_RESERVED)?;
+    let mut module = parser::parse_wgsl_for(wgsl, glsl::GLSL_RESERVED)?;
+    glsl::keep_reachable(&mut module, entry_name);
+    let module = lower::lower_module(module, lower::Target::Glsl)?;
     let stage = if is_fragment {
         parser::ShaderStage::Fragment
     } else {

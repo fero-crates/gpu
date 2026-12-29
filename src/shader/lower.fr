@@ -1,0 +1,2571 @@
+//! Lowering: turns parsed WGSL into the simpler WGSL that the back ends translate.
+//!
+//! Behind it
+//! - aliases, `const` numbers without a type, `continuing` blocks, local pointers and type
+//!   inference are gone: every variable has a type, every literal belongs to a type;
+//! - structs, constants and functions stand in front of what uses them;
+//! - names in a function are unique, and none hides a builtin function;
+//! - pointers are left only as `&place` arguments of atomics, `arrayLength` and functions with
+//!   `ptr<function, T>` parameters, which are references in every target language;
+//! - functions with textures, samplers or pointers to resources exist once per resource;
+//! - what is wrong or not supported was reported with its line.
+
+use std::{
+    collections::{HashMap, HashSet},
+    fmt::Write,
+};
+
+use crate::{
+    error::{GpuError, GpuResult},
+    shader::{
+        builtins,
+        constant::{self, Val},
+        parser::{
+            AddressSpace, Attr, ConstDecl, Expr, FuncDecl, GlobalVar, Module, ShaderStage, Stmt,
+            StructDecl, SwitchCase, TypeArg, TypeExpr, parse_u32_lit, parse_wgsl_for,
+        },
+        types::{
+            array_len, binary_type, component, display, element, field_type, find_struct,
+            index_type, is_bool, is_float, is_handle, is_int, is_runtime_array, is_scalar,
+            is_type_name, layout, mangle, mat_of, mat_size, named, scalar_of, struct_layout,
+            tex_info, vec_of, vec_size, with_scalar,
+        },
+        validate::validate_module,
+    },
+};
+
+/// The language that the module is translated to.
+#[derive(Copy, Clone, Debug, PartialEq, Eq)]
+pub(crate) enum Target {
+    Msl,
+    Spirv,
+    Hlsl,
+    Glsl,
+}
+
+/// An expression while it is lowered.
+#[derive(Clone)]
+pub(crate) struct Ev {
+    /// Without meaning if `ty` is abstract: then only `val` counts.
+    pub(crate) e: Expr,
+    /// Scalars without a type are `_int` and `_float`.
+    pub(crate) ty: TypeExpr,
+    pub(crate) val: Option<Val>,
+}
+
+impl Ev {
+    pub(crate) fn new(e: Expr, ty: TypeExpr) -> Ev {
+        Ev { e, ty, val: None }
+    }
+}
+
+/// What a name in a function stands for.
+#[derive(Clone)]
+enum Binding {
+    /// A parameter or variable, under its unique name.
+    Value(String),
+    /// A constant or a pointer: its uses are replaced by it.
+    Replace(Ev),
+}
+
+/// A constant of the module after its evaluation.
+#[derive(Clone)]
+enum ConstState {
+    Pending,
+    Running,
+    /// The declaration stays; uses name it.
+    Named(TypeExpr, Option<Val>),
+    /// Uses are replaced by the value.
+    Replace(Ev),
+}
+
+/// The state of the function that is lowered.
+struct FnState {
+    scopes: Vec<HashMap<String, Binding>>,
+    locals: HashMap<String, TypeExpr>,
+    /// The unique names of the `var`s and references, which can be written to.
+    mutable: HashSet<String>,
+    ret_ty: Option<TypeExpr>,
+    /// Statements that must run before the current one.
+    before: Vec<Stmt>,
+    /// Set where no statement can be put in front, as in the condition of a loop.
+    inline: bool,
+    /// The head of a loop needed statements of its own.
+    is_complex: bool,
+}
+
+impl FnState {
+    fn new(ret_ty: Option<TypeExpr>) -> FnState {
+        FnState {
+            scopes: vec![HashMap::new()],
+            locals: HashMap::new(),
+            mutable: HashSet::new(),
+            ret_ty,
+            before: Vec::new(),
+            inline: false,
+            is_complex: false,
+        }
+    }
+}
+
+pub(crate) struct Lowering {
+    pub(crate) target: Target,
+    src: Module,
+    aliases: HashMap<String, Option<TypeExpr>>,
+    consts: HashMap<String, ConstState>,
+    /// The structs in dependency order; `None` marks one that is being resolved.
+    structs: Vec<StructDecl>,
+    struct_state: HashMap<String, bool>,
+    out_consts: Vec<ConstDecl>,
+    globals: Vec<GlobalVar>,
+    functions: Vec<FuncDecl>,
+    /// The new names of module-scope things that hide a builtin function.
+    renamed: HashMap<String, String>,
+    top_names: HashSet<String>,
+    /// The functions made for certain resources, and the helpers written in WGSL.
+    made: HashMap<String, String>,
+    f: FnState,
+    pub(crate) line: u32,
+}
+
+fn fail<T>(line: u32, msg: &str) -> GpuResult<T> {
+    Err(GpuError::ShaderCompilation(
+        format!("WGSL line {}: {}", line, msg),
+    ))
+}
+
+/// Resolves the declarations of `module`, checks it and lowers its functions.
+pub(crate) fn lower_module(module: Module, target: Target) -> GpuResult<Module> {
+    let mut l = Lowering {
+        target,
+        src: module,
+        aliases: HashMap::new(),
+        consts: HashMap::new(),
+        structs: Vec::new(),
+        struct_state: HashMap::new(),
+        out_consts: Vec::new(),
+        globals: Vec::new(),
+        functions: Vec::new(),
+        renamed: HashMap::new(),
+        top_names: HashSet::new(),
+        made: HashMap::new(),
+        f: FnState::new(None),
+        line: 1,
+    };
+    l.declarations()?;
+    // The functions are not lowered yet: they use the names from the source.
+    let mut globals = l.globals.clone();
+    for (g, original) in globals.iter_mut().zip(l.src.globals.iter()) {
+        g.name = original.name.clone();
+    }
+    let mut resolved = Module {
+        aliases: Vec::new(),
+        structs: l.structs.clone(),
+        globals,
+        consts: l.src.consts.clone(),
+        functions: l.src.functions.clone(),
+        asserts: Vec::new(),
+    };
+    validate_module(&resolved)?;
+    if target != Target::Glsl {
+        crate::shader::zero::clear_workgroup_memory(&mut resolved);
+    }
+    l.src.functions = resolved.functions;
+    l.bodies()?;
+    Ok(Module {
+        aliases: Vec::new(),
+        structs: l.structs,
+        globals: l.globals,
+        consts: l.out_consts,
+        functions: l.functions,
+        asserts: Vec::new(),
+    })
+}
+
+fn unary(op: &str, e: Expr) -> Expr {
+    Expr::Unary {
+        op: op.to_string(),
+        expr: Box::new(e),
+    }
+}
+
+fn binary(op: &str, lhs: Expr, rhs: Expr) -> Expr {
+    Expr::Binary {
+        op: op.to_string(),
+        lhs: Box::new(lhs),
+        rhs: Box::new(rhs),
+    }
+}
+
+pub(crate) fn call(callee: TypeExpr, args: Vec<Expr>) -> Expr {
+    Expr::Call { callee, args }
+}
+
+/// The `T` and the address space of `ptr<space, T>`.
+fn pointee(ty: &TypeExpr) -> Option<(&str, &TypeExpr)> {
+    match (ty.name.as_str(), ty.generics.as_slice()) {
+        ("ptr", [TypeArg::Type(space), TypeArg::Type(t), ..]) => Some((space.name.as_str(), t)),
+        _ => None,
+    }
+}
+
+fn pointer_to(space: &str, ty: TypeExpr) -> TypeExpr {
+    TypeExpr {
+        name: "ptr".to_string(),
+        generics: vec![TypeArg::Type(named(space)), TypeArg::Type(ty)],
+    }
+}
+
+fn is_abstract(ty: &TypeExpr) -> bool {
+    match ty.name.as_str() {
+        "_int" | "_float" => true,
+        "array" => element(ty).is_some_and(is_abstract),
+        _ => matches!(scalar_of(ty).name.as_str(), "_int" | "_float"),
+    }
+}
+
+/// The type a value without one gets if nothing asks for another: `i32` or `f32`.
+fn default_type(ty: &TypeExpr) -> TypeExpr {
+    if ty.name == "array" {
+        let mut t = ty.clone();
+        if let Some(TypeArg::Type(e)) = ty.generics.first() {
+            t.generics[0] = TypeArg::Type(default_type(e));
+        }
+        return t;
+    }
+    match scalar_of(ty).name.as_str() {
+        "_int" => with_scalar(ty, named("i32")),
+        "_float" => with_scalar(ty, named("f32")),
+        _ => ty.clone(),
+    }
+}
+
+/// Whether evaluating the expression calls a function that may do something.
+fn has_effects(e: &Expr) -> bool {
+    match e {
+        Expr::Ident(_) | Expr::IntLit(_) | Expr::FloatLit(_) | Expr::BoolLit(_) => false,
+        Expr::Unary { expr, .. } | Expr::Field { base: expr, .. } => has_effects(expr),
+        Expr::Binary { lhs, rhs, .. }
+        | Expr::Index {
+            base: lhs,
+            index: rhs,
+        } => has_effects(lhs) || has_effects(rhs),
+        Expr::Call { callee, args } => {
+            let name = callee.name.as_str();
+            let pure = is_type_name(name)
+                || (builtins::is_builtin(name)
+                    && !name.starts_with("atomic")
+                    && !name.starts_with("subgroup")
+                    && !name.ends_with("Barrier")
+                    && name != "textureStore");
+            !pure || args.iter().any(has_effects)
+        }
+    }
+}
+
+/// Whether the expression only has literals, constants and constructors.
+fn is_plain_constant(e: &Expr) -> bool {
+    match e {
+        Expr::Ident(_) | Expr::IntLit(_) | Expr::FloatLit(_) | Expr::BoolLit(_) => true,
+        Expr::Unary { expr, .. } => is_plain_constant(expr),
+        Expr::Binary { lhs, rhs, .. } => is_plain_constant(lhs) && is_plain_constant(rhs),
+        Expr::Call { callee, args } => {
+            !builtins::is_builtin(&callee.name) && args.iter().all(is_plain_constant)
+        }
+        _ => false,
+    }
+}
+
+impl Lowering {
+    pub(crate) fn err<T>(&self, msg: &str) -> GpuResult<T> {
+        fail(self.line, msg)
+    }
+
+    // -----------------------------------------------------------------------
+    // Module scope
+    // -----------------------------------------------------------------------
+
+    fn declarations(&mut self) -> GpuResult<()> {
+        let m = self.src.clone();
+        for name in m
+            .structs
+            .iter()
+            .map(|s| &s.name)
+            .chain(m.aliases.iter().map(|a| &a.name))
+            .chain(m.globals.iter().map(|g| &g.name))
+            .chain(m.consts.iter().map(|c| &c.name))
+            .chain(m.functions.iter().map(|f| &f.name))
+        {
+            if !self.top_names.insert(name.clone()) {
+                return self.err(&format!("duplicate top-level declaration `{}`", name));
+            }
+            if builtins::is_builtin(name) {
+                self.renamed.insert(name.clone(), format!("_wgsl_{}", name));
+            }
+        }
+        for c in m.consts.iter() {
+            self.consts.insert(c.name.clone(), ConstState::Pending);
+        }
+        for a in m.aliases.iter() {
+            self.resolve_type(&named(&a.name))?;
+        }
+        for s in m.structs.iter() {
+            self.resolve_struct(&s.name)?;
+        }
+        for c in m.consts.iter() {
+            self.constant(&c.name)?;
+        }
+        for (line, e) in m.asserts.iter() {
+            self.line = *line;
+            self.const_assert(e)?;
+        }
+        for g in m.globals.iter() {
+            let g = self.global(g)?;
+            self.globals.push(g);
+        }
+        for i in 0..m.functions.len() {
+            let mut f = m.functions[i].clone();
+            self.line = f.line;
+            for p in f.params.iter_mut() {
+                p.ty = self.resolve_type(&p.ty)?;
+                self.resolve_attrs(&mut p.attrs)?;
+            }
+            if let Some(ref t) = f.ret_ty {
+                f.ret_ty = Some(self.resolve_type(t)?);
+            }
+            self.resolve_attrs(&mut f.ret_attrs)?;
+            self.resolve_attrs(&mut f.attrs)?;
+            if let Some(a) = f.attrs.iter().find(|a| a.name == "workgroup_size") {
+                for (axis, text) in a.args.iter().enumerate().take(3) {
+                    f.workgroup_size[axis] = parse_u32_lit(text).unwrap_or(0);
+                }
+            }
+            if f.stage != ShaderStage::Helper {
+                self.renamed.remove(&f.name);
+            }
+            self.src.functions[i] = f;
+        }
+        Ok(())
+    }
+
+    /// Replaces the constant expressions in attributes by numbers.
+    fn resolve_attrs(&mut self, attrs: &mut [Attr]) -> GpuResult<()> {
+        for a in attrs.iter_mut() {
+            for (arg, e) in a.args.iter_mut().zip(a.exprs.iter()) {
+                let v = self.expr(e)?;
+                match v.val {
+                    Some(Val::Int(n)) if n >= 0 && n <= u32::MAX as i64 => *arg = n.to_string(),
+                    _ => {
+                        return self.err(
+                            &format!(
+                            "@{} needs a constant number that is not negative",
+                            a.name
+                        ),
+                        );
+                    }
+                }
+            }
+            let ok = match a.name.as_str() {
+                "align" => a
+                    .args
+                    .first()
+                    .and_then(|s| parse_u32_lit(s))
+                    .is_some_and(|n| n.is_power_of_two()),
+                "size" | "location" | "group" | "binding" | "workgroup_size" | "builtin" => {
+                    !a.args.is_empty()
+                }
+                _ => true,
+            };
+            if !ok {
+                return self.err(&format!("@{} has a wrong value", a.name));
+            }
+        }
+        Ok(())
+    }
+
+    fn resolve_struct(&mut self, name: &str) -> GpuResult<()> {
+        match self.struct_state.get(name) {
+            Some(true) => return Ok(()),
+            Some(false) => return self.err(&format!("struct `{}` contains itself", name)),
+            None => {}
+        }
+        let Some(mut st) = self.src.structs.iter().find(|s| s.name == name).cloned() else {
+            return self.err(&format!("unknown type `{}`", name));
+        };
+        self.struct_state.insert(name.to_string(), false);
+        let line = std::mem::replace(&mut self.line, st.line);
+        if st.fields.is_empty() {
+            return self.err(&format!("struct `{}` has no fields", name));
+        }
+        let last = st.fields.len() - 1;
+        for (i, f) in st.fields.iter_mut().enumerate() {
+            f.ty = self.resolve_type(&f.ty)?;
+            self.resolve_attrs(&mut f.attrs)?;
+            if is_handle(&f.ty) || f.ty.name == "ptr" {
+                return self.err(
+                    &format!(
+                    "field `{}` cannot have the type {}",
+                    f.name,
+                    display(&f.ty)
+                ),
+                );
+            }
+            if self.is_unsized(&f.ty) && (i != last || !is_runtime_array(&f.ty)) {
+                return self.err(
+                    &format!(
+                    "`{}`: only the last field of a struct can be an array without a size",
+                    f.name
+                ),
+                );
+            }
+        }
+        self.line = line;
+        self.struct_state.insert(name.to_string(), true);
+        st.name = self.top_name(name);
+        self.structs.push(st);
+        Ok(())
+    }
+
+    /// Whether the size of the type is only known at run time.
+    fn is_unsized(&self, ty: &TypeExpr) -> bool {
+        is_runtime_array(ty)
+            || find_struct(&self.structs, &ty.name)
+                .and_then(|s| s.fields.last())
+                .is_some_and(|f| is_runtime_array(&f.ty))
+    }
+
+    /// The type under its only spelling after the lowering.
+    pub(crate) fn resolve_type(&mut self, ty: &TypeExpr) -> GpuResult<TypeExpr> {
+        let name = ty.name.as_str();
+        let args = ty.generics.len();
+        let short = |suffix: &str| match suffix {
+            "f" => Some("f32"),
+            "i" => Some("i32"),
+            "u" => Some("u32"),
+            "h" => Some("f16"),
+            _ => None,
+        };
+        if args == 0 && is_scalar(ty) {
+            if name == "f16" && self.target != Target::Msl {
+                return self.err("f16 is only supported on Metal");
+            }
+            return Ok(ty.clone());
+        }
+        if args == 0 && name.len() > 1 && name.is_ascii() {
+            let (base, suffix) = name.split_at(name.len() - 1);
+            let base = named(base);
+            if let (Some(s), true) = (
+                short(suffix),
+                vec_size(&base).is_some() || mat_size(&base).is_some(),
+            ) {
+                return self.resolve_type(&TypeExpr {
+                    name: base.name,
+                    generics: vec![TypeArg::Type(named(s))],
+                });
+            }
+        }
+        if vec_size(ty).is_some() || mat_size(ty).is_some() {
+            let Some(e) = element(ty).cloned() else {
+                return self.err(&format!("`{}` needs the type of its components", name));
+            };
+            let e = self.resolve_type(&e)?;
+            if args != 1 || !is_scalar(&e) || (mat_size(ty).is_some() && !is_float(&e)) {
+                return self.err(&format!("`{}` cannot have such components", name));
+            }
+            return Ok(with_scalar(ty, e));
+        }
+        if name == "array" || name == "binding_array" {
+            let Some(e) = element(ty).cloned() else {
+                return self.err("an array needs the type of its elements");
+            };
+            let e = self.resolve_type(&e)?;
+            if self.is_unsized(&e) || e.name == "ptr" {
+                return self.err(&format!("no array can have elements of type {}", display(&e)));
+            }
+            let mut generics = vec![TypeArg::Type(e)];
+            if let Some(size) = ty.generics.get(1) {
+                generics.push(TypeArg::Int(self.array_size(size)?));
+            }
+            return Ok(TypeExpr {
+                name: name.to_string(),
+                generics,
+            });
+        }
+        if name == "atomic" {
+            let e = match element(ty) {
+                Some(e) => self.resolve_type(&e.clone())?,
+                None => named(""),
+            };
+            if e.name != "u32" && e.name != "i32" {
+                return self.err("only atomic<u32> and atomic<i32> exist");
+            }
+            return Ok(TypeExpr {
+                name: "atomic".to_string(),
+                generics: vec![TypeArg::Type(e)],
+            });
+        }
+        if name == "ptr" {
+            let (Some(TypeArg::Type(space)), Some(TypeArg::Type(t))) =
+                (ty.generics.first(), ty.generics.get(1))
+            else {
+                return self.err("a pointer needs an address space and a type");
+            };
+            let t = self.resolve_type(&t.clone())?;
+            return Ok(pointer_to(&space.name, t));
+        }
+        if matches!(name, "sampler" | "sampler_comparison" | "acceleration_structure") {
+            return Ok(ty.clone());
+        }
+        if name.starts_with("texture_") {
+            let mut t = ty.clone();
+            if let (false, Some(TypeArg::Type(e))) = (
+                name.starts_with("texture_storage_"),
+                t.generics.first().cloned(),
+            ) {
+                t.generics[0] = TypeArg::Type(self.resolve_type(&e)?);
+            }
+            if tex_info(&t).is_none() {
+                return self.err(&format!("unknown texture type {}", display(ty)));
+            }
+            return Ok(t);
+        }
+        if args > 0 {
+            return self.err(&format!("unknown type {}", display(ty)));
+        }
+        match self.aliases.get(name) {
+            Some(Some(t)) => return Ok(t.clone()),
+            Some(None) => return self.err(&format!("alias `{}` stands for itself", name)),
+            None => {}
+        }
+        if let Some(a) = self.src.aliases.iter().find(|a| a.name == name).cloned() {
+            self.aliases.insert(a.name.clone(), None);
+            let t = self.resolve_type(&a.ty)?;
+            self.aliases.insert(a.name, Some(t.clone()));
+            return Ok(t);
+        }
+        self.resolve_struct(name)?;
+        Ok(named(self.renamed.get(name).map_or(name, |s| s.as_str())))
+    }
+
+    fn array_size(&mut self, size: &TypeArg) -> GpuResult<u32> {
+        let e = match size {
+            TypeArg::Int(0) => return self.err("an array needs at least one element"),
+            TypeArg::Int(n) => return Ok(*n),
+            TypeArg::Type(t) => Expr::Ident(t.name.clone()),
+            TypeArg::Expr(e) => e.as_ref().clone(),
+        };
+        match self.expr(&e)?.val {
+            Some(Val::Int(n)) if n > 0 && n <= u32::MAX as i64 => Ok(n as u32),
+            _ => self.err("the size of an array must be a constant number above 0"),
+        }
+    }
+
+    /// Evaluates a constant of the module, if that did not happen yet.
+    fn constant(&mut self, name: &str) -> GpuResult<ConstState> {
+        match self.consts.get(name) {
+            Some(ConstState::Running) => {
+                return self.err(&format!("constant `{}` depends on itself", name));
+            }
+            Some(ConstState::Pending) => {}
+            Some(done) => return Ok(done.clone()),
+            None => return self.err(&format!("`{}` is not declared", name)),
+        }
+        let Some(c) = self.src.consts.iter().find(|c| c.name == name).cloned() else {
+            return self.err(&format!("`{}` is not declared", name));
+        };
+        self.consts.insert(name.to_string(), ConstState::Running);
+        let line = std::mem::replace(&mut self.line, c.line);
+        // The scopes of a function must not be seen from here.
+        let state = std::mem::replace(&mut self.f, FnState::new(None));
+        let Some(value) = c.value.as_ref() else {
+            return self.err(
+                &format!(
+                "override `{}` needs a default value: pipelines cannot set it",
+                name
+            ),
+            );
+        };
+        let mut v = self.expr(value)?;
+        if let Some(ref t) = c.ty {
+            let t = self.resolve_type(t)?;
+            v = self.to_type(v, &t)?;
+        }
+        if v.ty.name == "array" {
+            v = self.concrete(v)?;
+        }
+        let new = if is_abstract(&v.ty) {
+            ConstState::Replace(v)
+        } else if is_plain_constant(&v.e) || v.val.is_some() {
+            if !is_plain_constant(&v.e) {
+                if let Some(ref val) = v.val {
+                    v.e = self.literal(val, &v.ty)?;
+                }
+            }
+            let new_name = self.top_name(name);
+            self.out_consts.push(ConstDecl {
+                line: c.line,
+                name: new_name,
+                ty: Some(v.ty.clone()),
+                value: Some(v.e),
+            });
+            ConstState::Named(v.ty, v.val)
+        } else if matches!(v.ty.name.as_str(), "ptr") {
+            return self.err(&format!("`{}` cannot be a constant", name));
+        } else {
+            ConstState::Replace(v)
+        };
+        self.f = state;
+        self.line = line;
+        self.consts.insert(name.to_string(), new.clone());
+        Ok(new)
+    }
+
+    fn top_name(&self, name: &str) -> String {
+        self.renamed
+            .get(name)
+            .cloned()
+            .unwrap_or_else(|| name.to_string())
+    }
+
+    fn global(&mut self, g: &GlobalVar) -> GpuResult<GlobalVar> {
+        self.line = g.line;
+        let mut g = g.clone();
+        self.resolve_attrs(&mut g.attrs)?;
+        let mut init = match g.init {
+            Some(ref e) => Some(self.expr(e)?),
+            None => None,
+        };
+        if let Some(ref t) = g.declared {
+            g.ty = self.resolve_type(t)?;
+        } else if let Some(v) = init.take() {
+            let v = self.concrete(v)?;
+            g.ty = v.ty.clone();
+            init = Some(v);
+        }
+        if let Some(v) = init {
+            if g.space != AddressSpace::Private {
+                return self
+                    .err(&format!("only private variables start with a value: `{}`", g.name));
+            }
+            let v = self.to_type(v, &g.ty)?;
+            if !is_plain_constant(&v.e) && v.val.is_none() {
+                return self.err(
+                    &format!(
+                    "the initial value of `{}` cannot be computed by the compiler",
+                    g.name
+                ),
+                );
+            }
+            g.init = Some(match v.val {
+                Some(ref val) if !is_plain_constant(&v.e) => self.literal(val, &g.ty)?,
+                _ => v.e,
+            });
+        }
+        g.declared = Some(g.ty.clone());
+        self.check_global(&g)?;
+        g.name = self.top_name(&g.name);
+        Ok(g)
+    }
+
+    fn check_global(&self, g: &GlobalVar) -> GpuResult<()> {
+        let in_buffer = matches!(
+            g.space,
+            AddressSpace::Uniform | AddressSpace::StorageRead | AddressSpace::StorageReadWrite
+        );
+        if is_handle(&g.ty) || (g.ty.name == "array" && element(&g.ty).is_some_and(is_handle)) {
+            if g.space != AddressSpace::None {
+                return self.err(&format!("`{}` must be declared with `var` alone", g.name));
+            }
+            return Ok(());
+        }
+        if g.space == AddressSpace::None {
+            return self.err(&format!("variable `{}` needs an address space", g.name));
+        }
+        if in_buffer {
+            let Some((_, size)) = layout(&g.ty, &self.structs) else {
+                return self.err(
+                    &format!(
+                    "`{}` cannot be in a buffer: {} has no fixed memory layout",
+                    g.name,
+                    display(&g.ty)
+                ),
+                );
+            };
+            if size > i32::MAX as u64 {
+                return self.err(&format!("the type of `{}` is too large", g.name));
+            }
+        } else if self.is_unsized(&g.ty) {
+            return self.err(
+                &format!(
+                "`{}`: an array without a size can only be in a storage buffer",
+                g.name
+            ),
+            );
+        }
+        if g.space == AddressSpace::Uniform {
+            if self.is_unsized(&g.ty) {
+                return self.err(
+                    &format!(
+                    "`{}`: a uniform buffer needs an array size",
+                    g.name
+                ),
+                );
+            }
+            self.check_uniform(&g.ty, &g.name)?;
+        }
+        Ok(())
+    }
+
+    /// The rules of WGSL that make a layout valid for uniform buffers on every system.
+    fn check_uniform(&self, ty: &TypeExpr, name: &str) -> GpuResult<()> {
+        if ty.name == "atomic" {
+            return self.err(&format!("`{}`: no atomics in uniform buffers", name));
+        }
+        if ty.name == "array" {
+            let Some(e) = element(ty) else {
+                return Ok(());
+            };
+            let stride = crate::shader::types::array_stride(e, &self.structs).unwrap_or(0);
+            if stride % 16 != 0 {
+                return self.err(
+                    &format!(
+                    "`{}`: in a uniform buffer the elements of an array must take a multiple of 16 bytes, but {} takes {}",
+                    name,
+                    display(e),
+                    stride
+                ),
+                );
+            }
+            return self.check_uniform(e, name);
+        }
+        let Some(st) = find_struct(&self.structs, &ty.name) else {
+            return Ok(());
+        };
+        let Some((offsets, _, _)) = struct_layout(st, &self.structs) else {
+            return Ok(());
+        };
+        for (i, f) in st.fields.iter().enumerate() {
+            let is_struct = find_struct(&self.structs, &f.ty.name).is_some();
+            if (is_struct || f.ty.name == "array") && offsets[i] % 16 != 0 {
+                return self.err(
+                    &format!(
+                    "`{}.{}` must start at a multiple of 16 bytes in a uniform buffer; add @align(16)",
+                    st.name, f.name
+                ),
+                );
+            }
+            if is_struct {
+                let size = layout(&f.ty, &self.structs).map_or(0, |l| l.1);
+                let end = offsets[i] + crate::shader::types::round_up(size, 16);
+                if offsets.get(i + 1).is_some_and(|next| *next < end) {
+                    return self.err(
+                        &format!(
+                        "`{}.{}` must start 16 bytes behind the struct in front of it in a uniform buffer; add @align(16)",
+                        st.name,
+                        st.fields[i + 1].name
+                    ),
+                    );
+                }
+            }
+            self.check_uniform(&f.ty, name)?;
+        }
+        Ok(())
+    }
+
+    fn const_assert(&mut self, e: &Expr) -> GpuResult<()> {
+        match self.expr(e)?.val {
+            Some(Val::Bool(true)) => Ok(()),
+            Some(Val::Bool(false)) => self.err("const_assert failed"),
+            _ => self.err("const_assert needs a constant of type bool"),
+        }
+    }
+
+    // -----------------------------------------------------------------------
+    // Functions
+    // -----------------------------------------------------------------------
+
+    fn bodies(&mut self) -> GpuResult<()> {
+        for name in self.call_order() {
+            let Some(f) = self.src.functions.iter().find(|f| f.name == name).cloned() else {
+                continue;
+            };
+            if f.params.iter().any(|p| Self::is_resource_param(&p.ty)) {
+                if f.stage != ShaderStage::Helper {
+                    self.line = f.line;
+                    return self.err("an entry point cannot have such parameters");
+                }
+                // Made for the resources of each call.
+                continue;
+            }
+            let new_name = self.top_name(&f.name);
+            self.function(f, new_name, Vec::new())?;
+        }
+        Ok(())
+    }
+
+    /// The functions, each behind those that it calls.
+    fn call_order(&self) -> Vec<String> {
+        let mut order = Vec::new();
+        let mut done: HashSet<String> = HashSet::new();
+        for f in self.src.functions.iter() {
+            // (function, whether its calls are already on the stack)
+            let mut stack = vec![(f.name.clone(), false)];
+            while let Some((name, expanded)) = stack.pop() {
+                if expanded {
+                    order.push(name);
+                    continue;
+                }
+                if !done.insert(name.clone()) {
+                    continue;
+                }
+                let Some(f) = self.src.functions.iter().find(|f| f.name == name) else {
+                    continue;
+                };
+                stack.push((name, true));
+                for callee in crate::shader::validate::called_functions(&f.body)
+                    .into_iter()
+                    .rev()
+                {
+                    if !done.contains(callee) {
+                        stack.push((callee.to_string(), false));
+                    }
+                }
+            }
+        }
+        order
+    }
+
+    /// Parameters that no target language can pass around: one function is made per argument.
+    fn is_resource_param(ty: &TypeExpr) -> bool {
+        is_handle(ty)
+            || pointee(ty).is_some_and(|(space, _)| space != "function" && space != "private")
+    }
+
+    /// Lowers `f` under the name `new_name`. `places` has the arguments for the parameters that
+    /// are resources, by the index of the parameter.
+    fn function(
+        &mut self,
+        mut f: FuncDecl,
+        new_name: String,
+        places: Vec<(usize, Ev)>,
+    ) -> GpuResult<()> {
+        let outer = std::mem::replace(&mut self.f, FnState::new(f.ret_ty.clone()));
+        let outer_line = std::mem::replace(&mut self.line, f.line);
+        let mut params = Vec::with_capacity(f.params.len());
+        for (i, mut p) in std::mem::take(&mut f.params).into_iter().enumerate() {
+            if let Some((_, place)) = places.iter().find(|(k, _)| *k == i) {
+                self.bind(&p.name, Binding::Replace(place.clone()));
+                continue;
+            }
+            if self.is_unsized(&p.ty) {
+                return self.err(&format!("parameter `{}` has no fixed size", p.name));
+            }
+            match pointee(&p.ty).map(|(s, t)| (s.to_string(), t.clone())) {
+                Some((space, t)) => {
+                    let unique = self.unique(&p.name, &t, true);
+                    let place = unary("&", Expr::Ident(unique.clone()));
+                    self.bind(
+                        &p.name,
+                        Binding::Replace(Ev::new(place, pointer_to(&space, t))),
+                    );
+                    p.name = unique;
+                }
+                None => {
+                    let unique = self.unique(&p.name, &p.ty, false);
+                    self.bind(&p.name, Binding::Value(unique.clone()));
+                    p.name = unique;
+                }
+            }
+            params.push(p);
+        }
+        f.params = params;
+        let body = std::mem::take(&mut f.body);
+        f.body = self.stmts(&body)?;
+        if f.ret_ty.is_some() && !always_returns(&f.body) {
+            self.line = f.line;
+            return self
+                .err(&format!("function `{}` does not return a value on every path", f.name));
+        }
+        f.name = new_name;
+        let state = std::mem::replace(&mut self.f, outer);
+        self.line = outer_line;
+        f.locals = state.locals;
+        self.functions.push(f);
+        Ok(())
+    }
+
+    /// Adds functions and structs that are written in WGSL, once.
+    pub(crate) fn add_helper(&mut self, key: &str, source: &str) -> GpuResult<()> {
+        if self.made.contains_key(key) {
+            return Ok(());
+        }
+        self.made.insert(key.to_string(), String::new());
+        let m = parse_wgsl_for(source, &[])?;
+        for s in m.structs.into_iter() {
+            self.struct_state.insert(s.name.clone(), true);
+            self.structs.push(s);
+        }
+        for f in m.functions.into_iter() {
+            let name = f.name.clone();
+            self.function(f, name, Vec::new())?;
+        }
+        Ok(())
+    }
+
+    fn bind(&mut self, name: &str, b: Binding) {
+        if let Some(scope) = self.f.scopes.last_mut() {
+            scope.insert(name.to_string(), b);
+        }
+    }
+
+    fn lookup(&self, name: &str) -> Option<&Binding> {
+        self.f.scopes.iter().rev().find_map(|s| s.get(name))
+    }
+
+    /// A name for a new local variable that nothing else has where it is visible.
+    fn unique(&mut self, name: &str, ty: &TypeExpr, mutable: bool) -> String {
+        let visible = |l: &Lowering, n: &str| {
+            l.f.scopes.iter().any(|s| {
+                s.values().any(|b| match b {
+                    Binding::Value(v) => v == n,
+                    Binding::Replace(ev) => root(&ev.e) == Some(n),
+                })
+            })
+        };
+        let mut candidate = name.to_string();
+        let mut n = 0u32;
+        loop {
+            let usable = !builtins::is_builtin(&candidate)
+                && !is_type_name(&candidate)
+                && !self.top_names.contains(&candidate)
+                && !visible(&*self, &candidate)
+                && self.f.locals.get(&candidate).map_or(true, |t| {
+                    t == ty && self.f.mutable.contains(&candidate) == mutable
+                });
+            if usable {
+                break;
+            }
+            n += 1;
+            candidate = format!("{}_{}", name.trim_end_matches('_'), n);
+        }
+        self.f.locals.insert(candidate.clone(), ty.clone());
+        if mutable {
+            self.f.mutable.insert(candidate.clone());
+        }
+        candidate
+    }
+
+    // -----------------------------------------------------------------------
+    // Statements
+    // -----------------------------------------------------------------------
+
+    fn scoped(&mut self, body: &[Stmt]) -> GpuResult<Vec<Stmt>> {
+        self.f.scopes.push(HashMap::new());
+        let r = self.stmts(body);
+        self.f.scopes.pop();
+        r
+    }
+
+    fn stmts(&mut self, body: &[Stmt]) -> GpuResult<Vec<Stmt>> {
+        let mut out = Vec::with_capacity(body.len());
+        for s in body.iter() {
+            self.stmt(s, &mut out)?;
+        }
+        Ok(out)
+    }
+
+    /// Puts the statements that the last expressions need into `out`.
+    fn flush(&mut self, out: &mut Vec<Stmt>) {
+        out.append(&mut self.f.before);
+    }
+
+    /// Lowers an expression where no statement can be put in front of it.
+    fn inline_expr(&mut self, e: &Expr, ty: &TypeExpr) -> GpuResult<Expr> {
+        let outer = std::mem::replace(&mut self.f.inline, true);
+        let v = self.expr(e);
+        self.f.inline = outer;
+        Ok(self.to_type(v?, ty)?.e)
+    }
+
+    /// Runs `s` before the current statement.
+    pub(crate) fn put_before(&mut self, s: Stmt) -> GpuResult<()> {
+        if self.f.inline {
+            // `looped` catches this.
+            self.f.is_complex = true;
+            return self.err("this expression is too complex for the head of a loop");
+        }
+        self.f.before.push(s);
+        Ok(())
+    }
+
+    /// Keeps a value in a new `let` and gives its name.
+    pub(crate) fn keep(&mut self, v: Ev, name: &str) -> GpuResult<Expr> {
+        let unique = self.unique(name, &v.ty, false);
+        // Not visible for the program, but taken until the end of the scope.
+        self.bind(&format!("{} ", unique), Binding::Value(unique.clone()));
+        self.put_before(Stmt::Var {
+            is_let: true,
+            name: unique.clone(),
+            ty: Some(v.ty),
+            init: Some(v.e),
+        })?;
+        Ok(Expr::Ident(unique))
+    }
+
+    fn stmt(&mut self, s: &Stmt, out: &mut Vec<Stmt>) -> GpuResult<()> {
+        // Those with statements inside have functions of their own, which keeps the frames of
+        // the recursion small.
+        match s {
+            Stmt::Block(body) => {
+                let body = self.scoped(body)?;
+                out.push(Stmt::Block(body));
+                Ok(())
+            }
+            Stmt::If {
+                cond,
+                then_body,
+                else_body,
+            } => self.if_stmt(cond, then_body, else_body.as_deref(), out),
+            Stmt::Switch { selector, cases } => self.switch(selector, cases, out),
+            Stmt::Loop { body, continuing } => self.loop_stmt(body, continuing, out),
+            Stmt::While { .. } | Stmt::For { .. } => self.while_or_for(s, out),
+            _ => self.simple_stmt(s, out),
+        }
+    }
+
+    fn condition(&mut self, cond: &Expr, out: &mut Vec<Stmt>) -> GpuResult<Expr> {
+        let cond = self.expr(cond)?;
+        let cond = self.to_type(cond, &named("bool"))?.e;
+        self.flush(out);
+        Ok(cond)
+    }
+
+    fn if_stmt(
+        &mut self,
+        cond: &Expr,
+        then_body: &[Stmt],
+        else_body: Option<&[Stmt]>,
+        out: &mut Vec<Stmt>,
+    ) -> GpuResult<()> {
+        let cond = self.condition(cond, out)?;
+        let then_body = self.scoped(then_body)?;
+        let else_body = match else_body {
+            Some(b) => Some(self.scoped(b)?),
+            None => None,
+        };
+        out.push(Stmt::If {
+            cond,
+            then_body,
+            else_body,
+        });
+        Ok(())
+    }
+
+    fn loop_stmt(
+        &mut self,
+        body: &[Stmt],
+        continuing: &[Stmt],
+        out: &mut Vec<Stmt>,
+    ) -> GpuResult<()> {
+        self.f.scopes.push(HashMap::new());
+        let mut body = self.stmts(body)?;
+        let mut tail = Vec::new();
+        for s in continuing.iter() {
+            match s {
+                Stmt::BreakIf(e) => {
+                    let cond = self.expr(e)?;
+                    let cond = self.to_type(cond, &named("bool"))?.e;
+                    self.flush(&mut tail);
+                    tail.push(Stmt::If {
+                        cond,
+                        then_body: vec![Stmt::Break],
+                        else_body: None,
+                    });
+                }
+                s => self.stmt(s, &mut tail)?,
+            }
+        }
+        self.f.scopes.pop();
+        if !tail.is_empty() {
+            let breaks = continuing.iter().any(|s| matches!(s, Stmt::BreakIf(_)));
+            self.before_continue(&mut body, &tail, breaks, false)?;
+            if !matches!(
+                body.last(),
+                Some(Stmt::Break | Stmt::Continue | Stmt::Return(_) | Stmt::Discard)
+            ) {
+                body.append(&mut tail);
+            }
+        }
+        out.push(Stmt::Loop {
+            body,
+            continuing: Vec::new(),
+        });
+        Ok(())
+    }
+
+    fn while_or_for(&mut self, s: &Stmt, out: &mut Vec<Stmt>) -> GpuResult<()> {
+        let scopes = self.f.scopes.len();
+        let inline = self.f.inline;
+        self.f.is_complex = false;
+        let mut made = Vec::new();
+        match self.looped(s, &mut made) {
+            Err(_) if self.f.is_complex => {
+                // The head has no place for statements, the body of a `loop` has.
+                self.f.is_complex = false;
+                self.f.scopes.truncate(scopes);
+                self.f.inline = inline;
+                self.stmt(&as_loop(s), out)?;
+            }
+            Err(e) => return Err(e),
+            Ok(()) => out.append(&mut made),
+        }
+        Ok(())
+    }
+
+    fn simple_stmt(&mut self, s: &Stmt, out: &mut Vec<Stmt>) -> GpuResult<()> {
+        match s {
+            Stmt::Line(n) => self.line = *n,
+            Stmt::ConstAssert(e) => self.const_assert(e)?,
+            Stmt::Const { name, ty, value } => {
+                let mut v = self.expr(value)?;
+                if let Some(t) = ty {
+                    let t = self.resolve_type(t)?;
+                    v = self.to_type(v, &t)?;
+                }
+                if v.ty.name != "array" && v.val.is_some() {
+                    if let (Some(val), false) = (&v.val, is_abstract(&v.ty)) {
+                        v.e = self.literal(val, &v.ty)?;
+                    }
+                    self.bind(name, Binding::Replace(v));
+                } else {
+                    let v = self.concrete(v)?;
+                    self.declare(true, name, v, out)?;
+                }
+            }
+            Stmt::BreakIf(_) => return self.err("`break if` is only allowed in `continuing`"),
+            Stmt::Var {
+                is_let,
+                name,
+                ty,
+                init,
+            } => {
+                let ty = match ty {
+                    Some(t) => Some(self.resolve_type(t)?),
+                    None => None,
+                };
+                let v = match (init, ty) {
+                    (Some(e), Some(t)) => {
+                        let v = self.expr(e)?;
+                        self.to_type(v, &t)?
+                    }
+                    (Some(e), None) => {
+                        let v = self.expr(e)?;
+                        self.concrete(v)?
+                    }
+                    (None, Some(t)) => {
+                        let zero = call(t.clone(), Vec::new());
+                        Ev::new(zero, t)
+                    }
+                    (None, None) => {
+                        return self.err(&format!("variable `{}` needs a type or a value", name));
+                    }
+                };
+                if v.ty.name == "ptr" {
+                    if !*is_let {
+                        return self.err("pointers can only be kept with `let`");
+                    }
+                    let v = self.freeze(v)?;
+                    self.flush(out);
+                    self.bind(name, Binding::Replace(v));
+                    return Ok(());
+                }
+                self.declare(*is_let, name, v, out)?;
+            }
+            Stmt::Assign { target, op, value } => self.assign(target, op, value, out)?,
+            Stmt::Return(e) => {
+                let e = match (e, self.f.ret_ty.clone()) {
+                    (Some(e), Some(t)) => {
+                        let v = self.expr(e)?;
+                        Some(self.to_type(v, &t)?.e)
+                    }
+                    (None, None) => None,
+                    _ => return self.err("the function and its `return` disagree about a value"),
+                };
+                self.flush(out);
+                out.push(Stmt::Return(e));
+            }
+            Stmt::Expr(e) => {
+                let v = self.expr(e)?;
+                self.flush(out);
+                if !is_abstract(&v.ty) && has_effects(&v.e) {
+                    out.push(Stmt::Expr(v.e));
+                }
+            }
+            // `break`, `continue` and `discard`; `stmt` has the rest.
+            other => out.push(other.clone()),
+        }
+        Ok(())
+    }
+
+    /// `while` and `for`, whose heads have to stay simple expressions.
+    fn looped(&mut self, s: &Stmt, out: &mut Vec<Stmt>) -> GpuResult<()> {
+        match s {
+            Stmt::While { cond, body } => {
+                let cond = self.inline_expr(cond, &named("bool"))?;
+                let body = self.scoped(body)?;
+                out.push(Stmt::While { cond, body });
+            }
+            Stmt::For {
+                init,
+                cond,
+                update,
+                body,
+            } => {
+                self.f.scopes.push(HashMap::new());
+                let mut head = Vec::new();
+                if let Some(i) = init {
+                    self.stmt(i, &mut head)?;
+                }
+                let init = head.pop().map(Box::new);
+                let cond = match cond {
+                    Some(c) => Some(self.inline_expr(c, &named("bool"))?),
+                    None => None,
+                };
+                let update = match update {
+                    Some(u) => {
+                        let mut parts = Vec::new();
+                        let outer = std::mem::replace(&mut self.f.inline, true);
+                        let r = self.stmt(u, &mut parts);
+                        self.f.inline = outer;
+                        r?;
+                        if parts.len() > 1 {
+                            self.f.is_complex = true;
+                            return self.err("this is too complex for the head of a loop");
+                        }
+                        parts.pop().map(Box::new)
+                    }
+                    None => None,
+                };
+                let body = self.scoped(body)?;
+                self.f.scopes.pop();
+                let s = Stmt::For {
+                    init,
+                    cond,
+                    update,
+                    body,
+                };
+                if head.is_empty() {
+                    out.push(s);
+                } else {
+                    head.push(s);
+                    out.push(Stmt::Block(head));
+                }
+            }
+            _ => {}
+        }
+        Ok(())
+    }
+
+    fn declare(&mut self, is_let: bool, name: &str, v: Ev, out: &mut Vec<Stmt>) -> GpuResult<()> {
+        if is_handle(&v.ty) || v.ty.name == "atomic" {
+            return self.err(&format!("`{}` cannot hold {}", name, display(&v.ty)));
+        }
+        if self.is_unsized(&v.ty) {
+            return self.err(&format!("`{}` cannot hold a value without a fixed size", name));
+        }
+        self.flush(out);
+        let unique = self.unique(name, &v.ty, !is_let);
+        self.bind(name, Binding::Value(unique.clone()));
+        out.push(Stmt::Var {
+            is_let,
+            name: unique,
+            ty: Some(v.ty),
+            init: Some(v.e),
+        });
+        Ok(())
+    }
+
+    fn switch(
+        &mut self,
+        selector: &Expr,
+        cases: &[SwitchCase],
+        out: &mut Vec<Stmt>,
+    ) -> GpuResult<()> {
+        let sel = self.expr(selector)?;
+        let mut values = Vec::with_capacity(cases.len());
+        // A number without a type gets the type of the other side.
+        let mut ty = sel.ty.clone();
+        for c in cases.iter() {
+            let mut row = Vec::with_capacity(c.selectors.len());
+            for s in c.selectors.iter() {
+                let v = self.expr(s)?;
+                if is_abstract(&ty) && !is_abstract(&v.ty) {
+                    ty = v.ty.clone();
+                }
+                row.push(v);
+            }
+            values.push(row);
+        }
+        let ty = default_type(&ty);
+        if !is_scalar(&ty) || !is_int(&ty) {
+            return self.err("`switch` needs a value of type i32 or u32");
+        }
+        let selector = self.to_type(sel, &ty)?.e;
+        self.flush(out);
+        let mut seen = HashSet::new();
+        let mut new_cases = Vec::with_capacity(cases.len());
+        for (c, row) in cases.iter().zip(values) {
+            let mut selectors = Vec::with_capacity(row.len());
+            for v in row {
+                let v = self.to_type(v, &ty)?;
+                let Some(Val::Int(n)) = v.val else {
+                    return self.err("the value of a `case` must be a constant");
+                };
+                if !seen.insert(n) {
+                    return self.err(&format!("two cases for the value {}", n));
+                }
+                selectors.push(self.literal(&Val::Int(n), &ty)?);
+            }
+            new_cases.push(SwitchCase {
+                selectors,
+                is_default: c.is_default,
+                body: self.scoped(&c.body)?,
+            });
+        }
+        out.push(Stmt::Switch {
+            selector,
+            cases: new_cases,
+        });
+        Ok(())
+    }
+
+    /// Runs `tail` before every `continue` of the loop with this body.
+    fn before_continue(
+        &self,
+        body: &mut Vec<Stmt>,
+        tail: &[Stmt],
+        breaks: bool,
+        in_switch: bool,
+    ) -> GpuResult<()> {
+        let mut i = 0;
+        while i < body.len() {
+            match &mut body[i] {
+                Stmt::Continue => {
+                    if breaks && in_switch {
+                        return self.err(
+                            "`continue` in a `switch` is not supported in a loop with `break if`",
+                        );
+                    }
+                    let block = Stmt::Block(tail.to_vec());
+                    body.insert(i, block);
+                    i += 1;
+                }
+                Stmt::Block(b) => self.before_continue(b, tail, breaks, in_switch)?,
+                Stmt::If {
+                    then_body,
+                    else_body,
+                    ..
+                } => {
+                    self.before_continue(then_body, tail, breaks, in_switch)?;
+                    if let Some(b) = else_body {
+                        self.before_continue(b, tail, breaks, in_switch)?;
+                    }
+                }
+                Stmt::Switch { cases, .. } => {
+                    for c in cases.iter_mut() {
+                        self.before_continue(&mut c.body, tail, breaks, true)?;
+                    }
+                }
+                _ => {}
+            }
+            i += 1;
+        }
+        Ok(())
+    }
+
+    fn assign(
+        &mut self,
+        target: &Expr,
+        op: &str,
+        value: &Expr,
+        out: &mut Vec<Stmt>,
+    ) -> GpuResult<()> {
+        // `v.xy = e` is not WGSL, but was accepted here from the beginning.
+        if let Expr::Field { base, field } = target {
+            let b = self.expr(base)?;
+            let b = self.deref(b);
+            if vec_size(&b.ty).is_some() && field.len() > 1 {
+                if let Some(ty) = field_type(&b.ty, field, &self.structs) {
+                    let v = self.expr(value)?;
+                    let v = self.to_type(v, &ty)?;
+                    let v = self.keep(v, "parts")?;
+                    self.flush(out);
+                    for (i, c) in field.chars().enumerate() {
+                        let part = Expr::Field {
+                            base: Box::new(v.clone()),
+                            field: "xyzw"[i..i + 1].to_string(),
+                        };
+                        let place = Ev::new(
+                            Expr::Field {
+                                base: Box::new(b.e.clone()),
+                                field: c.to_string(),
+                            },
+                            scalar_of(&ty).clone(),
+                        );
+                        self.store(place, op, Ev::new(part, scalar_of(&ty).clone()), out)?;
+                    }
+                    return Ok(());
+                }
+            }
+        }
+        let t = self.expr(target)?;
+        if t.ty.name == "ptr" {
+            return self.err("a pointer cannot be assigned to; write `*p = ...`");
+        }
+        let v = self.expr(value)?;
+        self.store(t, op, v, out)
+    }
+
+    fn store(&mut self, target: Ev, op: &str, value: Ev, out: &mut Vec<Stmt>) -> GpuResult<()> {
+        self.check_writable(&target.e)?;
+        if target.ty.name == "atomic" || self.is_unsized(&target.ty) {
+            return self.err(&format!("no assignment to {}", display(&target.ty)));
+        }
+        if op == "=" {
+            let value = self.to_type(value, &target.ty)?.e;
+            self.flush(out);
+            out.push(Stmt::Assign {
+                target: target.e,
+                op: "=".to_string(),
+                value,
+            });
+            return Ok(());
+        }
+        let bin = op.trim_end_matches('=');
+        let is_matrix = |t: &TypeExpr| mat_size(t).is_some();
+        let expand = (bin == "*" && is_matrix(&value.ty))
+            || (bin == "%" && is_float(&target.ty))
+            || is_bool(&target.ty);
+        let target = if expand { self.freeze(target)? } else { target };
+        let ty = target.ty.clone();
+        let r = self.binary(bin, target.clone(), value)?;
+        if r.ty != ty {
+            return self.err(
+                &format!(
+                "`{}` gives {}, which does not fit in {}",
+                op,
+                display(&r.ty),
+                display(&ty)
+            ),
+            );
+        }
+        self.flush(out);
+        let (op, value) = match r.e {
+            Expr::Binary { rhs, .. } if !expand => (op.to_string(), *rhs),
+            e => ("=".to_string(), e),
+        };
+        out.push(Stmt::Assign {
+            target: target.e,
+            op,
+            value,
+        });
+        Ok(())
+    }
+
+    fn check_writable(&self, place: &Expr) -> GpuResult<()> {
+        let Some(name) = root(place) else {
+            return self.err("only variables can be assigned to");
+        };
+        if self.f.locals.contains_key(name) {
+            if self.f.mutable.contains(name) {
+                return Ok(());
+            }
+            return self.err(&format!("cannot assign to immutable binding `{}`", name));
+        }
+        match self.globals.iter().find(|g| g.name == name) {
+            Some(g) => match g.space {
+                AddressSpace::StorageReadWrite
+                | AddressSpace::Private
+                | AddressSpace::Workgroup => Ok(()),
+                _ => self.err(&format!("cannot assign to read-only variable `{}`", name)),
+            },
+            None => self.err(&format!("cannot assign to `const` `{}`", name)),
+        }
+    }
+
+    /// Makes the place in `v` independent of variables that change later: indices are kept.
+    fn freeze(&mut self, v: Ev) -> GpuResult<Ev> {
+        let e = self.freeze_place(v.e)?;
+        Ok(Ev::new(e, v.ty))
+    }
+
+    fn freeze_place(&mut self, e: Expr) -> GpuResult<Expr> {
+        Ok(match e {
+            Expr::Unary { op, expr } => unary(&op, self.freeze_place(*expr)?),
+            Expr::Field { base, field } => Expr::Field {
+                base: Box::new(self.freeze_place(*base)?),
+                field,
+            },
+            Expr::Index { base, index } => {
+                let base = Box::new(self.freeze_place(*base)?);
+                let fixed = match index.as_ref() {
+                    Expr::IntLit(_) => true,
+                    Expr::Ident(n) => !self.f.mutable.contains(n) && self.f.locals.contains_key(n),
+                    _ => false,
+                };
+                let index = if fixed {
+                    index
+                } else {
+                    let ty = self.type_of(&index)?;
+                    Box::new(self.keep(Ev::new(*index, ty), "index")?)
+                };
+                Expr::Index { base, index }
+            }
+            e => e,
+        })
+    }
+
+    /// The type of an expression that was lowered already.
+    pub(crate) fn type_of(&self, e: &Expr) -> GpuResult<TypeExpr> {
+        let t = match e {
+            Expr::Ident(name) => self.f.locals.get(name).cloned().or_else(|| {
+                let g = self.globals.iter().find(|g| &g.name == name);
+                g.map(|g| g.ty.clone()).or_else(|| {
+                    let c = self.out_consts.iter().find(|c| &c.name == name);
+                    c.and_then(|c| c.ty.clone())
+                })
+            }),
+            Expr::IntLit(s) => Some(named(if s.ends_with('u') { "u32" } else { "i32" })),
+            Expr::FloatLit(s) => Some(named(if s.ends_with('h') { "f16" } else { "f32" })),
+            Expr::BoolLit(_) => Some(named("bool")),
+            Expr::Unary { expr, .. } => Some(self.type_of(expr)?),
+            Expr::Binary { op, lhs, rhs } => {
+                binary_type(op, &self.type_of(lhs)?, &self.type_of(rhs)?)
+            }
+            Expr::Field { base, field } => field_type(&self.type_of(base)?, field, &self.structs),
+            Expr::Index { base, .. } => index_type(&self.type_of(base)?),
+            Expr::Call { callee, args } => {
+                if let Some(f) = self.functions.iter().find(|f| f.name == callee.name) {
+                    f.ret_ty.clone()
+                } else if is_type_name(&callee.name)
+                    || find_struct(&self.structs, &callee.name).is_some()
+                {
+                    Some(callee.clone())
+                } else {
+                    let mut types = Vec::with_capacity(args.len());
+                    for a in args.iter() {
+                        types.push(self.type_of(a)?);
+                    }
+                    crate::shader::types::builtin_type(callee, &types)
+                }
+            }
+        };
+        match t {
+            Some(t) => Ok(t),
+            None => self.err("the type of an expression is not known"),
+        }
+    }
+
+    // -----------------------------------------------------------------------
+    // Expressions
+    // -----------------------------------------------------------------------
+
+    pub(crate) fn literal(&self, v: &Val, ty: &TypeExpr) -> GpuResult<Expr> {
+        match constant::literal(v, ty) {
+            Ok(e) => Ok(e),
+            Err(msg) => self.err(&msg),
+        }
+    }
+
+    /// Gives a value without a type the default one.
+    pub(crate) fn concrete(&mut self, v: Ev) -> GpuResult<Ev> {
+        if v.ty.name == "_void" {
+            return self.err("this function does not return a value");
+        }
+        let ty = default_type(&v.ty);
+        self.to_type(v, &ty)
+    }
+
+    /// Makes `v` a value of type `ty`, which only changes numbers without a type.
+    pub(crate) fn to_type(&mut self, v: Ev, ty: &TypeExpr) -> GpuResult<Ev> {
+        if &v.ty == ty {
+            return Ok(v);
+        }
+        if let (true, Some(val)) = (is_abstract(&v.ty), v.val.as_ref()) {
+            let same_shape = vec_size(&v.ty) == vec_size(ty)
+                && mat_size(&v.ty) == mat_size(ty)
+                && array_len(&v.ty) == array_len(ty)
+                && (v.ty.name == "array") == (ty.name == "array")
+                && (is_scalar(&v.ty) == is_scalar(ty));
+            if same_shape {
+                let e = match (&v.e, ty.name.as_str()) {
+                    // Keep the digits as they were written.
+                    (Expr::FloatLit(_), "f32") => v.e.clone(),
+                    _ => self.literal(val, ty)?,
+                };
+                let val = if is_scalar(ty) || vec_size(ty).is_some() {
+                    constant::convert(val, &scalar_of(ty).name)
+                } else {
+                    Some(val.clone())
+                };
+                return Ok(Ev {
+                    e,
+                    ty: ty.clone(),
+                    val,
+                });
+            }
+        }
+        if v.ty.name == "atomic" {
+            return self.err("an atomic can only be read with `atomicLoad`");
+        }
+        self.err(&format!("expected {}, found {}", display(ty), display(&v.ty)))
+    }
+
+    /// Follows a pointer; other values stay as they are.
+    fn deref(&self, v: Ev) -> Ev {
+        let Some((_, t)) = pointee(&v.ty) else {
+            return v;
+        };
+        let t = t.clone();
+        match v.e {
+            Expr::Unary { op, expr } if op == "&" => Ev::new(*expr, t),
+            e => Ev::new(e, t),
+        }
+    }
+
+    /// A value without a type; `e` is only there to have one.
+    pub(crate) fn untyped(val: Val, ty: TypeExpr) -> Ev {
+        Ev {
+            e: Expr::Ident("untyped number".to_string()),
+            ty,
+            val: Some(val),
+        }
+    }
+
+    pub(crate) fn expr(&mut self, e: &Expr) -> GpuResult<Ev> {
+        match e {
+            Expr::Ident(name) => self.name(name),
+            Expr::IntLit(text) => {
+                let Some(val) = constant::parse_literal(text, false) else {
+                    return self.err(&format!("the number {} is too large", text));
+                };
+                let suffix = text.chars().last();
+                let ty = match suffix {
+                    Some('u') => "u32",
+                    Some('i') => "i32",
+                    _ => return Ok(Self::untyped(val, named("_int"))),
+                };
+                self.literal(&val, &named(ty))?;
+                let text = text.trim_end_matches('i').to_string();
+                Ok(Ev {
+                    e: Expr::IntLit(text),
+                    ty: named(ty),
+                    val: Some(val),
+                })
+            }
+            Expr::FloatLit(text) => {
+                let Some(val) = constant::parse_literal(text, true) else {
+                    return self.err(&format!("the number {} is too large", text));
+                };
+                let is_hex = text.starts_with("0x") || text.starts_with("0X");
+                let ty = match text.chars().last() {
+                    Some('f') => "f32",
+                    Some('h') => "f16",
+                    _ => "_float",
+                };
+                if ty == "f16" {
+                    self.resolve_type(&named("f16"))?;
+                }
+                let checked =
+                    self.literal(&val, &named(if ty == "f16" { "f16" } else { "f32" }))?;
+                let digits = text.trim_end_matches('f');
+                let has_point = digits.contains(|c| c == '.' || c == 'e' || c == 'E');
+                Ok(Ev {
+                    e: if is_hex || !has_point || ty == "f16" {
+                        checked
+                    } else {
+                        Expr::FloatLit(digits.to_string())
+                    },
+                    ty: named(ty),
+                    val: Some(val),
+                })
+            }
+            Expr::BoolLit(b) => Ok(Ev {
+                e: e.clone(),
+                ty: named("bool"),
+                val: Some(Val::Bool(*b)),
+            }),
+            Expr::Unary { op, expr } => self.unary(op, expr),
+            Expr::Binary { op, lhs, rhs } => {
+                let a = self.expr(lhs)?;
+                let b = self.expr(rhs)?;
+                self.binary(op, a, b)
+            }
+            Expr::Field { base, field } => {
+                let b = self.expr(base)?;
+                let b = self.deref(b);
+                self.field(b, field)
+            }
+            Expr::Index { base, index } => {
+                let b = self.expr(base)?;
+                let b = self.deref(b);
+                let i = self.expr(index)?;
+                self.index(b, i)
+            }
+            Expr::Call { callee, args } => self.call(callee, args),
+        }
+    }
+
+    fn name(&mut self, name: &str) -> GpuResult<Ev> {
+        match self.lookup(name) {
+            Some(Binding::Value(unique)) => {
+                let ty = self
+                    .f
+                    .locals
+                    .get(unique)
+                    .cloned()
+                    .unwrap_or_else(|| named("_void"));
+                return Ok(Ev::new(Expr::Ident(unique.clone()), ty));
+            }
+            Some(Binding::Replace(ev)) => return Ok(ev.clone()),
+            None => {}
+        }
+        if self.consts.contains_key(name) {
+            return Ok(match self.constant(name)? {
+                ConstState::Replace(ev) => ev,
+                ConstState::Named(ty, val) => Ev {
+                    e: Expr::Ident(self.top_name(name)),
+                    ty,
+                    val,
+                },
+                _ => return self.err(&format!("constant `{}` depends on itself", name)),
+            });
+        }
+        let new_name = self.top_name(name);
+        match self.globals.iter().find(|g| g.name == new_name) {
+            Some(g) => Ok(Ev::new(Expr::Ident(new_name), g.ty.clone())),
+            None => self.err(&format!("`{}` is not declared", name)),
+        }
+    }
+
+    fn unary(&mut self, op: &str, inner: &Expr) -> GpuResult<Ev> {
+        let v = self.expr(inner)?;
+        match op {
+            "&" => {
+                if v.ty.name == "ptr" {
+                    return self.err("there are no pointers to pointers");
+                }
+                let space = match root(&v.e) {
+                    Some(n) if self.f.mutable.contains(n) => "function",
+                    Some(n) => match self.globals.iter().find(|g| g.name == n).map(|g| &g.space) {
+                        Some(AddressSpace::Private) => "private",
+                        Some(AddressSpace::Workgroup) => "workgroup",
+                        Some(AddressSpace::Uniform) => "uniform",
+                        Some(AddressSpace::StorageRead | AddressSpace::StorageReadWrite) => {
+                            "storage"
+                        }
+                        _ => return self.err("`&` needs a variable"),
+                    },
+                    None => return self.err("`&` needs a variable"),
+                };
+                let ty = pointer_to(space, v.ty);
+                Ok(Ev::new(unary("&", v.e), ty))
+            }
+            "*" => {
+                if v.ty.name != "ptr" {
+                    return self.err(&format!("`*` needs a pointer, found {}", display(&v.ty)));
+                }
+                Ok(self.deref(v))
+            }
+            _ => {
+                let ok = match op {
+                    "-" => {
+                        (is_float(&v.ty) || is_int(&v.ty))
+                            && scalar_of(&v.ty).name != "u32"
+                            && mat_size(&v.ty).is_none()
+                    }
+                    "!" => is_bool(&v.ty),
+                    _ => is_int(&v.ty),
+                };
+                if !ok || v.ty.name == "atomic" || (vec_size(&v.ty).is_none() && !is_scalar(&v.ty))
+                {
+                    return self.err(&format!("no operator `{}` for {}", op, display(&v.ty)));
+                }
+                let val = v
+                    .val
+                    .as_ref()
+                    .and_then(|x| constant::unary(op, x, &scalar_of(&v.ty).name));
+                if is_abstract(&v.ty) {
+                    let Some(val) = val else {
+                        return self.err("the number is too large");
+                    };
+                    return Ok(Self::untyped(val, v.ty));
+                }
+                Ok(Ev {
+                    e: unary(op, v.e),
+                    ty: v.ty,
+                    val,
+                })
+            }
+        }
+    }
+
+    /// Repeats a scalar for a vector of `size` components.
+    pub(crate) fn splat(&mut self, v: Ev, size: u32) -> Ev {
+        let ty = vec_of(size, v.ty.clone());
+        if is_abstract(&v.ty) {
+            let val = v.val.map(|x| Val::List(vec![x; size as usize]));
+            return Ev { e: v.e, ty, val };
+        }
+        Ev {
+            e: call(ty.clone(), vec![v.e]),
+            val: v.val.map(|x| Val::List(vec![x; size as usize])),
+            ty,
+        }
+    }
+
+    /// Gives both sides of an operator the same scalar type, if one of them has none yet.
+    fn same_scalar(&mut self, a: Ev, b: Ev) -> GpuResult<(Ev, Ev)> {
+        let (sa, sb) = (scalar_of(&a.ty).clone(), scalar_of(&b.ty).clone());
+        if sa == sb || !is_scalar(&sa) || !is_scalar(&sb) {
+            return Ok((a, b));
+        }
+        let (ta, tb) = (is_abstract(&a.ty), is_abstract(&b.ty));
+        let scalar = match (ta, tb) {
+            (true, true) => named("_float"),
+            (true, false) => sb,
+            (false, true) => sa,
+            (false, false) => return Ok((a, b)),
+        };
+        if scalar.name == "_float" {
+            let ty_a = with_scalar(&a.ty, scalar.clone());
+            let ty_b = with_scalar(&b.ty, scalar);
+            return Ok((Ev { ty: ty_a, ..a }, Ev { ty: ty_b, ..b }));
+        }
+        if ta {
+            let ty = with_scalar(&a.ty, scalar);
+            Ok((self.to_type(a, &ty)?, b))
+        } else {
+            let ty = with_scalar(&b.ty, scalar);
+            Ok((a, self.to_type(b, &ty)?))
+        }
+    }
+
+    fn binary(&mut self, op: &str, a: Ev, b: Ev) -> GpuResult<Ev> {
+        for v in [&a, &b] {
+            if v.ty.name == "atomic" {
+                return self.err("an atomic can only be read with `atomicLoad`");
+            }
+        }
+        let is_shift = op == "<<" || op == ">>";
+        let (mut a, mut b) = if is_shift {
+            let b = if is_abstract(&b.ty) {
+                let ty = with_scalar(&b.ty, named("u32"));
+                self.to_type(b, &ty)?
+            } else {
+                b
+            };
+            let a = if is_abstract(&a.ty) && b.val.is_none() {
+                self.concrete(a)?
+            } else {
+                a
+            };
+            (a, b)
+        } else {
+            self.same_scalar(a, b)?
+        };
+        // Only arithmetic mixes scalars and vectors in WGSL. The other operators repeat the
+        // scalar here, which older versions accepted.
+        if is_shift || matches!(op, "==" | "!=" | "<" | "<=" | ">" | ">=" | "&" | "|" | "^") {
+            match (vec_size(&a.ty), vec_size(&b.ty)) {
+                (Some(n), None) if is_scalar(&b.ty) => b = self.splat(b, n),
+                (None, Some(n)) if is_scalar(&a.ty) && !is_shift => a = self.splat(a, n),
+                _ => {}
+            }
+        }
+        let val = match (&a.val, &b.val) {
+            (Some(x), Some(y)) if mat_size(&a.ty).is_none() && mat_size(&b.ty).is_none() => {
+                constant::binary(op, x, y, &scalar_of(&a.ty).name)
+            }
+            _ => None,
+        };
+        let Some(ty) = binary_type(op, &a.ty, &b.ty) else {
+            return self.err(
+                &format!(
+                "no operator `{}` for {} and {}",
+                op,
+                display(&a.ty),
+                display(&b.ty)
+            ),
+            );
+        };
+        if is_abstract(&a.ty) || (is_abstract(&b.ty) && !is_shift) {
+            if let Some(val) = val {
+                if ty.name == "bool" || is_bool(&ty) {
+                    let e = self.literal(&val, &ty)?;
+                    return Ok(Ev {
+                        e,
+                        ty,
+                        val: Some(val),
+                    });
+                }
+                return Ok(Self::untyped(val, ty));
+            }
+            if mat_size(&a.ty).is_none() && mat_size(&b.ty).is_none() {
+                return self.err(&format!("the result of `{}` is not a number", op));
+            }
+            let a = self.concrete(a)?;
+            let b = self.concrete(b)?;
+            return self.binary(op, a, b);
+        }
+        let zero = |v: &Val| match v {
+            Val::Int(0) => true,
+            Val::List(items) => items.contains(&Val::Int(0)),
+            _ => false,
+        };
+        if matches!(op, "/" | "%") && b.val.as_ref().is_some_and(zero) {
+            return self.err("division by zero");
+        }
+        Ok(Ev {
+            e: binary(op, a.e, b.e),
+            ty,
+            val,
+        })
+    }
+
+    fn field(&mut self, b: Ev, field: &str) -> GpuResult<Ev> {
+        let Some(ty) = field_type(&b.ty, field, &self.structs) else {
+            return self.err(&format!("{} has no field `{}`", display(&b.ty), field));
+        };
+        if vec_size(&b.ty).is_some() {
+            if let Some(Val::List(items)) = &b.val {
+                let mut parts = Vec::with_capacity(field.len());
+                for c in field.chars() {
+                    let i = component(c).unwrap_or(0) as usize;
+                    parts.push(items.get(i).cloned().unwrap_or(Val::Int(0)));
+                }
+                let val = if parts.len() == 1 {
+                    parts.remove(0)
+                } else {
+                    Val::List(parts)
+                };
+                if is_abstract(&ty) {
+                    return Ok(Self::untyped(val, ty));
+                }
+                return Ok(Ev {
+                    e: Expr::Field {
+                        base: Box::new(b.e),
+                        field: field.to_string(),
+                    },
+                    ty,
+                    val: Some(val),
+                });
+            }
+        }
+        let b = self.concrete(b)?;
+        Ok(Ev::new(
+            Expr::Field {
+                base: Box::new(b.e),
+                field: field.to_string(),
+            },
+            ty,
+        ))
+    }
+
+    fn index(&mut self, b: Ev, i: Ev) -> GpuResult<Ev> {
+        let i = self.concrete(i)?;
+        if !is_scalar(&i.ty) || !is_int(&i.ty) {
+            return self.err(&format!("an index must be i32 or u32, not {}", display(&i.ty)));
+        }
+        let length = vec_size(&b.ty)
+            .or_else(|| mat_size(&b.ty).map(|m| m.0))
+            .or(array_len(&b.ty));
+        if let Some(Val::Int(n)) = i.val {
+            if n < 0 || length.is_some_and(|len| n >= len as i64) {
+                return self.err(
+                    &format!(
+                    "array index {} out of bounds for {}",
+                    n,
+                    display(&default_type(&b.ty))
+                ),
+                );
+            }
+            if let (true, Some(Val::List(items)), Some(ty)) =
+                (is_abstract(&b.ty), &b.val, index_type(&b.ty))
+            {
+                if let Some(v) = items.get(n as usize) {
+                    return Ok(Self::untyped(v.clone(), ty));
+                }
+            }
+        }
+        let mut b = self.concrete(b)?;
+        let Some(ty) = index_type(&b.ty) else {
+            return self.err(&format!("{} has no elements", display(&b.ty)));
+        };
+        // C-like languages can only index an array that has a name.
+        if b.ty.name == "array" && root(&b.e).is_none() {
+            let e = self.keep(b.clone(), "array")?;
+            b.e = e;
+        }
+        Ok(Ev::new(
+            Expr::Index {
+                base: Box::new(b.e),
+                index: Box::new(i.e),
+            },
+            ty,
+        ))
+    }
+
+    fn call(&mut self, callee: &TypeExpr, args: &[Expr]) -> GpuResult<Ev> {
+        let name = callee.name.as_str();
+        if self.lookup(name).is_some() {
+            return self.err(&format!("`{}` is not a function", name));
+        }
+        if self.src.functions.iter().any(|f| f.name == name) {
+            return self.call_function(name, args);
+        }
+        let mut values = Vec::with_capacity(args.len());
+        for a in args.iter() {
+            values.push(self.expr(a)?);
+        }
+        let is_declared = self.src.structs.iter().any(|s| s.name == name)
+            || self.src.aliases.iter().any(|a| a.name == name);
+        if !is_declared {
+            if builtins::is_builtin(name) {
+                return self.builtin(callee, values);
+            }
+            if self.functions.iter().any(|f| f.name == name)
+                || find_struct(&self.structs, name).is_some()
+            {
+                return self.call_helper(name, values);
+            }
+            if callee.generics.is_empty() && !is_scalar(callee) && is_type_name(name) {
+                return self.construct_inferred(callee, values);
+            }
+            if name == "array" && callee.generics.len() == 1 {
+                let mut ty = callee.clone();
+                ty.generics.push(TypeArg::Int(values.len().max(1) as u32));
+                let ty = self.resolve_type(&ty)?;
+                return self.construct(ty, values);
+            }
+            let base = name.trim_end_matches(|c| "fiuh".contains(c));
+            if !is_type_name(name) && !is_type_name(base) {
+                return self.err(&format!("`{}` is not a function", name));
+            }
+        }
+        let ty = self.resolve_type(callee)?;
+        self.construct(ty, values)
+    }
+
+    /// Calls a function or makes a struct that came from `add_helper`.
+    fn call_helper(&mut self, name: &str, values: Vec<Ev>) -> GpuResult<Ev> {
+        if find_struct(&self.structs, name).is_some() {
+            return self.construct(named(name), values);
+        }
+        let Some(f) = self.functions.iter().find(|f| f.name == name) else {
+            return self.err(&format!("`{}` is not a function", name));
+        };
+        let ty = f.ret_ty.clone().unwrap_or_else(|| named("_void"));
+        Ok(Ev::new(
+            call(named(name), values.into_iter().map(|v| v.e).collect()),
+            ty,
+        ))
+    }
+
+    fn call_function(&mut self, name: &str, args: &[Expr]) -> GpuResult<Ev> {
+        let Some(f) = self.src.functions.iter().find(|f| f.name == name).cloned() else {
+            return self.err(&format!("`{}` is not a function", name));
+        };
+        if f.stage != ShaderStage::Helper {
+            return self.err(&format!("entry point `{}` cannot be called", name));
+        }
+        if f.params.len() != args.len() {
+            return self.err(
+                &format!(
+                "`{}` takes {} arguments, not {}",
+                name,
+                f.params.len(),
+                args.len()
+            ),
+            );
+        }
+        let mut out = Vec::with_capacity(args.len());
+        let mut places: Vec<(usize, Ev)> = Vec::new();
+        for (i, (p, a)) in f.params.iter().zip(args.iter()).enumerate() {
+            let v = self.expr(a)?;
+            if Self::is_resource_param(&p.ty) {
+                if v.ty != p.ty {
+                    return self.err(
+                        &format!(
+                        "`{}` expects {} for `{}`, found {}",
+                        name,
+                        display(&p.ty),
+                        p.name,
+                        display(&v.ty)
+                    ),
+                    );
+                }
+                if !is_static(&v.e) {
+                    return self.err(
+                        &format!(
+                        "the argument `{}` of `{}` must be a resource itself, not one picked at run time",
+                        p.name, name
+                    ),
+                    );
+                }
+                places.push((i, v));
+                continue;
+            }
+            if let Some((_, t)) = pointee(&p.ty) {
+                let ok = pointee(&v.ty)
+                    .is_some_and(|(s, t2)| t2 == t && (s == "function" || s == "private"));
+                let component = matches!(&v.e, Expr::Unary { expr, .. }
+                    if self.is_component(expr));
+                if !ok || component {
+                    return self.err(
+                        &format!(
+                        "`{}` expects {} for `{}`, found {}",
+                        name,
+                        display(&p.ty),
+                        p.name,
+                        display(&v.ty)
+                    ),
+                    );
+                }
+                out.push(v.e);
+                continue;
+            }
+            out.push(self.to_type(v, &p.ty)?.e);
+        }
+        let new_name = if places.is_empty() {
+            self.top_name(name)
+        } else {
+            self.specialize(f.clone(), places)?
+        };
+        let ty = f.ret_ty.unwrap_or_else(|| named("_void"));
+        Ok(Ev::new(call(named(&new_name), out), ty))
+    }
+
+    /// Whether the place is a component of a vector.
+    fn is_component(&self, place: &Expr) -> bool {
+        match place {
+            Expr::Field { base, .. } | Expr::Index { base, .. } => {
+                self.type_of(base).is_ok_and(|t| vec_size(&t).is_some())
+            }
+            _ => false,
+        }
+    }
+
+    /// The function `f` for certain resources.
+    fn specialize(&mut self, f: FuncDecl, places: Vec<(usize, Ev)>) -> GpuResult<String> {
+        let mut key = f.name.clone();
+        for (_, p) in places.iter() {
+            let _ = write!(key, " {:?}", p.e);
+        }
+        if let Some(name) = self.made.get(&key) {
+            return Ok(name.clone());
+        }
+        let mut name = self.top_name(&f.name);
+        let mut n = 0u32;
+        while self.functions.iter().any(|g| g.name == name)
+            || (n > 0 && self.top_names.contains(&name))
+        {
+            n += 1;
+            name = format!("{}_{}", f.name, n);
+        }
+        self.function(f, name.clone(), places)?;
+        self.made.insert(key, name.clone());
+        Ok(name)
+    }
+
+    /// `vec3(...)`, `mat2x2(...)` or `array(...)`: the arguments tell the component type.
+    fn construct_inferred(&mut self, callee: &TypeExpr, values: Vec<Ev>) -> GpuResult<Ev> {
+        if callee.name == "array" {
+            let Some(first) = values.first() else {
+                return self.err("`array()` needs elements");
+            };
+            let mut e = first.ty.clone();
+            for v in values.iter() {
+                let float_wins = scalar_of(&v.ty).name == "_float" && is_abstract(&e);
+                if (is_abstract(&e) && !is_abstract(&v.ty)) || float_wins {
+                    e = v.ty.clone();
+                }
+            }
+            let ty = TypeExpr {
+                name: "array".to_string(),
+                generics: vec![TypeArg::Type(e.clone()), TypeArg::Int(values.len() as u32)],
+            };
+            if is_abstract(&e) {
+                let vals: Option<Vec<Val>> = values.into_iter().map(|v| v.val).collect();
+                let Some(vals) = vals else {
+                    return self.err("the elements of the array are not constant");
+                };
+                return Ok(Self::untyped(Val::List(vals), ty));
+            }
+            return self.construct(ty, values);
+        }
+        let concrete = values
+            .iter()
+            .find(|v| !is_abstract(&v.ty))
+            .map(|v| scalar_of(&v.ty).clone());
+        let is_matrix = mat_size(callee).is_some();
+        let scalar = match concrete {
+            Some(s) => s,
+            None if is_matrix => named("_float"),
+            None => {
+                let any = values.iter().any(|v| scalar_of(&v.ty).name == "_float");
+                named(if any { "_float" } else { "_int" })
+            }
+        };
+        if !is_scalar(&scalar) {
+            return self.err(&format!("no `{}` can be made of {}", callee.name, display(&scalar)));
+        }
+        if is_matrix && is_abstract(&scalar) {
+            let ty = with_scalar(callee, named("f32"));
+            return self.construct(ty, values);
+        }
+        self.construct(with_scalar(callee, scalar), values)
+    }
+
+    fn construct(&mut self, ty: TypeExpr, values: Vec<Ev>) -> GpuResult<Ev> {
+        if let Some(st) = find_struct(&self.structs, &ty.name).cloned() {
+            if self.is_unsized(&ty) {
+                return self.err(&format!("no value of `{}` can be made", ty.name));
+            }
+            if !values.is_empty() && values.len() != st.fields.len() {
+                return self.err(
+                    &format!(
+                    "`{}` has {} fields, not {}",
+                    ty.name,
+                    st.fields.len(),
+                    values.len()
+                ),
+                );
+            }
+            let mut args = Vec::with_capacity(values.len());
+            for (f, v) in st.fields.iter().zip(values) {
+                args.push(self.to_type(v, &f.ty)?.e);
+            }
+            return Ok(Ev::new(call(ty.clone(), args), ty));
+        }
+        if ty.name == "array" {
+            let Some(e) = element(&ty).cloned() else {
+                return self.err("an array needs the type of its elements");
+            };
+            let Some(n) = array_len(&ty) else {
+                return self.err("an array needs a size here");
+            };
+            if !values.is_empty() && values.len() != n as usize {
+                return self.err(&format!("the array has {} elements, not {}", n, values.len()));
+            }
+            let mut args = Vec::with_capacity(values.len());
+            for v in values {
+                args.push(self.to_type(v, &e)?.e);
+            }
+            return Ok(Ev::new(call(ty.clone(), args), ty));
+        }
+        if let Some((columns, rows)) = mat_size(&ty) {
+            return self.construct_matrix(ty, columns, rows, values);
+        }
+        if is_scalar(&ty) {
+            return self.construct_scalar(ty, values);
+        }
+        let Some(size) = vec_size(&ty) else {
+            return self.err(&format!("no value of {} can be made", display(&ty)));
+        };
+        self.construct_vector(ty, size, values)
+    }
+
+    /// `T(v)` for scalars and vectors `v`: an explicit conversion.
+    fn cast(&mut self, v: Ev, ty: &TypeExpr) -> GpuResult<Ev> {
+        if &v.ty == ty {
+            return Ok(v);
+        }
+        if !(is_scalar(&v.ty) || vec_size(&v.ty).is_some()) {
+            return self.err(&format!("no conversion from {} to {}", display(&v.ty), display(ty)));
+        }
+        let val = v
+            .val
+            .as_ref()
+            .and_then(|x| constant::convert(x, &scalar_of(ty).name));
+        if is_abstract(&v.ty) {
+            let Some(val) = val else {
+                return self.err(&format!("no conversion to {}", display(ty)));
+            };
+            let e = match (&v.e, ty.name.as_str()) {
+                (Expr::FloatLit(_), "f32") => v.e.clone(),
+                _ if is_abstract(ty) => return Ok(Self::untyped(val, ty.clone())),
+                _ => {
+                    // `f32(1e99)` is an error, `u32(1.5)` is not.
+                    if is_float(ty) {
+                        if let Some(ref original) = v.val {
+                            self.literal(original, ty)?;
+                        }
+                    }
+                    self.literal(&val, ty)?
+                }
+            };
+            return Ok(Ev {
+                e,
+                ty: ty.clone(),
+                val: Some(val),
+            });
+        }
+        Ok(Ev {
+            e: call(ty.clone(), vec![v.e]),
+            ty: ty.clone(),
+            val,
+        })
+    }
+
+    fn construct_scalar(&mut self, ty: TypeExpr, mut values: Vec<Ev>) -> GpuResult<Ev> {
+        match values.len() {
+            0 => {
+                let zero = match ty.name.as_str() {
+                    "bool" => Val::Bool(false),
+                    "i32" | "u32" => Val::Int(0),
+                    _ => Val::Float(0.0),
+                };
+                Ok(Ev {
+                    e: self.literal(&zero, &ty)?,
+                    ty,
+                    val: Some(zero),
+                })
+            }
+            1 if is_scalar(&values[0].ty) => {
+                let v = values.remove(0);
+                self.cast(v, &ty)
+            }
+            _ => self.err(&format!("`{}` takes one scalar", ty.name)),
+        }
+    }
+
+    fn construct_vector(&mut self, ty: TypeExpr, size: u32, values: Vec<Ev>) -> GpuResult<Ev> {
+        let scalar = scalar_of(&ty).clone();
+        if values.is_empty() {
+            let zero = match scalar.name.as_str() {
+                "bool" => Val::Bool(false),
+                "i32" | "u32" | "_int" => Val::Int(0),
+                _ => Val::Float(0.0),
+            };
+            let val = Val::List(vec![zero; size as usize]);
+            if is_abstract(&ty) {
+                return Ok(Self::untyped(val, ty));
+            }
+            return Ok(Ev {
+                e: call(ty.clone(), Vec::new()),
+                ty,
+                val: Some(val),
+            });
+        }
+        let mut count = 0;
+        for v in values.iter() {
+            count += match vec_size(&v.ty) {
+                Some(n) => n,
+                None if is_scalar(&v.ty) => 1,
+                None => {
+                    return self.err(
+                        &format!(
+                        "{} cannot be a part of {}",
+                        display(&v.ty),
+                        display(&ty)
+                    ),
+                    );
+                }
+            };
+        }
+        let is_splat = values.len() == 1 && count == 1;
+        if count != size && !is_splat {
+            return self.err(
+                &format!(
+                "{} needs {} components, not {}",
+                display(&default_type(&ty)),
+                size,
+                count
+            ),
+            );
+        }
+        let mut args = Vec::with_capacity(values.len());
+        let mut parts: Option<Vec<Val>> = Some(Vec::with_capacity(size as usize));
+        for v in values {
+            let part = with_scalar(&v.ty, scalar.clone());
+            let v = self.cast(v, &part)?;
+            match (&mut parts, v.val) {
+                (Some(all), Some(Val::List(mut items))) => all.append(&mut items),
+                (Some(all), Some(item)) => all.push(item),
+                (all, _) => *all = None,
+            }
+            args.push((v.e, part));
+        }
+        if let (true, Some(all)) = (is_splat, &mut parts) {
+            *all = vec![all[0].clone(); size as usize];
+        }
+        let val = parts.map(Val::List);
+        if is_abstract(&ty) {
+            let Some(val) = val else {
+                return self.err("the components of the vector are not constant");
+            };
+            return Ok(Self::untyped(val, ty));
+        }
+        // `vec3<f32>(v)` with a `vec3<f32>` is just `v`.
+        if args.len() == 1 && args[0].1 == ty {
+            return Ok(Ev {
+                e: args.remove(0).0,
+                ty,
+                val,
+            });
+        }
+        Ok(Ev {
+            e: call(ty.clone(), args.into_iter().map(|a| a.0).collect()),
+            ty,
+            val,
+        })
+    }
+
+    /// Matrices are always made of their columns, so that no back end has to group scalars.
+    fn construct_matrix(
+        &mut self,
+        ty: TypeExpr,
+        columns: u32,
+        rows: u32,
+        values: Vec<Ev>,
+    ) -> GpuResult<Ev> {
+        let scalar = scalar_of(&ty).clone();
+        let column = vec_of(rows, scalar.clone());
+        if values.is_empty() {
+            return Ok(Ev::new(call(ty.clone(), Vec::new()), ty));
+        }
+        if values.len() == 1 && mat_size(&values[0].ty) == Some((columns, rows)) {
+            let v = values.into_iter().next();
+            return match v {
+                Some(v) if v.ty == ty => Ok(v),
+                _ => self.err("no conversions between matrices of f32 and f16"),
+            };
+        }
+        let mut args = Vec::with_capacity(columns as usize);
+        if values.len() == columns as usize {
+            for v in values {
+                args.push(self.to_type(v, &column)?.e);
+            }
+        } else if values.len() == (columns * rows) as usize {
+            let mut parts = Vec::with_capacity(values.len());
+            for v in values {
+                parts.push(self.to_type(v, &scalar)?.e);
+            }
+            for c in parts.chunks(rows as usize) {
+                args.push(call(column.clone(), c.to_vec()));
+            }
+        } else {
+            return self.err(
+                &format!(
+                "{} needs {} columns or {} numbers, not {} values",
+                display(&ty),
+                columns,
+                columns * rows,
+                values.len()
+            ),
+            );
+        }
+        Ok(Ev::new(call(ty.clone(), args), ty))
+    }
+}
+
+/// The variable that a place is in.
+pub(crate) fn root(e: &Expr) -> Option<&str> {
+    match e {
+        Expr::Ident(name) => Some(name.as_str()),
+        Expr::Field { base, .. } | Expr::Index { base, .. } => root(base),
+        Expr::Unary { op, expr } if op == "&" => root(expr),
+        _ => None,
+    }
+}
+
+/// Whether the place is the same whenever it is looked at.
+fn is_static(e: &Expr) -> bool {
+    match e {
+        Expr::Ident(_) => true,
+        Expr::Field { base, .. } => is_static(base),
+        Expr::Index { base, index } => is_static(base) && matches!(index.as_ref(), Expr::IntLit(_)),
+        Expr::Unary { op, expr } if op == "&" => is_static(expr),
+        _ => false,
+    }
+}
+
+/// Whether control never comes to the end of the statements.
+fn always_returns(body: &[Stmt]) -> bool {
+    match body.last() {
+        Some(Stmt::Return(_) | Stmt::Discard) => true,
+        Some(Stmt::Block(b)) => always_returns(b),
+        Some(Stmt::If {
+            then_body,
+            else_body: Some(e),
+            ..
+        }) => always_returns(then_body) && always_returns(e),
+        Some(Stmt::Switch { cases, .. }) => cases
+            .iter()
+            .all(|c| always_returns(&c.body) && !breaks(&c.body)),
+        Some(Stmt::Loop { body, .. }) => !breaks(body),
+        Some(Stmt::While { cond, body }) => cond == &Expr::BoolLit(true) && !breaks(body),
+        Some(Stmt::For {
+            cond: None, body, ..
+        }) => !breaks(body),
+        _ => false,
+    }
+}
+
+/// Whether a `break` leaves the loop or `switch` with this body.
+fn breaks(body: &[Stmt]) -> bool {
+    body.iter().any(|s| match s {
+        Stmt::Break => true,
+        Stmt::Block(b) => breaks(b),
+        Stmt::If {
+            then_body,
+            else_body,
+            ..
+        } => breaks(then_body) || else_body.as_ref().is_some_and(|b| breaks(b)),
+        _ => false,
+    })
+}
+
+/// `ty` for the names of helper functions.
+pub(crate) fn type_key(ty: &TypeExpr) -> String {
+    mangle(ty)
+}
+
+/// `matCxR` of `element` with rows and columns swapped.
+pub(crate) fn transposed(ty: &TypeExpr) -> Option<TypeExpr> {
+    let (c, r) = mat_size(ty)?;
+    Some(mat_of(r, c, scalar_of(ty).clone()))
+}
+
+/// A `while` or `for` as a `loop`.
+fn as_loop(s: &Stmt) -> Stmt {
+    let (init, cond, update, body) = match s {
+        Stmt::While { cond, body } => (None, Some(cond), None, body),
+        Stmt::For {
+            init,
+            cond,
+            update,
+            body,
+        } => (init.as_deref(), cond.as_ref(), update.as_deref(), body),
+        other => return other.clone(),
+    };
+    let mut inner = Vec::new();
+    if let Some(c) = cond {
+        inner.push(Stmt::If {
+            cond: Expr::Unary {
+                op: "!".to_string(),
+                expr: Box::new(c.clone()),
+            },
+            then_body: vec![Stmt::Break],
+            else_body: None,
+        });
+    }
+    inner.push(Stmt::Block(body.clone()));
+    let mut outer: Vec<Stmt> = init.into_iter().cloned().collect();
+    outer.push(Stmt::Loop {
+        body: inner,
+        continuing: update.into_iter().cloned().collect(),
+    });
+    Stmt::Block(outer)
+}
