@@ -1,0 +1,51 @@
+//! What both backends of the browser need.
+
+use std::js::{Type, Value, global};
+
+pub(crate) fn js_obj() -> Value {
+    global().get("Object").new(&[])
+}
+
+pub(crate) fn js_arr() -> Value {
+    global().get("Array").new(&[])
+}
+
+/// The canvas with this id, or else the one that the page or the window has.
+pub(crate) fn find_canvas(id: u32, names: [&str; 2]) -> Option<Value> {
+    let is_object = |v: &Value| v.type_of() == Type::Object;
+    let doc = global().get("document");
+    if id != 0 {
+        let registry = global().get("__fero_canvases");
+        if is_object(&registry) {
+            let canvas = registry.get(id.to_string().as_str());
+            if is_object(&canvas) {
+                return Some(canvas);
+            }
+        }
+        if is_object(&doc) {
+            let selector = format!("canvas[data-fero-canvas=\"{}\"]", id);
+            let canvas = doc.call("querySelector", &[Value::from(selector.as_str())]);
+            if is_object(&canvas) {
+                return Some(canvas);
+            }
+            let element = format!("fero-canvas-{}", id);
+            let canvas = doc.call("getElementById", &[Value::from(element.as_str())]);
+            if is_object(&canvas) {
+                return Some(canvas);
+            }
+        }
+    }
+    for name in names {
+        let canvas = global().get(name);
+        if is_object(&canvas) {
+            return Some(canvas);
+        }
+    }
+    if is_object(&doc) {
+        let canvas = doc.call("querySelector", &[Value::from("canvas")]);
+        if is_object(&canvas) {
+            return Some(canvas);
+        }
+    }
+    None
+}

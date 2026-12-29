@@ -1215,7 +1215,7 @@ fn fs_main(frag: VsOut) -> @location(0) vec4<f32> {
     assert!(vs.source.starts_with("#version 300 es"), "{}", vs.source);
     assert!(vs.source.contains("layout(std140) uniform _ub_0_0"), "{}", vs.source);
     assert!(vs.source.contains("layout(location = 0) in vec4 _in_loc_0;"), "{}", vs.source);
-    assert!(vs.source.contains("uint(gl_VertexID)"), "{}", vs.source);
+    assert!(vs.source.contains("uint(gl_VertexID + _fero_base_vertex)"), "{}", vs.source);
     assert!(vs.source.contains("out vec2 _v_loc_0;"), "{}", vs.source);
     assert!(vs.source.contains("gl_Position.y = gl_Position.y * _fero_y_flip;"), "{}", vs.source);
     assert_eq!(vs.uniform_blocks.len(), 1);
@@ -1445,6 +1445,7 @@ fn errors_are_reported_and_not_dropped() {
 }
 
 #[test]
+#[cfg(not(target_arch = "wasm32"))]
 fn deep_and_long_shaders_do_not_overflow_the_stack() {
     // A stack as small as that of a thread.
     let thread = std::thread::Builder::new().stack_size(2 << 20).spawn(|| {

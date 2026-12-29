@@ -643,7 +643,8 @@ pub(crate) fn emit_glsl_stage(
         let _ = writeln!(source, "precision highp {};", ty);
     }
     source.push_str(if stage == ShaderStage::Vertex {
-        "\nuniform float _fero_y_flip;\n"
+        // The last two have what WebGL2 leaves out of its indices.
+        "\nuniform float _fero_y_flip;\nuniform int _fero_base_vertex;\nuniform int _fero_first_instance;\n"
     } else {
         // The height of a canvas, whose rows go up in GL, or 0 for a texture.
         "\nuniform float _fero_fb_height;\n"
@@ -1290,8 +1291,8 @@ fn inner_name(f: &FuncDecl) -> &str {
 fn input(v: &IoVar, is_vertex: bool) -> GpuResult<String> {
     let loc = v.location.unwrap_or(0);
     Ok(match v.builtin.as_deref() {
-        Some("vertex_index") => "uint(gl_VertexID)".to_string(),
-        Some("instance_index") => "uint(gl_InstanceID)".to_string(),
+        Some("vertex_index") => "uint(gl_VertexID + _fero_base_vertex)".to_string(),
+        Some("instance_index") => "uint(gl_InstanceID + _fero_first_instance)".to_string(),
         Some("front_facing") => "gl_FrontFacing".to_string(),
         Some("position") => {
             "vec4(gl_FragCoord.x, abs(_fero_fb_height - gl_FragCoord.y), gl_FragCoord.zw)"

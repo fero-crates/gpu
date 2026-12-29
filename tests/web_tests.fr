@@ -1,0 +1,983 @@
+//! What the web backends draw in a browser: `fero test --target js-wasm32`. A test runs with each
+//! of WebGL2 and WebGPU that the browser has.
+#![cfg(target_arch = "wasm32")]
+
+use std::js::{Type, Value, copy_bytes_to_fero, global};
+
+use gpu::*;
+
+/// A device and the canvas that it draws to.
+struct Web {
+    instance: Instance,
+    adapter: Adapter,
+    device: Device,
+    queue: Queue,
+    canvas: Value,
+    /// The context, if it is WebGL2.
+    gl: Option<Value>,
+}
+
+fn new_canvas() -> Value {
+    let canvas = global()
+        .get("document")
+        .call("createElement", &[Value::from("canvas")]);
+    global().set("__fero_webgl_canvas", canvas.clone());
+    canvas
+}
+
+fn web(backend: Backends) -> Option<Web> {
+    let canvas = new_canvas();
+    let instance = Instance::new(backend);
+    let adapter = instance.request_adapter(&RequestAdapterOptions::default());
+    let adapter = adapter.ok()?;
+    let (device, queue) = adapter
+        .request_device(&DeviceDescriptor::default())
+        .unwrap();
+    let gl = if backend == Backends::BROWSER_WEBGL {
+        Some(canvas.call("getContext", &[Value::from("webgl2")]))
+    } else {
+        None
+    };
+    Some(Web {
+        instance,
+        adapter,
+        device,
+        queue,
+        canvas,
+        gl,
+    })
+}
+
+fn webs() -> impl Iterator<Item = Web> {
+    [Backends::BROWSER_WEBGL, Backends::BROWSER_WEBGPU]
+        .into_iter()
+        .filter_map(web)
+}
+
+/// What a pipeline of a test has besides its shader.
+struct Look<'a> {
+    buffers: &'a [VertexBufferLayout<'a>],
+    formats: &'a [TextureFormat],
+    depth_stencil: Option<DepthStencilState>,
+    cull_mode: Option<Face>,
+    topology: PrimitiveTopology,
+}
+
+const RGBA: &[TextureFormat] = &[TextureFormat::Rgba8Unorm];
+
+impl Default for Look<'_> {
+    fn default() -> Self {
+        Look {
+            buffers: &[],
+            formats: RGBA,
+            depth_stencil: None,
+            cull_mode: None,
+            topology: PrimitiveTopology::TriangleList,
+        }
+    }
+}
+
+/// A triangle over everything, for the fragment stage of a test.
+const FULL: &str = "
+@vertex fn vs(@builtin(vertex_index) i: u32) -> @builtin(position) vec4<f32> {
+    return vec4<f32>(f32(i & 1u) * 4.0 - 1.0, f32(i >> 1u) * 4.0 - 1.0, 0.5, 1.0);
+}
+";
+
+impl Web {
+    fn buffer(&self, usage: BufferUsages, data: &[u8]) -> Buffer {
+        let desc = BufferDescriptor {
+            label: None,
+            size: data.len() as u64,
+            usage: usage | BufferUsages::COPY_DST | BufferUsages::COPY_SRC,
+            mapped_at_creation: false,
+        };
+        let buffer = self.device.create_buffer(&desc).unwrap();
+        self.queue.write_buffer(&buffer, 0, data).unwrap();
+        buffer
+    }
+
+    fn texture(&self, format: TextureFormat, size: (u32, u32, u32), mips: u32) -> Texture {
+        self.texture_of(format, size, mips, TextureDimension::D2)
+    }
+
+    fn texture_of(
+        &self,
+        format: TextureFormat,
+        size: (u32, u32, u32),
+        mips: u32,
+        dimension: TextureDimension,
+    ) -> Texture {
+        let mut usage =
+            TextureUsages::COPY_SRC | TextureUsages::COPY_DST | TextureUsages::TEXTURE_BINDING;
+        if dimension != TextureDimension::D3 {
+            usage |= TextureUsages::RENDER_ATTACHMENT;
+        }
+        let desc = TextureDescriptor {
+            label: None,
+            size: Extent3d {
+                width: size.0,
+                height: size.1,
+                depth_or_array_layers: size.2,
+            },
+            mip_level_count: mips,
+            sample_count: 1,
+            dimension,
+            format,
+            usage,
+        };
+        self.device.create_texture(&desc).unwrap()
+    }
+
+    fn try_pipeline(&self, wgsl: &str, look: &Look) -> GpuResult<RenderPipeline> {
+        let module = self.device.create_shader_module(&ShaderModuleDescriptor {
+            label: None,
+            source: ShaderSource::Wgsl(wgsl),
+        })?;
+        let targets: Vec<ColorTargetState> = look
+            .formats
+            .iter()
+            .map(|f| ColorTargetState {
+                format: *f,
+                blend: None,
+                write_mask: ColorWrites::ALL,
+            })
+            .collect();
+        self.device
+            .create_render_pipeline(&RenderPipelineDescriptor {
+                label: None,
+                layout: None,
+                vertex: VertexState {
+                    module: &module,
+                    entry_point: "vs",
+                    buffers: look.buffers,
+                },
+                primitive: PrimitiveState {
+                    cull_mode: look.cull_mode,
+                    topology: look.topology,
+                    ..Default::default()
+                },
+                depth_stencil: look.depth_stencil,
+                multisample: MultisampleState::default(),
+                fragment: Some(FragmentState {
+                    module: &module,
+                    entry_point: "fs",
+                    targets: &targets,
+                }),
+            })
+    }
+
+    fn pipeline(&self, wgsl: &str, look: &Look) -> RenderPipeline {
+        self.try_pipeline(wgsl, look).unwrap()
+    }
+
+    fn group(&self, entries: &[(u32, BindingType, BindingResource)]) -> BindGroup {
+        let layout: Vec<BindGroupLayoutEntry> = entries
+            .iter()
+            .map(|e| BindGroupLayoutEntry {
+                binding: e.0,
+                visibility: ShaderStages::VERTEX | ShaderStages::FRAGMENT,
+                ty: e.1,
+            })
+            .collect();
+        let layout = self
+            .device
+            .create_bind_group_layout(&BindGroupLayoutDescriptor {
+                label: None,
+                entries: &layout,
+            });
+        let resources: Vec<BindGroupEntry> = entries
+            .iter()
+            .map(|e| BindGroupEntry {
+                binding: e.0,
+                resource: e.2.clone(),
+            })
+            .collect();
+        self.device
+            .create_bind_group(&BindGroupDescriptor {
+                label: None,
+                layout: &layout,
+                entries: &resources,
+            })
+            .unwrap()
+    }
+
+    /// Draws into the views, which are black before.
+    fn draw(&self, views: &[&TextureView], draw: impl FnOnce(&mut RenderPass)) -> GpuResult<()> {
+        self.draw_with(views, None, draw)
+    }
+
+    fn draw_with(
+        &self,
+        views: &[&TextureView],
+        depth: Option<RenderPassDepthStencilAttachment>,
+        draw: impl FnOnce(&mut RenderPass),
+    ) -> GpuResult<()> {
+        let colors: Vec<RenderPassColorAttachment> = views
+            .iter()
+            .map(|view| RenderPassColorAttachment {
+                view: *view,
+                resolve_target: None,
+                load_op: LoadOp::Clear(Color::BLACK),
+                store_op: StoreOp::Store,
+            })
+            .collect();
+        let mut encoder = self
+            .device
+            .create_command_encoder(&CommandEncoderDescriptor::default());
+        {
+            let mut pass = encoder.begin_render_pass(&RenderPassDescriptor {
+                label: None,
+                color_attachments: &colors,
+                depth_stencil_attachment: depth,
+            });
+            draw(&mut pass);
+        }
+        self.queue.submit(vec![encoder.finish()])
+    }
+
+    /// The texels of one layer of a mip level.
+    fn read(&self, texture: &Texture, mip: u32, layer: u32, size: (u32, u32)) -> Vec<[u8; 4]> {
+        let out = self.buffer(
+            BufferUsages::MAP_READ,
+            &vec![0u8; (size.0 * size.1 * 4) as usize],
+        );
+        let mut encoder = self
+            .device
+            .create_command_encoder(&CommandEncoderDescriptor::default());
+        encoder.copy_texture_to_buffer(
+            at(texture, mip, layer),
+            TexelCopyBufferInfo {
+                buffer: &out,
+                layout: rows(size.0 * 4, size.1),
+            },
+            Extent3d::d2(size.0, size.1),
+        );
+        self.queue.submit(vec![encoder.finish()]).unwrap();
+        self.no_error();
+        let len = (size.0 * size.1 * 4) as u64;
+        let bytes = out.read_blocking(&self.device, 0, len).unwrap();
+        bytes
+            .chunks_exact(4)
+            .map(|t| [t[0], t[1], t[2], t[3]])
+            .collect()
+    }
+
+    fn no_error(&self) {
+        if let Some(gl) = &self.gl {
+            assert_eq!(gl.call("getError", &[]).float(), 0.0);
+        }
+    }
+
+    /// The colour that a shader gives with these bindings.
+    fn shade(&self, wgsl: &str, group: &BindGroup) -> [u8; 4] {
+        let target = self.texture(TextureFormat::Rgba8Unorm, (1, 1, 1), 1);
+        let pipeline = self.pipeline(&format!("{}{}", FULL, wgsl), &Look::default());
+        self.draw(&[&view(&target)], |pass| {
+            pass.set_pipeline(&pipeline);
+            pass.set_bind_group(0, group);
+            pass.draw(3, 1, 0, 0);
+        })
+        .unwrap();
+        self.read(&target, 0, 0, (1, 1))[0]
+    }
+}
+
+fn at(texture: &Texture, mip_level: u32, z: u32) -> TexelCopyTextureInfo {
+    TexelCopyTextureInfo {
+        texture,
+        mip_level,
+        origin: Origin3d { x: 0, y: 0, z },
+        aspect: TextureAspect::All,
+    }
+}
+
+fn rows(bytes_per_row: u32, rows_per_image: u32) -> TexelCopyBufferLayout {
+    TexelCopyBufferLayout {
+        offset: 0,
+        bytes_per_row: Some(bytes_per_row),
+        rows_per_image: Some(rows_per_image),
+    }
+}
+
+fn view(texture: &Texture) -> TextureView {
+    texture
+        .create_view(&TextureViewDescriptor::default())
+        .unwrap()
+}
+
+fn floats(values: &[f32]) -> Vec<u8> {
+    values.iter().flat_map(|v| v.to_le_bytes()).collect()
+}
+
+const RED: [u8; 4] = [255, 0, 0, 255];
+const GREEN: [u8; 4] = [0, 255, 0, 255];
+const BLACK: [u8; 4] = [0, 0, 0, 255];
+
+fn is_unsupported<T>(result: GpuResult<T>) -> bool {
+    matches!(result, Err(GpuError::Unsupported(_)))
+}
+
+/// Points at places that come from a vertex buffer, an instance buffer and the built-in indices.
+/// The colour has the indices.
+const POINTS: &str = "
+struct Out { @builtin(position) at: vec4<f32>, @location(0) @interpolate(flat) seen: vec2<u32> }
+@vertex fn vs(
+    @location(0) x: f32,
+    @location(1) y: f32,
+    @builtin(vertex_index) v: u32,
+    @builtin(instance_index) i: u32,
+) -> Out {
+    var o: Out;
+    o.at = vec4<f32>((x + 0.5) / 4.0 - 1.0, 1.0 - (y + 0.5) / 4.0, 0.0, 1.0);
+    o.seen = vec2<u32>(v, i);
+    return o;
+}
+@fragment fn fs(o: Out) -> @location(0) vec4<f32> {
+    return vec4<f32>(vec2<f32>(o.seen) / 255.0, 0.0, 1.0);
+}
+";
+
+#[test]
+fn draws_start_where_they_are_told_to() {
+    for w in webs() {
+        let count = |n: u32| (0..n).map(|x| x as f32).collect::<Vec<f32>>();
+        let xs = w.buffer(BufferUsages::VERTEX, &floats(&count(8)));
+        let ys = w.buffer(BufferUsages::VERTEX, &floats(&count(8)));
+        let indices: Vec<u8> = [9u16, 0, 1, 2]
+            .iter()
+            .flat_map(|i| i.to_le_bytes())
+            .collect();
+        let indices = w.buffer(BufferUsages::INDEX, &indices);
+        let arguments: Vec<u8> = [1u32, 1, 2, 1, 4]
+            .iter()
+            .flat_map(|i| i.to_le_bytes())
+            .collect();
+        let arguments = w.buffer(BufferUsages::INDIRECT, &arguments);
+        let layout = |step_mode: VertexStepMode, attributes: &'static [VertexAttribute]| VertexBufferLayout {
+            array_stride: 4,
+            step_mode,
+            attributes,
+        };
+        let module = w
+            .device
+            .create_shader_module(&ShaderModuleDescriptor {
+                label: None,
+                source: ShaderSource::Wgsl(POINTS),
+            })
+            .unwrap();
+        let pipeline = w
+            .device
+            .create_render_pipeline(&RenderPipelineDescriptor {
+                label: None,
+                layout: None,
+                vertex: VertexState {
+                    module: &module,
+                    entry_point: "vs",
+                    buffers: &[
+                        layout(
+                            VertexStepMode::Vertex,
+                            &[VertexAttribute {
+                                format: VertexFormat::Float32,
+                                offset: 0,
+                                shader_location: 0,
+                            }],
+                        ),
+                        layout(
+                            VertexStepMode::Instance,
+                            &[VertexAttribute {
+                                format: VertexFormat::Float32,
+                                offset: 0,
+                                shader_location: 1,
+                            }],
+                        ),
+                    ],
+                },
+                primitive: PrimitiveState {
+                    topology: PrimitiveTopology::PointList,
+                    ..Default::default()
+                },
+                depth_stencil: None,
+                multisample: MultisampleState::default(),
+                fragment: Some(FragmentState {
+                    module: &module,
+                    entry_point: "fs",
+                    targets: &[ColorTargetState {
+                        format: TextureFormat::Rgba8Unorm,
+                        blend: None,
+                        write_mask: ColorWrites::ALL,
+                    }],
+                }),
+            })
+            .unwrap();
+        let target = w.texture(TextureFormat::Rgba8Unorm, (8, 8, 1), 1);
+        let drawn = |draw: &dyn Fn(&mut RenderPass)| -> Vec<(usize, usize, u8, u8)> {
+            w.draw(&[&view(&target)], |pass| {
+                pass.set_pipeline(&pipeline);
+                pass.set_vertex_buffer(0, &xs, 0);
+                pass.set_vertex_buffer(1, &ys, 0);
+                pass.set_index_buffer(&indices, IndexFormat::Uint16, 2);
+                draw(pass);
+            })
+            .unwrap();
+            w.read(&target, 0, 0, (8, 8))
+                .iter()
+                .enumerate()
+                .filter(|(_, t)| **t != BLACK)
+                .map(|(i, t)| (i % 8, i / 8, t[0], t[1]))
+                .collect()
+        };
+        // (x, y, vertex index, instance index)
+        assert_eq!(drawn(&|p| p.draw(1, 1, 3, 2)), [(3, 2, 3, 2)]);
+        assert_eq!(drawn(&|p| p.draw(2, 2, 1, 5)), [(1, 5, 1, 5), (2, 5, 2, 5), (1, 6, 1, 6), (2, 6, 2, 6)]);
+        assert_eq!(drawn(&|p| p.draw_indexed(2, 1, 1, 4, 1)), [(5, 1, 5, 1), (6, 1, 6, 1)]);
+        assert_eq!(drawn(&|p| p.draw(0, 1, 0, 0)), []);
+        assert_eq!(drawn(&|p| p.draw(3, 0, 0, 0)), []);
+        assert_eq!(drawn(&|p| p.draw_indirect(&arguments, 0)), [(2, 1, 2, 1)]);
+        assert_eq!(drawn(&|p| p.draw_indexed_indirect(&arguments, 0)), [(3, 4, 3, 4)]);
+        let two = |p: &mut RenderPass| {
+            p.draw(1, 1, 0, 0);
+            p.set_vertex_buffer(0, &xs, 16);
+            p.draw(1, 1, 0, 3);
+        };
+        assert_eq!(drawn(&two), [(4, 3, 0, 3)]);
+    }
+}
+
+#[test]
+fn a_strip_takes_indices_of_both_sizes() {
+    for w in webs() {
+        let wgsl = "
+@vertex fn vs(@builtin(vertex_index) i: u32) -> @builtin(position) vec4<f32> {
+    return vec4<f32>(f32(i) * 2.0 - 1.0, 0.0, 0.0, 1.0);
+}
+@fragment fn fs() -> @location(0) vec4<f32> { return vec4<f32>(1.0, 0.0, 0.0, 1.0); }";
+        let look = Look {
+            topology: PrimitiveTopology::LineStrip,
+            ..Default::default()
+        };
+        let pipeline = w.pipeline(wgsl, &look);
+        // The largest index ends the strip, so there is no line.
+        let short: Vec<u8> = [0u16, 0xffff, 1]
+            .iter()
+            .flat_map(|i| i.to_le_bytes())
+            .collect();
+        let long: Vec<u8> = [0u32, 0xffff_ffff, 1, 0, 1]
+            .iter()
+            .flat_map(|i| i.to_le_bytes())
+            .collect();
+        let short = w.buffer(BufferUsages::INDEX, &[&short[..], &[0; 2]].concat());
+        let long = w.buffer(BufferUsages::INDEX, &long);
+        let target = w.texture(TextureFormat::Rgba8Unorm, (4, 1, 1), 1);
+        for (first, count, is_red) in [(0, 3, false), (3, 2, true)] {
+            w.draw(&[&view(&target)], |pass| {
+                pass.set_index_buffer(&short, IndexFormat::Uint16, 0);
+                pass.set_pipeline(&pipeline);
+                pass.draw_indexed(3, 1, 0, 0, 0);
+                pass.set_index_buffer(&long, IndexFormat::Uint32, 0);
+                pass.draw_indexed(count, 1, first, 0, 0);
+            })
+            .unwrap();
+            let is_drawn = w.read(&target, 0, 0, (4, 1)).contains(&RED);
+            assert_eq!(is_drawn, is_red);
+        }
+    }
+}
+
+#[test]
+fn dynamic_offsets_select_a_part_of_the_buffer() {
+    for w in webs() {
+        let mut data = vec![0.0f32; 128];
+        data[0..4].copy_from_slice(&[1.0, 0.0, 0.0, 1.0]);
+        data[64..68].copy_from_slice(&[0.0, 1.0, 0.0, 1.0]);
+        let buffer = w.buffer(BufferUsages::UNIFORM, &floats(&data));
+        let resource = BindingResource::Buffer {
+            buffer: &buffer,
+            offset: 0,
+            size: Some(16),
+        };
+        let ty = BindingType::Buffer {
+            ty: BufferBindingType::Uniform,
+        };
+        let group = w.group(&[(0, ty, resource)]);
+        let wgsl = "@group(0) @binding(0) var<uniform> color: vec4<f32>;
+        @fragment fn fs() -> @location(0) vec4<f32> { return color; }";
+        let pipeline = w.pipeline(&format!("{}{}", FULL, wgsl), &Look::default());
+        let target = w.texture(TextureFormat::Rgba8Unorm, (2, 1, 1), 1);
+        w.draw(&[&view(&target)], |pass| {
+            pass.set_bind_group_with_offsets(0, &group, &[256]);
+            pass.set_pipeline(&pipeline);
+            pass.draw(3, 1, 0, 0);
+            pass.set_scissor_rect(1, 0, 1, 1);
+            pass.set_bind_group(0, &group);
+            pass.draw(3, 1, 0, 0);
+        })
+        .unwrap();
+        assert_eq!(w.read(&target, 0, 0, (2, 1)), [GREEN, RED]);
+    }
+}
+
+#[test]
+fn every_format_keeps_its_texels() {
+    for w in webs() {
+        for format in [
+            TextureFormat::Rgba8Unorm,
+            TextureFormat::Bgra8Unorm,
+            TextureFormat::Bgra8UnormSrgb,
+            TextureFormat::R32Uint,
+            TextureFormat::R32Sint,
+            TextureFormat::R32Float,
+        ] {
+            let texels: Vec<u8> = (1..=24).collect();
+            let source = w.texture(format, (2, 3, 1), 1);
+            w.queue
+                .write_texture(at(&source, 0, 0), &texels, rows(8, 3), Extent3d::d2(2, 3))
+                .unwrap();
+            assert_eq!(w.read(&source, 0, 0, (2, 3)).concat(), texels, "{:?}", format);
+            let copy = w.texture(format, (2, 3, 1), 1);
+            let mut encoder = w
+                .device
+                .create_command_encoder(&CommandEncoderDescriptor::default());
+            encoder.copy_texture_to_texture(at(&source, 0, 0), at(&copy, 0, 0), Extent3d::d2(2, 3));
+            w.queue.submit(vec![encoder.finish()]).unwrap();
+            assert_eq!(w.read(&copy, 0, 0, (2, 3)).concat(), texels, "{:?}", format);
+        }
+        // The shader sees the channels under their names.
+        let texture = w.texture(TextureFormat::Bgra8Unorm, (1, 1, 1), 1);
+        w.queue
+            .write_texture(
+                at(&texture, 0, 0),
+                &[0, 0, 255, 255],
+                rows(4, 1),
+                Extent3d::d2(1, 1),
+            )
+            .unwrap();
+        let wgsl = "@group(0) @binding(0) var t: texture_2d<f32>;
+        @fragment fn fs() -> @location(0) vec4<f32> { return textureLoad(t, vec2<i32>(0, 0), 0); }";
+        let group = w.group(&[sampled(&view(&texture), TextureViewDimension::D2)]);
+        assert_eq!(w.shade(wgsl, &group), RED);
+    }
+}
+
+fn sampled(
+    view: &TextureView,
+    view_dimension: TextureViewDimension,
+) -> (u32, BindingType, BindingResource) {
+    let ty = BindingType::Texture {
+        sample_type: TextureSampleType::Float { filterable: true },
+        view_dimension,
+    };
+    (0, ty, BindingResource::TextureView(view))
+}
+
+#[test]
+fn layers_faces_and_slices_are_sampled() {
+    for w in webs() {
+        let sampler = w
+            .device
+            .create_sampler(&SamplerDescriptor::default())
+            .unwrap();
+        for (dimension, layers, ty, place) in [
+            (
+                TextureViewDimension::D2Array,
+                4,
+                "texture_2d_array<f32>",
+                "vec2<f32>(0.5), 2",
+            ),
+            (
+                TextureViewDimension::D3,
+                4,
+                "texture_3d<f32>",
+                "vec3<f32>(0.5, 0.5, 0.625)",
+            ),
+            (
+                TextureViewDimension::Cube,
+                6,
+                "texture_cube<f32>",
+                "vec3<f32>(0.0, 1.0, 0.0)",
+            ),
+        ] {
+            let kind = if dimension == TextureViewDimension::D3 {
+                TextureDimension::D3
+            } else {
+                TextureDimension::D2
+            };
+            let texture = w.texture_of(TextureFormat::Rgba8Unorm, (1, 1, layers), 1, kind);
+            let mut texels = [BLACK; 6];
+            texels[2] = GREEN;
+            let size = Extent3d {
+                width: 1,
+                height: 1,
+                depth_or_array_layers: layers,
+            };
+            let bytes = texels[..layers as usize].concat();
+            w.queue
+                .write_texture(at(&texture, 0, 0), &bytes, rows(4, 1), size)
+                .unwrap();
+            assert_eq!(w.read(&texture, 0, 2, (1, 1)), [GREEN]);
+            assert_eq!(w.read(&texture, 0, 1, (1, 1)), [BLACK]);
+            let whole = texture
+                .create_view(&TextureViewDescriptor {
+                    dimension: Some(dimension),
+                    ..Default::default()
+                })
+                .unwrap();
+            let group = w.group(&[
+                sampled(&whole, dimension),
+                (
+                    1,
+                    BindingType::Sampler(SamplerBindingType::Filtering),
+                    BindingResource::Sampler(&sampler),
+                ),
+            ]);
+            let wgsl = format!(
+            "@group(0) @binding(0) var t: {};
+            @group(0) @binding(1) var s: sampler;
+            @fragment fn fs() -> @location(0) vec4<f32> {{ return textureSampleLevel(t, s, {}, 0.0); }}",
+            ty, place
+        );
+            assert_eq!(w.shade(&wgsl, &group), GREEN, "{:?}", dimension);
+        }
+    }
+}
+
+#[test]
+fn views_select_mip_levels() {
+    for w in webs() {
+        let texture = w.texture(TextureFormat::Rgba8Unorm, (4, 4, 3), 3);
+        let level = |mip: u32, layer: u32| {
+            texture
+                .create_view(&TextureViewDescriptor {
+                    dimension: Some(TextureViewDimension::D2),
+                    base_mip_level: mip,
+                    mip_level_count: Some(1),
+                    base_array_layer: layer,
+                    array_layer_count: Some(1),
+                    ..Default::default()
+                })
+                .unwrap()
+        };
+        let red =
+            "@fragment fn fs() -> @location(0) vec4<f32> { return vec4<f32>(1.0, 0.0, 0.0, 1.0); }";
+        let red = w.pipeline(&format!("{}{}", FULL, red), &Look::default());
+        let paint = |pass: &mut RenderPass| {
+            pass.set_pipeline(&red);
+            pass.draw(3, 1, 0, 0);
+        };
+        w.draw(&[&level(1, 2)], paint).unwrap();
+        assert_eq!(w.read(&texture, 1, 2, (2, 2)), [RED; 4]);
+        assert_eq!(w.read(&texture, 1, 1, (2, 2)), [[0; 4]; 4]);
+        assert_eq!(w.read(&texture, 0, 2, (4, 4)), [[0; 4]; 16]);
+
+        // One level is read while the next one is drawn, as in a chain of mip levels.
+        let chain = w.texture(TextureFormat::Rgba8Unorm, (2, 2, 1), 2);
+        let level = |mip: u32| {
+            chain
+                .create_view(&TextureViewDescriptor {
+                    base_mip_level: mip,
+                    mip_level_count: Some(1),
+                    ..Default::default()
+                })
+                .unwrap()
+        };
+        w.draw(&[&level(0)], paint).unwrap();
+        let copy = "@group(0) @binding(0) var t: texture_2d<f32>;
+        @fragment fn fs() -> @location(0) vec4<f32> { return textureLoad(t, vec2<i32>(0, 0), 0).grba; }";
+        let copy = w.pipeline(&format!("{}{}", FULL, copy), &Look::default());
+        let group = w.group(&[sampled(&level(0), TextureViewDimension::D2)]);
+        w.draw(&[&level(1)], |pass| {
+            pass.set_pipeline(&copy);
+            pass.set_bind_group(0, &group);
+            pass.draw(3, 1, 0, 0);
+        })
+        .unwrap();
+        assert_eq!(w.read(&chain, 1, 0, (1, 1)), [GREEN]);
+        assert_eq!(w.read(&chain, 0, 0, (2, 2)), [RED; 4]);
+    }
+}
+
+#[test]
+fn a_pass_draws_into_several_textures() {
+    for w in webs() {
+        let wgsl = "
+struct Out { @location(0) a: vec4<f32>, @location(1) b: vec4<f32> }
+@fragment fn fs() -> Out {
+    return Out(vec4<f32>(1.0, 0.0, 0.0, 1.0), vec4<f32>(0.0, 0.0, 1.0, 1.0));
+}";
+        let look = Look {
+            formats: &[TextureFormat::Rgba8Unorm, TextureFormat::Bgra8Unorm],
+            ..Default::default()
+        };
+        let pipeline = w.pipeline(&format!("{}{}", FULL, wgsl), &look);
+        let first = w.texture(TextureFormat::Rgba8Unorm, (2, 2, 1), 1);
+        let second = w.texture(TextureFormat::Bgra8Unorm, (2, 2, 1), 1);
+        w.draw(&[&view(&first), &view(&second)], |pass| {
+            pass.set_pipeline(&pipeline);
+            pass.draw(3, 1, 0, 0);
+        })
+        .unwrap();
+        assert_eq!(w.read(&first, 0, 0, (2, 2)), [RED; 4]);
+        // Blue comes first in memory.
+        assert_eq!(w.read(&second, 0, 0, (2, 2)), [[255, 0, 0, 255]; 4]);
+    }
+}
+
+/// Red where the row is even, green where the derivative points down, blue in the lower half.
+const PLACES: &str = "@fragment fn fs(@builtin(position) p: vec4<f32>) -> @location(0) vec4<f32> {
+    let even = f32(i32(p.y) % 2 == 0);
+    return vec4<f32>(even, f32(dpdy(p.y) > 0.0), f32(p.y > 2.0), 1.0);
+}";
+
+const PLACES_SEEN: [[u8; 4]; 4] = [
+    [255, 255, 0, 255],
+    [0, 255, 0, 255],
+    [255, 255, 255, 255],
+    [0, 255, 255, 255],
+];
+
+#[test]
+fn rows_go_down_in_a_texture() {
+    for w in webs() {
+        let look = Look {
+            cull_mode: Some(Face::Back),
+            ..Default::default()
+        };
+        let pipeline = w.pipeline(&format!("{}{}", FULL, PLACES), &look);
+        let target = w.texture(TextureFormat::Rgba8Unorm, (1, 4, 1), 1);
+        w.draw(&[&view(&target)], |pass| {
+            pass.set_pipeline(&pipeline);
+            pass.draw(3, 1, 0, 0);
+        })
+        .unwrap();
+        assert_eq!(w.read(&target, 0, 0, (1, 4)), PLACES_SEEN);
+        // The scissor reaches below the frame, and the viewport has the last two rows.
+        w.draw(&[&view(&target)], |pass| {
+            pass.set_pipeline(&pipeline);
+            pass.set_scissor_rect(0, 3, 1, 1);
+            pass.set_viewport(0.0, 2.0, 1.0, 2.0, 0.0, 1.0);
+            pass.draw(3, 1, 0, 0);
+        })
+        .unwrap();
+        assert_eq!(w.read(&target, 0, 0, (1, 4)), [BLACK, BLACK, BLACK, PLACES_SEEN[3]]);
+    }
+}
+
+#[test]
+fn the_stencil_masks_a_draw() {
+    for w in webs() {
+        let format = TextureFormat::Depth24PlusStencil8;
+        let depth_stencil = |compare: CompareFunction, pass_op: StencilOperation| {
+            let face = StencilFaceState {
+                compare,
+                pass_op,
+                ..Default::default()
+            };
+            Some(DepthStencilState {
+                format,
+                depth_write_enabled: false,
+                depth_compare: CompareFunction::Always,
+                stencil: StencilState {
+                    front: face,
+                    back: face,
+                    read_mask: 0xff,
+                    write_mask: 0xff,
+                },
+            })
+        };
+        let wgsl =
+            "@fragment fn fs() -> @location(0) vec4<f32> { return vec4<f32>(0.0, 1.0, 0.0, 1.0); }";
+        let wgsl = format!("{}{}", FULL, wgsl);
+        let mark = Look {
+            depth_stencil: depth_stencil(CompareFunction::Always, StencilOperation::Replace),
+            ..Default::default()
+        };
+        let test = Look {
+            depth_stencil: depth_stencil(CompareFunction::Equal, StencilOperation::Keep),
+            ..Default::default()
+        };
+        let (mark, test) = (w.pipeline(&wgsl, &mark), w.pipeline(&wgsl, &test));
+        let target = w.texture(TextureFormat::Rgba8Unorm, (2, 1, 1), 1);
+        let other = w.texture(TextureFormat::Rgba8Unorm, (2, 1, 1), 1);
+        let depth = w.texture(format, (2, 1, 1), 1);
+        let depth = view(&depth);
+        let attachment = |load: LoadOp<u32>| {
+            Some(RenderPassDepthStencilAttachment {
+                view: &depth,
+                depth_load_op: Some(LoadOp::Clear(1.0)),
+                depth_store_op: Some(StoreOp::Store),
+                stencil_load_op: Some(load),
+                stencil_store_op: Some(StoreOp::Store),
+            })
+        };
+        w.draw_with(&[&view(&other)], attachment(LoadOp::Clear(0)), |pass| {
+            pass.set_pipeline(&mark);
+            pass.set_stencil_reference(7);
+            pass.set_scissor_rect(1, 0, 1, 1);
+            pass.draw(3, 1, 0, 0);
+        })
+        .unwrap();
+        w.draw_with(&[&view(&target)], attachment(LoadOp::Load), |pass| {
+            pass.set_pipeline(&test);
+            pass.set_stencil_reference(7);
+            pass.draw(3, 1, 0, 0);
+        })
+        .unwrap();
+        assert_eq!(w.read(&target, 0, 0, (2, 1)), [BLACK, GREEN]);
+    }
+}
+
+#[test]
+fn frames_go_to_the_canvas() {
+    for w in webs() {
+        let mut surface =
+            unsafe { w.instance.create_surface(SurfaceTarget::WebCanvas(0)) }.unwrap();
+        assert!(surface.get_current_texture().is_err());
+        let format = surface.get_capabilities(&w.adapter).formats[0];
+        let config = SurfaceConfiguration {
+            usage: TextureUsages::RENDER_ATTACHMENT,
+            format,
+            width: 1,
+            height: 4,
+            present_mode: PresentMode::Fifo,
+            alpha_mode: CompositeAlphaMode::Opaque,
+        };
+        surface.configure(&w.device, &config).unwrap();
+        let look = Look {
+            formats: &[format],
+            cull_mode: Some(Face::Back),
+            ..Default::default()
+        };
+        let pipeline = w.pipeline(&format!("{}{}", FULL, PLACES), &look);
+        // What the page shows: the frame drawn into another canvas.
+        let read = || {
+            w.no_error();
+            let page = new_canvas();
+            page.set("width", 1.0);
+            page.set("height", 4.0);
+            let context = page.call("getContext", &[Value::from("2d")]);
+            let _ = context.call(
+                "drawImage",
+                &[w.canvas.clone(), Value::from(0.0), Value::from(0.0)],
+            );
+            let area = [0.0, 0.0, 1.0, 4.0].map(Value::from);
+            let mut bytes = vec![0u8; 16];
+            let _ =
+                copy_bytes_to_fero(&mut bytes, &context.call("getImageData", &area).get("data"));
+            bytes
+                .chunks_exact(4)
+                .map(|t| [t[0], t[1], t[2], t[3]])
+                .collect::<Vec<_>>()
+        };
+        let frame = surface.get_current_texture().unwrap();
+        let target = frame.create_view();
+        w.draw(&[&target], |pass| {
+            pass.set_pipeline(&pipeline);
+            pass.draw(3, 1, 0, 0);
+        })
+        .unwrap();
+        assert_eq!(read(), PLACES_SEEN);
+        w.draw(&[&target], |pass| {
+            pass.set_pipeline(&pipeline);
+            pass.set_scissor_rect(0, 1, 1, 2);
+            pass.draw(3, 1, 0, 0);
+        })
+        .unwrap();
+        assert_eq!(read(), [BLACK, PLACES_SEEN[1], PLACES_SEEN[2], BLACK]);
+        frame.present().unwrap();
+    }
+}
+
+#[test]
+fn what_webgl2_lacks_is_an_error() {
+    let Some(w) = web(Backends::BROWSER_WEBGL) else {
+        return;
+    };
+    let compute = w
+        .device
+        .create_shader_module(&ShaderModuleDescriptor {
+            label: None,
+            source: ShaderSource::Wgsl("@compute @workgroup_size(1) fn main() {}"),
+        })
+        .unwrap();
+    assert!(
+        is_unsupported(
+            w.device
+                .create_compute_pipeline(&ComputePipelineDescriptor {
+                    label: None,
+                    layout: None,
+                    module: &compute,
+                    entry_point: "main",
+                    workgroup_size: [1, 1, 1],
+                }),
+        )
+    );
+    let mut desc = TextureDescriptor {
+        label: None,
+        size: Extent3d::d2(4, 4),
+        mip_level_count: 1,
+        sample_count: 4,
+        dimension: TextureDimension::D2,
+        format: TextureFormat::Rgba8Unorm,
+        usage: TextureUsages::RENDER_ATTACHMENT,
+    };
+    assert!(is_unsupported(w.device.create_texture(&desc)));
+    desc.sample_count = 1;
+    desc.usage = TextureUsages::TEXTURE_BINDING;
+    desc.format = TextureFormat::Bc7RgbaUnorm;
+    assert!(is_unsupported(w.device.create_texture(&desc)));
+
+    let sizes = w.texture(TextureFormat::Rgba8Unorm, (1, 1, 3), 1);
+    let one = sizes
+        .create_view(&TextureViewDescriptor {
+            dimension: Some(TextureViewDimension::D2),
+            base_array_layer: 1,
+            array_layer_count: Some(1),
+            ..Default::default()
+        })
+        .unwrap();
+    let group = w.group(&[sampled(&one, TextureViewDimension::D2)]);
+    let wgsl = "@group(0) @binding(0) var t: texture_2d<f32>;
+        @fragment fn fs() -> @location(0) vec4<f32> { return textureLoad(t, vec2<i32>(0, 0), 0); }";
+    let pipeline = w.pipeline(&format!("{}{}", FULL, wgsl), &Look::default());
+    let target = w.texture(TextureFormat::Rgba8Unorm, (1, 1, 1), 1);
+    let result = w.draw(&[&view(&target)], |pass| {
+        pass.set_pipeline(&pipeline);
+        pass.set_bind_group(0, &group);
+        pass.draw(3, 1, 0, 0);
+    });
+    assert!(is_unsupported(result));
+    w.no_error();
+}
+
+#[test]
+fn an_instance_leaves_the_canvas_alone() {
+    let canvas = new_canvas();
+    let instance = Instance::new(Backends::all());
+    let _surface = unsafe { instance.create_surface(SurfaceTarget::WebCanvas(0)) }.unwrap();
+    // A canvas that had a context of another kind would give none.
+    let context = canvas.call("getContext", &[Value::from("2d")]);
+    assert!(context.type_of() == Type::Object);
+}
+
+#[test]
+fn the_adapter_that_is_there_gets_the_canvas() {
+    let _ = new_canvas();
+    let instance = Instance::new(Backends::all());
+    let mut surface = unsafe { instance.create_surface(SurfaceTarget::WebCanvas(0)) }.unwrap();
+    let Ok(adapter) = instance.request_adapter(&RequestAdapterOptions::default()) else {
+        return;
+    };
+    let (device, _queue) = adapter
+        .request_device(&DeviceDescriptor::default())
+        .unwrap();
+    let config = SurfaceConfiguration {
+        usage: TextureUsages::RENDER_ATTACHMENT,
+        format: surface.get_capabilities(&adapter).formats[0],
+        width: 5,
+        height: 4,
+        present_mode: PresentMode::Fifo,
+        alpha_mode: CompositeAlphaMode::Opaque,
+    };
+    surface.configure(&device, &config).unwrap();
+    surface.get_current_texture().unwrap().present().unwrap();
+}

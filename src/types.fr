@@ -1440,7 +1440,8 @@ pub struct RenderPassDescriptor<'a> {
 /// Kind of GPU query stored in a [`crate::QuerySet`].
 #[derive(Copy, Clone, Debug, PartialEq, Eq, Hash)]
 pub enum QueryType {
-    /// Occlusion query counting samples that pass depth and stencil tests.
+    /// Occlusion query counting samples that pass depth and stencil tests. WebGPU says only
+    /// whether there were any.
     Occlusion,
     /// GPU timestamp query recorded via [`crate::CommandEncoder::write_timestamp`].
     Timestamp,

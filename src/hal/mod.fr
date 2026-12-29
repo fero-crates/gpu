@@ -84,6 +84,9 @@ pub(crate) use windows::{
     HalTextureView, HalTlas,
 };
 
+#[cfg(all(target_arch = "wasm32", any(feature = "webgpu", feature = "webgl")))]
+mod web;
+
 #[cfg(all(target_arch = "wasm32", feature = "webgpu"))]
 mod webgpu;
 

@@ -6,12 +6,11 @@ use crate::{
     error::{GpuError, GpuResult},
     hal::{RecordedCommand, webgl, webgpu},
     types::{
-        AdapterInfo, Backends, BlasDescriptor, BufferDescriptor, CompositeAlphaMode,
-        ComputePipelineDescriptor, DeviceDescriptor, Extent3d, Features, Limits, Origin3d,
-        PresentMode, QuerySetDescriptor, RenderPipelineDescriptor, RequestAdapterOptions,
-        SamplerDescriptor, ShaderSource, SurfaceCapabilities, SurfaceConfiguration, SurfaceTarget,
-        TexelCopyBufferLayout, TextureDescriptor, TextureFormat, TextureViewDescriptor,
-        TlasDescriptor,
+        AdapterInfo, Backends, BlasDescriptor, BufferDescriptor, ComputePipelineDescriptor,
+        DeviceDescriptor, Extent3d, Features, Limits, Origin3d, QuerySetDescriptor,
+        RenderPipelineDescriptor, RequestAdapterOptions, SamplerDescriptor, ShaderSource,
+        SurfaceCapabilities, SurfaceConfiguration, SurfaceTarget, TexelCopyBufferLayout,
+        TextureDescriptor, TextureFormat, TextureViewDescriptor, TlasDescriptor,
     },
 };
 
@@ -93,9 +92,12 @@ pub(crate) enum HalComputePipeline {
     WebGl(webgl::HalComputePipeline),
 }
 
-pub(crate) enum HalSurface {
-    WebGpu(webgpu::HalSurface),
-    WebGl(webgl::HalSurface),
+/// A surface for the adapter that the program will choose: the canvas gets its context only in
+/// `configure`, because it can have only one kind.
+pub(crate) struct HalSurface {
+    webgpu: Option<webgpu::HalSurface>,
+    webgl: Option<webgl::HalSurface>,
+    is_webgpu: Option<bool>,
 }
 
 pub(crate) enum HalSurfaceTexture {
@@ -128,6 +130,13 @@ impl HalTexture {
         match self {
             HalTexture::WebGpu(t) => Ok(t),
             HalTexture::WebGl(_) => Err(backend_mismatch()),
+        }
+    }
+
+    pub(crate) fn as_webgl(&self) -> GpuResult<&webgl::HalTexture> {
+        match self {
+            HalTexture::WebGl(t) => Ok(t),
+            HalTexture::WebGpu(_) => Err(backend_mismatch()),
         }
     }
 }
@@ -236,7 +245,13 @@ impl HalInstance {
                 out.push(HalAdapter::WebGpu(a));
             }
         }
-        if let Some(ref gl) = self.webgl {
+        // An adapter of WebGL2 takes the canvas, and then WebGPU could not have it any more.
+        let gl = if out.is_empty() {
+            self.webgl.as_ref()
+        } else {
+            None
+        };
+        if let Some(gl) = gl {
             for a in gl.enumerate_adapters() {
                 out.push(HalAdapter::WebGl(a));
             }
@@ -259,19 +274,18 @@ impl HalInstance {
     }
 
     pub(crate) fn create_surface(&self, target: SurfaceTarget) -> GpuResult<HalSurface> {
+        let mut surface = HalSurface {
+            webgpu: None,
+            webgl: None,
+            is_webgpu: None,
+        };
         if let Some(ref w) = self.webgpu {
-            if !w.enumerate_adapters().is_empty() {
-                if let Ok(s) = w.create_surface(target) {
-                    return Ok(HalSurface::WebGpu(s));
-                }
-            }
+            surface.webgpu = Some(w.create_surface(target)?);
         }
         if let Some(ref gl) = self.webgl {
-            return gl.create_surface(target).map(HalSurface::WebGl);
+            surface.webgl = Some(gl.create_surface(target)?);
         }
-        Err(GpuError::SurfaceError(
-            "no active browser GPU backend to create surface".to_string(),
-        ))
+        Ok(surface)
     }
 }
 
@@ -485,13 +499,13 @@ impl HalTexture {
 
 impl HalSurface {
     pub(crate) fn get_capabilities(&self, adapter: &HalAdapter) -> SurfaceCapabilities {
-        match (self, adapter) {
-            (HalSurface::WebGpu(s), HalAdapter::WebGpu(a)) => s.get_capabilities(a),
-            (HalSurface::WebGl(s), HalAdapter::WebGl(a)) => s.get_capabilities(a),
+        match (&self.webgpu, &self.webgl, adapter) {
+            (Some(s), _, HalAdapter::WebGpu(a)) => s.get_capabilities(a),
+            (_, Some(s), HalAdapter::WebGl(a)) => s.get_capabilities(a),
             _ => SurfaceCapabilities {
-                formats: vec![TextureFormat::Rgba8Unorm],
-                present_modes: vec![PresentMode::Fifo],
-                alpha_modes: vec![CompositeAlphaMode::Opaque],
+                formats: Vec::new(),
+                present_modes: Vec::new(),
+                alpha_modes: Vec::new(),
             },
         }
     }
@@ -501,17 +515,22 @@ impl HalSurface {
         device: &HalDevice,
         config: &SurfaceConfiguration,
     ) -> GpuResult<()> {
-        match (self, device) {
-            (HalSurface::WebGpu(s), HalDevice::WebGpu(d)) => s.configure(d, config),
-            (HalSurface::WebGl(s), HalDevice::WebGl(d)) => s.configure(d, config),
-            _ => Err(backend_mismatch()),
+        match (&mut self.webgpu, &mut self.webgl, device) {
+            (Some(s), _, HalDevice::WebGpu(d)) => s.configure(d, config)?,
+            (_, Some(s), HalDevice::WebGl(d)) => s.configure(d, config)?,
+            _ => return Err(backend_mismatch()),
         }
+        self.is_webgpu = Some(matches!(device, HalDevice::WebGpu(_)));
+        Ok(())
     }
 
     pub(crate) fn get_current_texture(&self) -> GpuResult<HalSurfaceTexture> {
-        match self {
-            HalSurface::WebGpu(s) => s.get_current_texture().map(HalSurfaceTexture::WebGpu),
-            HalSurface::WebGl(s) => s.get_current_texture().map(HalSurfaceTexture::WebGl),
+        match (&self.webgpu, &self.webgl, self.is_webgpu) {
+            (Some(s), _, Some(true)) => s.get_current_texture().map(HalSurfaceTexture::WebGpu),
+            (_, Some(s), Some(false)) => s.get_current_texture().map(HalSurfaceTexture::WebGl),
+            _ => Err(GpuError::SurfaceError(
+                "the surface is not configured".to_string(),
+            )),
         }
     }
 }

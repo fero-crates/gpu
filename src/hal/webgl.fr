@@ -1,32 +1,37 @@
-//! Full Browser WebGL2 backend for `js-wasm32` targets via `std::js`
-//! (`canvas.getContext("webgl2")`), supporting multi-pass HDR PBR, shadow maps, and mipmaps.
+//! Browser WebGL2 backend for `js-wasm32` targets via `std::js` (`canvas.getContext("webgl2")`).
 //!
 //! Compiles WGSL shaders to GLSL ES 3.00 (`#version 300 es`) via
-//! `crate::shader::compile_wgsl_to_glsl_stage`, and supports instanced rendering, uniform buffer
-//! objects (UBOs), separate `WebGLSampler` objects, `R8Unorm`/`Rgba8Unorm`/`Bgra8Unorm` textures
-//! (including sub-region glyph atlas uploads), offscreen FBO render passes, blending, scissoring,
-//! and depth/stencil tests.
+//! `crate::shader::compile_wgsl_to_glsl_stage`. What WebGL2 does not have (compute shaders,
+//! storage buffers and textures, multisampled textures, queries, compressed textures) is an error.
+//!
+//! The rows of a texture lie as in WebGPU, the first one on top. The canvas has its rows the
+//! other way round, so passes into textures draw upside down (`_fero_y_flip`).
 
 use std::{
     collections::HashMap,
-    js::{Type, Value, copy_bytes_to_js, global},
-    sync::Arc,
+    js::{Type, Value, copy_bytes_to_fero, copy_bytes_to_js, global},
+    sync::{Arc, Mutex},
 };
 
 use crate::{
     check::{self, ViewRange},
     error::{GpuError, GpuResult},
-    hal::{BoundEntry, BoundResource, RecordedCommand, RenderCmd},
-    shader::{GlslSamplerBinding, GlslUniformBlock, compile_wgsl_to_glsl_stage},
+    hal::{
+        BoundEntry, BoundResource, ColorAttachmentRecord, DepthStencilAttachmentRecord,
+        RecordedCommand, RenderCmd,
+        web::{find_canvas, js_arr, js_obj},
+    },
+    shader::{GlslSamplerBinding, GlslTextureKind, GlslUniformBlock, compile_wgsl_to_glsl_stage},
     types::{
         AdapterInfo, AddressMode, Backend, Backends, BlasDescriptor, BlendFactor, BlendOperation,
         BlendState, BufferDescriptor, BufferUsages, Color, ColorWrites, CompareFunction,
         CompositeAlphaMode, ComputePipelineDescriptor, DeviceDescriptor, DeviceType, Extent3d,
         Face, Features, FilterMode, FrontFace, IndexFormat, Limits, LoadOp, Origin3d, PresentMode,
         PrimitiveTopology, QuerySetDescriptor, RenderPipelineDescriptor, RequestAdapterOptions,
-        SamplerDescriptor, ShaderSource, SurfaceCapabilities, SurfaceConfiguration, SurfaceTarget,
-        TexelCopyBufferLayout, TextureDescriptor, TextureFormat, TextureViewDescriptor,
-        TlasDescriptor, VertexFormat, VertexStepMode,
+        SamplerDescriptor, ShaderSource, StencilFaceState, StencilOperation, StencilState,
+        SurfaceCapabilities, SurfaceConfiguration, SurfaceTarget, TexelCopyBufferLayout,
+        TextureAspect, TextureDescriptor, TextureDimension, TextureFormat, TextureViewDescriptor,
+        TextureViewDimension, TlasDescriptor, VertexFormat, VertexStepMode,
     },
 };
 
@@ -44,6 +49,10 @@ const GL_COMPILE_STATUS: f64 = 0x8B81 as f64;
 const GL_LINK_STATUS: f64 = 0x8B82 as f64;
 
 const GL_TEXTURE_2D: f64 = 0x0DE1 as f64;
+const GL_TEXTURE_3D: f64 = 0x806F as f64;
+const GL_TEXTURE_2D_ARRAY: f64 = 0x8C1A as f64;
+const GL_TEXTURE_CUBE_MAP: f64 = 0x8513 as f64;
+const GL_TEXTURE_CUBE_MAP_POSITIVE_X: f64 = 0x8515 as f64;
 const GL_TEXTURE0: f64 = 0x84C0 as f64;
 const GL_TEXTURE_MAG_FILTER: f64 = 0x2800 as f64;
 const GL_TEXTURE_MIN_FILTER: f64 = 0x2801 as f64;
@@ -51,13 +60,19 @@ const GL_TEXTURE_WRAP_S: f64 = 0x2802 as f64;
 const GL_TEXTURE_WRAP_T: f64 = 0x2803 as f64;
 const GL_TEXTURE_WRAP_R: f64 = 0x8072 as f64;
 const GL_UNPACK_ALIGNMENT: f64 = 0x0CF5 as f64;
-const GL_UNPACK_ROW_LENGTH: f64 = 0x0CF2 as f64;
+const GL_PACK_ALIGNMENT: f64 = 0x0D05 as f64;
+const GL_MAX_TEXTURE_SIZE: f64 = 0x0D33 as f64;
+const GL_MAX_3D_TEXTURE_SIZE: f64 = 0x8073 as f64;
 
 const GL_NONE: f64 = 0x0000 as f64;
 const GL_NEAREST: f64 = 0x2600 as f64;
 const GL_LINEAR: f64 = 0x2601 as f64;
+const GL_NEAREST_MIPMAP_NEAREST: f64 = 0x2700 as f64;
+const GL_LINEAR_MIPMAP_NEAREST: f64 = 0x2701 as f64;
 const GL_NEAREST_MIPMAP_LINEAR: f64 = 0x2702 as f64;
 const GL_LINEAR_MIPMAP_LINEAR: f64 = 0x2703 as f64;
+const GL_TEXTURE_MIN_LOD: f64 = 0x813A as f64;
+const GL_TEXTURE_MAX_LOD: f64 = 0x813B as f64;
 const GL_TEXTURE_BASE_LEVEL: f64 = 0x813C as f64;
 const GL_TEXTURE_MAX_LEVEL: f64 = 0x813D as f64;
 const GL_TEXTURE_COMPARE_MODE: f64 = 0x884C as f64;
@@ -69,6 +84,7 @@ const GL_REPEAT: f64 = 0x2901 as f64;
 const GL_MIRRORED_REPEAT: f64 = 0x8370 as f64;
 
 const GL_FRAMEBUFFER: f64 = 0x8D40 as f64;
+const GL_FRAMEBUFFER_COMPLETE: f64 = 0x8CD5 as f64;
 const GL_COLOR_ATTACHMENT0: f64 = 0x8CE0 as f64;
 const GL_DEPTH_ATTACHMENT: f64 = 0x8D00 as f64;
 const GL_DEPTH_STENCIL_ATTACHMENT: f64 = 0x821A as f64;
@@ -77,14 +93,16 @@ const GL_BLEND: f64 = 0x0BE2 as f64;
 const GL_CULL_FACE: f64 = 0x0B44 as f64;
 const GL_DEPTH_TEST: f64 = 0x0B71 as f64;
 const GL_SCISSOR_TEST: f64 = 0x0C11 as f64;
+const GL_STENCIL_TEST: f64 = 0x0B90 as f64;
+const GL_SAMPLE_ALPHA_TO_COVERAGE: f64 = 0x809E as f64;
 const GL_FRONT: f64 = 0x0404 as f64;
 const GL_BACK: f64 = 0x0405 as f64;
 const GL_CW: f64 = 0x0900 as f64;
 const GL_CCW: f64 = 0x0901 as f64;
 
-const GL_COLOR_BUFFER_BIT: f64 = 0x4000 as f64;
-const GL_DEPTH_BUFFER_BIT: f64 = 0x0100 as f64;
-const GL_STENCIL_BUFFER_BIT: f64 = 0x0400 as f64;
+const GL_COLOR: f64 = 0x1800 as f64;
+const GL_DEPTH: f64 = 0x1801 as f64;
+const GL_STENCIL: f64 = 0x1802 as f64;
 
 const GL_UNSIGNED_BYTE: f64 = 0x1401 as f64;
 const GL_UNSIGNED_SHORT: f64 = 0x1403 as f64;
@@ -95,6 +113,8 @@ const GL_HALF_FLOAT: f64 = 0x140B as f64;
 const GL_UNSIGNED_INT_24_8: f64 = 0x84FA as f64;
 
 const GL_RED: f64 = 0x1903 as f64;
+const GL_RED_INTEGER: f64 = 0x8D94 as f64;
+const GL_RGBA_INTEGER: f64 = 0x8D99 as f64;
 const GL_RG: f64 = 0x8227 as f64;
 const GL_RGBA: f64 = 0x1908 as f64;
 const GL_DEPTH_COMPONENT: f64 = 0x1902 as f64;
@@ -107,6 +127,8 @@ const GL_SRGB8_ALPHA8: f64 = 0x8C43 as f64;
 const GL_R16F: f64 = 0x822D as f64;
 const GL_RG16F: f64 = 0x822F as f64;
 const GL_RGBA16F: f64 = 0x881A as f64;
+const GL_R32I: f64 = 0x8235 as f64;
+const GL_R32UI: f64 = 0x8236 as f64;
 const GL_R32F: f64 = 0x822E as f64;
 const GL_RG32F: f64 = 0x8230 as f64;
 const GL_RGBA32F: f64 = 0x8814 as f64;
@@ -115,60 +137,6 @@ const GL_DEPTH_COMPONENT32F: f64 = 0x8CAC as f64;
 const GL_DEPTH24_STENCIL8: f64 = 0x88F0 as f64;
 
 const GL_INVALID_INDEX: f64 = 0xFFFFFFFFu32 as f64;
-
-fn js_obj() -> Value {
-    global().get("Object").new(&[])
-}
-
-fn js_arr() -> Value {
-    global().get("Array").new(&[])
-}
-
-fn find_webgl_canvas_by_id(id: u32) -> Option<Value> {
-    if id == 0 {
-        return None;
-    }
-    let registry = global().get("__fero_canvases");
-    if registry.type_of() == Type::Object {
-        let c = registry.get(id.to_string().as_str());
-        if c.type_of() == Type::Object {
-            return Some(c);
-        }
-    }
-    let doc = global().get("document");
-    if doc.type_of() == Type::Object {
-        let selector = format!("canvas[data-fero-canvas=\"{}\"]", id);
-        let c1 = doc.call("querySelector", &[Value::from(selector.as_str())]);
-        if c1.type_of() == Type::Object {
-            return Some(c1);
-        }
-        let elem_id = format!("fero-canvas-{}", id);
-        let c2 = doc.call("getElementById", &[Value::from(elem_id.as_str())]);
-        if c2.type_of() == Type::Object {
-            return Some(c2);
-        }
-    }
-    None
-}
-
-fn find_webgl_canvas() -> Option<Value> {
-    let c1 = global().get("__fero_webgl_canvas");
-    if c1.type_of() == Type::Object {
-        return Some(c1);
-    }
-    let c2 = global().get("__fero_webgpu_canvas");
-    if c2.type_of() == Type::Object {
-        return Some(c2);
-    }
-    let doc = global().get("document");
-    if doc.type_of() == Type::Object {
-        let c3 = doc.call("querySelector", &[Value::from("canvas")]);
-        if c3.type_of() == Type::Object {
-            return Some(c3);
-        }
-    }
-    None
-}
 
 fn get_webgl2_context_for_canvas(canvas: &Value) -> Option<Value> {
     let opts = js_obj();
@@ -186,47 +154,49 @@ fn get_webgl2_context_for_canvas(canvas: &Value) -> Option<Value> {
     }
 }
 
-fn acquire_webgl2_context() -> Option<Value> {
-    let pre = global().get("__fero_webgl2_ctx");
-    if pre.type_of() == Type::Object {
-        return Some(pre);
-    }
-    let canvas = find_webgl_canvas()?;
-    get_webgl2_context_for_canvas(&canvas)
-}
-
-/// Returns `(internal_format, pixel_format, pixel_type, bytes_per_pixel)`.
-fn gl_tex_format(fmt: TextureFormat) -> (f64, f64, f64, u32) {
-    match fmt {
-        TextureFormat::R8Unorm => (GL_R8, GL_RED, GL_UNSIGNED_BYTE, 1),
-        TextureFormat::Rg8Unorm => (GL_RG8, GL_RG, GL_UNSIGNED_BYTE, 2),
+/// How WebGL2 stores a format: internal format, pixel format and type of the pixels.
+fn gl_tex_format(fmt: TextureFormat) -> GpuResult<(f64, f64, f64)> {
+    Ok(match fmt {
+        TextureFormat::R8Unorm => (GL_R8, GL_RED, GL_UNSIGNED_BYTE),
+        TextureFormat::Rg8Unorm => (GL_RG8, GL_RG, GL_UNSIGNED_BYTE),
+        // There is no BGRA: red and blue are swapped where bytes go in or out.
         TextureFormat::Rgba8Unorm | TextureFormat::Bgra8Unorm => {
-            (GL_RGBA8, GL_RGBA, GL_UNSIGNED_BYTE, 4)
+            (GL_RGBA8, GL_RGBA, GL_UNSIGNED_BYTE)
         }
         TextureFormat::Rgba8UnormSrgb | TextureFormat::Bgra8UnormSrgb => {
-            (GL_SRGB8_ALPHA8, GL_RGBA, GL_UNSIGNED_BYTE, 4)
+            (GL_SRGB8_ALPHA8, GL_RGBA, GL_UNSIGNED_BYTE)
         }
-        TextureFormat::R16Float => (GL_R16F, GL_RED, GL_HALF_FLOAT, 2),
-        TextureFormat::Rg16Float => (GL_RG16F, GL_RG, GL_HALF_FLOAT, 4),
-        TextureFormat::Rgba16Float => (GL_RGBA16F, GL_RGBA, GL_HALF_FLOAT, 8),
-        TextureFormat::R32Float => (GL_R32F, GL_RED, GL_FLOAT, 4),
-        TextureFormat::Rg32Float => (GL_RG32F, GL_RG, GL_FLOAT, 8),
-        TextureFormat::Rgba32Float => (GL_RGBA32F, GL_RGBA, GL_FLOAT, 16),
-        TextureFormat::Depth16Unorm => (
-            GL_DEPTH_COMPONENT16,
-            GL_DEPTH_COMPONENT,
-            GL_UNSIGNED_SHORT,
-            2,
-        ),
-        TextureFormat::Depth32Float => (GL_DEPTH_COMPONENT32F, GL_DEPTH_COMPONENT, GL_FLOAT, 4),
-        TextureFormat::Depth24PlusStencil8 | TextureFormat::Depth32FloatStencil8 => (
-            GL_DEPTH24_STENCIL8,
-            GL_DEPTH_STENCIL,
-            GL_UNSIGNED_INT_24_8,
-            4,
-        ),
-        _ => (GL_RGBA8, GL_RGBA, GL_UNSIGNED_BYTE, 4),
+        TextureFormat::R16Float => (GL_R16F, GL_RED, GL_HALF_FLOAT),
+        TextureFormat::Rg16Float => (GL_RG16F, GL_RG, GL_HALF_FLOAT),
+        TextureFormat::Rgba16Float => (GL_RGBA16F, GL_RGBA, GL_HALF_FLOAT),
+        TextureFormat::R32Uint => (GL_R32UI, GL_RED_INTEGER, GL_UNSIGNED_INT),
+        TextureFormat::R32Sint => (GL_R32I, GL_RED_INTEGER, GL_INT),
+        TextureFormat::R32Float => (GL_R32F, GL_RED, GL_FLOAT),
+        TextureFormat::Rg32Float => (GL_RG32F, GL_RG, GL_FLOAT),
+        TextureFormat::Rgba32Float => (GL_RGBA32F, GL_RGBA, GL_FLOAT),
+        TextureFormat::Depth16Unorm => {
+            (GL_DEPTH_COMPONENT16, GL_DEPTH_COMPONENT, GL_UNSIGNED_SHORT)
+        }
+        TextureFormat::Depth32Float => (GL_DEPTH_COMPONENT32F, GL_DEPTH_COMPONENT, GL_FLOAT),
+        TextureFormat::Depth24PlusStencil8 | TextureFormat::Depth32FloatStencil8 => {
+            (GL_DEPTH24_STENCIL8, GL_DEPTH_STENCIL, GL_UNSIGNED_INT_24_8)
+        }
+        other => return unsupported(&format!("{:?} textures", other)),
+    })
+}
+
+fn is_bgra(format: TextureFormat) -> bool {
+    matches!(format, TextureFormat::Bgra8Unorm | TextureFormat::Bgra8UnormSrgb)
+}
+
+fn swap_red_and_blue(bytes: &mut [u8]) {
+    for texel in bytes.chunks_exact_mut(4) {
+        texel.swap(0, 2);
     }
+}
+
+fn unsupported<T>(what: &str) -> GpuResult<T> {
+    Err(GpuError::Unsupported(format!("{} on WebGL2", what)))
 }
 
 fn gl_topology(t: PrimitiveTopology) -> f64 {
@@ -286,15 +256,34 @@ fn gl_filter(f: FilterMode) -> f64 {
     }
 }
 
-fn gl_min_filter(min: FilterMode, mip: FilterMode, is_compare: bool) -> f64 {
-    if is_compare {
-        return gl_filter(min);
-    }
+fn gl_min_filter(min: FilterMode, mip: FilterMode) -> f64 {
     match (min, mip) {
-        (FilterMode::Nearest, FilterMode::Nearest) => GL_NEAREST,
-        (FilterMode::Linear, FilterMode::Nearest) => GL_LINEAR,
+        (FilterMode::Nearest, FilterMode::Nearest) => GL_NEAREST_MIPMAP_NEAREST,
+        (FilterMode::Linear, FilterMode::Nearest) => GL_LINEAR_MIPMAP_NEAREST,
         (FilterMode::Nearest, FilterMode::Linear) => GL_NEAREST_MIPMAP_LINEAR,
         (FilterMode::Linear, FilterMode::Linear) => GL_LINEAR_MIPMAP_LINEAR,
+    }
+}
+
+fn gl_stencil_op(op: StencilOperation) -> f64 {
+    match op {
+        StencilOperation::Zero => 0x0000 as f64,
+        StencilOperation::Keep => 0x1E00 as f64,
+        StencilOperation::Replace => 0x1E01 as f64,
+        StencilOperation::IncrementClamp => 0x1E02 as f64,
+        StencilOperation::DecrementClamp => 0x1E03 as f64,
+        StencilOperation::Invert => 0x150A as f64,
+        StencilOperation::IncrementWrap => 0x8507 as f64,
+        StencilOperation::DecrementWrap => 0x8508 as f64,
+    }
+}
+
+fn gl_target(kind: GlslTextureKind) -> f64 {
+    match kind {
+        GlslTextureKind::D2 => GL_TEXTURE_2D,
+        GlslTextureKind::D2Array => GL_TEXTURE_2D_ARRAY,
+        GlslTextureKind::D3 => GL_TEXTURE_3D,
+        GlslTextureKind::Cube => GL_TEXTURE_CUBE_MAP,
     }
 }
 
@@ -329,9 +318,64 @@ fn gl_vertex_attr(fmt: VertexFormat) -> (i32, f64, bool, bool) {
 // HAL Handles
 // ---------------------------------------------------------------------------
 
+/// Calls a method of the context with numbers.
+fn nums(gl: &Value, name: &str, args: &[f64]) {
+    let args: Vec<Value> = args.iter().map(|x| Value::from(*x)).collect();
+    let _ = gl.call(name, &args);
+}
+
+fn set(gl: &Value, capability: f64, on: bool) {
+    nums(gl, if on { "enable" } else { "disable" }, &[capability]);
+}
+
+fn js_bytes(data: &[u8]) -> Value {
+    let arr = global()
+        .get("Uint8Array")
+        .new(&[Value::from(data.len() as f64)]);
+    let _ = copy_bytes_to_js(&arr, data);
+    arr
+}
+
+/// An object of the context, which is deleted with the last handle to it.
+struct GlObject {
+    gl: Value,
+    object: Value,
+    delete: &'static str,
+}
+
+impl GlObject {
+    fn new(gl: &Value, create: &str, delete: &'static str) -> Arc<GlObject> {
+        Arc::new(GlObject {
+            gl: gl.clone(),
+            object: gl.call(create, &[]),
+            delete,
+        })
+    }
+
+    fn value(&self) -> Value {
+        self.object.clone()
+    }
+}
+
+impl Drop for GlObject {
+    fn drop(&mut self) {
+        let _ = self.gl.call(self.delete, &[self.object.clone()]);
+    }
+}
+
+/// Where a program or a window says which canvas it has.
+const CANVASES: [&str; 2] = ["__fero_webgl_canvas", "__fero_webgpu_canvas"];
+
+/// The canvas of the first surface and the context that all adapters of an instance share.
+#[derive(Default)]
+struct Shared {
+    canvas: Option<Value>,
+    gl: Option<Value>,
+}
+
 #[derive(Clone)]
 pub(crate) struct HalInstance {
-    gl: Option<Value>,
+    shared: Arc<Mutex<Shared>>,
 }
 
 #[derive(Clone)]
@@ -343,39 +387,50 @@ pub(crate) struct HalAdapter {
 #[derive(Clone)]
 pub(crate) struct HalDevice {
     gl: Value,
-    fbo: Value,
+    /// The framebuffer of the passes. Between passes it has no attachments.
+    draw_fbo: Arc<GlObject>,
+    /// The framebuffer that copies read from.
+    read_fbo: Arc<GlObject>,
     has_aniso: bool,
+    /// Formats of attachments that were found to work together.
+    complete: Arc<Mutex<Vec<Vec<TextureFormat>>>>,
 }
 
 #[derive(Clone)]
 pub(crate) struct HalBuffer {
-    gl: Value,
-    buffer: Value,
+    object: Arc<GlObject>,
     size: u64,
+    /// The size in WebGL2, where the blocks of uniforms are a multiple of 16 bytes.
+    room: u64,
     target: f64,
 }
 
 #[derive(Clone)]
 pub(crate) struct HalTexture {
-    texture: Value,
+    object: Arc<GlObject>,
+    kind: GlslTextureKind,
     format: TextureFormat,
-    width: u32,
-    height: u32,
+    mips: u32,
+    size: Extent3d,
 }
 
 #[derive(Clone)]
 pub(crate) struct HalTextureView {
-    /// `None` for the default WebGL2 canvas swapchain; `Some(WebGLTexture)` for offscreen
-    /// textures.
-    texture: Option<Value>,
+    /// `None` for the canvas.
+    texture: Option<HalTexture>,
     format: TextureFormat,
+    dimension: TextureViewDimension,
+    base_mip: u32,
+    mips: u32,
+    base_layer: u32,
+    layers: u32,
     width: u32,
     height: u32,
 }
 
 #[derive(Clone)]
 pub(crate) struct HalSampler {
-    sampler: Value,
+    object: Arc<GlObject>,
 }
 
 #[derive(Clone)]
@@ -402,31 +457,38 @@ struct GlVertexAttr {
     format: VertexFormat,
 }
 
-#[derive(Clone)]
-pub(crate) struct HalRenderPipeline {
-    program: Value,
-    y_flip_loc: Value,
-    fb_height_loc: Value,
+struct GlPipeline {
+    program: Arc<GlObject>,
+    y_flip: Value,
+    fb_height: Value,
+    base_vertex: Value,
+    first_instance: Value,
     uniform_blocks: Vec<GlslUniformBlock>,
     samplers: Vec<GlslSamplerBinding>,
     attrs: Vec<GlVertexAttr>,
     topology: f64,
-    front_face: f64,
+    front_face: FrontFace,
     cull_mode: Option<Face>,
     blend: Option<BlendState>,
     write_mask: ColorWrites,
-    depth_enable: bool,
-    depth_write: bool,
-    depth_compare: f64,
+    depth: Option<(bool, CompareFunction)>,
+    stencil: Option<StencilState>,
+    alpha_to_coverage: bool,
+}
+
+#[derive(Clone)]
+pub(crate) struct HalRenderPipeline {
+    inner: Arc<GlPipeline>,
 }
 
 #[derive(Clone)]
 pub(crate) struct HalComputePipeline;
 
 pub(crate) struct HalSurface {
-    gl: Value,
-    width: u32,
-    height: u32,
+    /// `None` when the page gave only a context.
+    canvas: Option<Value>,
+    /// The context, from `configure` on.
+    gl: Option<Value>,
 }
 
 pub(crate) struct HalSurfaceTexture {
@@ -441,16 +503,32 @@ pub(crate) struct HalSurfaceTexture {
 impl HalInstance {
     pub(crate) fn new(_backends: Backends) -> HalInstance {
         HalInstance {
-            gl: acquire_webgl2_context(),
+            shared: Arc::new(Mutex::new(Shared::default())),
         }
     }
 
+    /// The context. It is made only here, when an adapter is wanted: a canvas that has a WebGL2
+    /// context can never get one for WebGPU.
+    fn context(&self) -> Option<Value> {
+        let mut shared = self.shared.lock().ok()?;
+        if shared.gl.is_none() {
+            let given = global().get("__fero_webgl2_ctx");
+            shared.gl = if given.type_of() == Type::Object {
+                Some(given)
+            } else {
+                let canvas = shared.canvas.clone().or_else(|| find_canvas(0, CANVASES))?;
+                get_webgl2_context_for_canvas(&canvas)
+            };
+        }
+        shared.gl.clone()
+    }
+
     pub(crate) fn enumerate_adapters(&self) -> Vec<HalAdapter> {
-        let Some(ref gl) = self.gl else {
+        let Some(gl) = self.context() else {
             return Vec::new();
         };
         vec![HalAdapter {
-            gl: gl.clone(),
+            gl,
             info: AdapterInfo {
                 name: "Browser WebGL2".to_string(),
                 vendor: 0,
@@ -472,29 +550,21 @@ impl HalInstance {
     }
 
     pub(crate) fn create_surface(&self, target: SurfaceTarget) -> GpuResult<HalSurface> {
-        match target {
-            SurfaceTarget::WebCanvas(id) => {
-                let gl = find_webgl_canvas_by_id(id)
-                    .and_then(|canvas| get_webgl2_context_for_canvas(&canvas))
-                    .or_else(|| self.gl.clone())
-                    .or_else(acquire_webgl2_context)
-                    .ok_or_else(|| {
-                        GpuError::SurfaceError(
-                            "canvas.getContext('webgl2') returned null".to_string(),
-                        )
-                    })?;
-                let w = (gl.get("drawingBufferWidth").float() as u32).max(1);
-                let h = (gl.get("drawingBufferHeight").float() as u32).max(1);
-                Ok(HalSurface {
-                    gl,
-                    width: w,
-                    height: h,
-                })
-            }
-            _ => Err(GpuError::Unsupported(
-                "WebGL2 backend requires SurfaceTarget::WebCanvas".to_string(),
-            )),
+        let SurfaceTarget::WebCanvas(id) = target else {
+            return unsupported("a surface that is not SurfaceTarget::WebCanvas");
+        };
+        let canvas = find_canvas(id, CANVASES);
+        if canvas.is_none() && global().get("__fero_webgl2_ctx").type_of() != Type::Object {
+            return Err(GpuError::SurfaceError(
+                "no <canvas> element found in document".to_string(),
+            ));
         }
+        if let Ok(mut shared) = self.shared.lock() {
+            if shared.canvas.is_none() {
+                shared.canvas = canvas.clone();
+            }
+        }
+        Ok(HalSurface { canvas, gl: None })
     }
 }
 
@@ -504,7 +574,17 @@ impl HalAdapter {
     }
 
     pub(crate) fn limits(&self) -> Limits {
-        Limits::default()
+        let mut limits = Limits::default();
+        for (name, limit) in [
+            (GL_MAX_TEXTURE_SIZE, &mut limits.max_texture_dimension_2d),
+            (GL_MAX_3D_TEXTURE_SIZE, &mut limits.max_texture_dimension_3d),
+        ] {
+            let n = self.gl.call("getParameter", &[Value::from(name)]).float();
+            if n >= 1.0 {
+                *limit = n as u32;
+            }
+        }
+        limits
     }
 
     pub(crate) fn features(&self) -> Features {
@@ -514,26 +594,23 @@ impl HalAdapter {
     pub(crate) fn request_device(&self, _desc: &DeviceDescriptor) -> GpuResult<HalDevice> {
         // Enable HDR float render targets (`Rgba16Float`/`Rgba32Float`), linear float filtering,
         // and anisotropic texture filtering when available in the browser WebGL2 context.
-        let _ = self
-            .gl
-            .call("getExtension", &[Value::from("EXT_color_buffer_float")]);
-        let _ = self.gl.call(
-            "getExtension",
-            &[Value::from("EXT_color_buffer_half_float")],
-        );
-        let _ = self
-            .gl
-            .call("getExtension", &[Value::from("OES_texture_float_linear")]);
-        let aniso_ext = self.gl.call(
-            "getExtension",
-            &[Value::from("EXT_texture_filter_anisotropic")],
-        );
-        let has_aniso = aniso_ext.type_of() == Type::Object;
-        let fbo = self.gl.call("createFramebuffer", &[]);
+        let extension = |name: &str| {
+            let e = self.gl.call("getExtension", &[Value::from(name)]);
+            e.type_of() == Type::Object
+        };
+        let _ = extension("EXT_color_buffer_float");
+        let _ = extension("EXT_color_buffer_half_float");
+        let _ = extension("OES_texture_float_linear");
+        let has_aniso = extension("EXT_texture_filter_anisotropic");
+        nums(&self.gl, "pixelStorei", &[GL_UNPACK_ALIGNMENT, 1.0]);
+        nums(&self.gl, "pixelStorei", &[GL_PACK_ALIGNMENT, 1.0]);
+        let fbo = || GlObject::new(&self.gl, "createFramebuffer", "deleteFramebuffer");
         Ok(HalDevice {
             gl: self.gl.clone(),
-            fbo,
+            draw_fbo: fbo(),
+            read_fbo: fbo(),
             has_aniso,
+            complete: Arc::new(Mutex::new(Vec::new())),
         })
     }
 }
@@ -544,32 +621,28 @@ impl HalAdapter {
 
 impl HalDevice {
     pub(crate) fn create_buffer(&self, desc: &BufferDescriptor) -> GpuResult<HalBuffer> {
-        let target = if desc.usage.contains(BufferUsages::UNIFORM) {
+        let is_index = desc.usage.contains(BufferUsages::INDEX);
+        let is_uniform = desc.usage.contains(BufferUsages::UNIFORM);
+        if is_index && (is_uniform || desc.usage.contains(BufferUsages::VERTEX)) {
+            return unsupported("a buffer for indices that also holds something else");
+        }
+        let target = if is_uniform {
             GL_UNIFORM_BUFFER
-        } else if desc.usage.contains(BufferUsages::INDEX) {
+        } else if is_index {
             GL_ELEMENT_ARRAY_BUFFER
         } else {
             GL_ARRAY_BUFFER
         };
-        let buffer = self.gl.call("createBuffer", &[]);
-        let _ = self
-            .gl
-            .call("bindBuffer", &[Value::from(target), buffer.clone()]);
-        let _ = self.gl.call(
-            "bufferData",
-            &[
-                Value::from(target),
-                Value::from(desc.size.max(16) as f64),
-                Value::from(GL_DYNAMIC_DRAW),
-            ],
-        );
-        let _ = self
-            .gl
-            .call("bindBuffer", &[Value::from(target), Value::null()]);
+        let object = GlObject::new(&self.gl, "createBuffer", "deleteBuffer");
+        let room = desc.size.max(1).next_multiple_of(16);
+        let gl = &self.gl;
+        let _ = gl.call("bindBuffer", &[Value::from(target), object.value()]);
+        nums(gl, "bufferData", &[target, room as f64, GL_DYNAMIC_DRAW]);
+        let _ = gl.call("bindBuffer", &[Value::from(target), Value::null()]);
         Ok(HalBuffer {
-            gl: self.gl.clone(),
-            buffer,
+            object,
             size: desc.size,
+            room,
             target,
         })
     }
@@ -585,196 +658,105 @@ impl HalDevice {
     }
 
     pub(crate) fn create_texture(&self, desc: &TextureDescriptor) -> GpuResult<HalTexture> {
-        let (internal_fmt, fmt, ty, _) = gl_tex_format(desc.format);
-        let tex = self.gl.call("createTexture", &[]);
-        let _ = self
-            .gl
-            .call("bindTexture", &[Value::from(GL_TEXTURE_2D), tex.clone()]);
-        let w = desc.size.width.max(1);
-        let h = desc.size.height.max(1);
-        let levels = desc.mip_level_count.max(1);
-        for level in 0..levels {
-            let mw = (w >> level).max(1);
-            let mh = (h >> level).max(1);
-            let _ = self.gl.call(
-                "texImage2D",
-                &[
-                    Value::from(GL_TEXTURE_2D),
-                    Value::from(level as f64),
-                    Value::from(internal_fmt),
-                    Value::from(mw as f64),
-                    Value::from(mh as f64),
-                    Value::from(0.0),
-                    Value::from(fmt),
-                    Value::from(ty),
-                    Value::null(),
-                ],
+        let (internal, _, _) = gl_tex_format(desc.format)?;
+        if desc.sample_count > 1 {
+            return unsupported("multisampled textures");
+        }
+        let layers = desc.size.depth_or_array_layers;
+        // A texture is for one kind of view here, so six squares are taken as a cube.
+        let kind = match desc.dimension {
+            TextureDimension::D1 => return unsupported("1D textures"),
+            TextureDimension::D3 => GlslTextureKind::D3,
+            TextureDimension::D2 if layers == 1 => GlslTextureKind::D2,
+            TextureDimension::D2 if layers == 6 && desc.size.width == desc.size.height => {
+                GlslTextureKind::Cube
+            }
+            TextureDimension::D2 => GlslTextureKind::D2Array,
+        };
+        let gl = &self.gl;
+        let object = GlObject::new(gl, "createTexture", "deleteTexture");
+        let target = gl_target(kind);
+        let _ = gl.call("bindTexture", &[Value::from(target), object.value()]);
+        let mips = desc.mip_level_count.max(1);
+        let size = (desc.size.width as f64, desc.size.height as f64);
+        let levels = mips as f64;
+        if matches!(kind, GlslTextureKind::D2 | GlslTextureKind::Cube) {
+            nums(
+                gl,
+                "texStorage2D",
+                &[target, levels, internal, size.0, size.1],
+            );
+        } else {
+            let depth = layers as f64;
+            nums(
+                gl,
+                "texStorage3D",
+                &[target, levels, internal, size.0, size.1, depth],
             );
         }
-        let _ = self.gl.call(
-            "texParameteri",
-            &[
-                Value::from(GL_TEXTURE_2D),
-                Value::from(GL_TEXTURE_BASE_LEVEL),
-                Value::from(0.0),
-            ],
-        );
-        let _ = self.gl.call(
-            "texParameteri",
-            &[
-                Value::from(GL_TEXTURE_2D),
-                Value::from(GL_TEXTURE_MAX_LEVEL),
-                Value::from((levels - 1) as f64),
-            ],
-        );
-        let (default_min, default_mag) = if desc.format.is_depth_stencil() {
-            (GL_NEAREST, GL_NEAREST)
-        } else if levels > 1 {
-            (GL_LINEAR_MIPMAP_LINEAR, GL_LINEAR)
-        } else {
-            (GL_LINEAR, GL_LINEAR)
-        };
-        let _ = self.gl.call(
-            "texParameteri",
-            &[
-                Value::from(GL_TEXTURE_2D),
-                Value::from(GL_TEXTURE_MIN_FILTER),
-                Value::from(default_min),
-            ],
-        );
-        let _ = self.gl.call(
-            "texParameteri",
-            &[
-                Value::from(GL_TEXTURE_2D),
-                Value::from(GL_TEXTURE_MAG_FILTER),
-                Value::from(default_mag),
-            ],
-        );
-        let _ = self.gl.call(
-            "texParameteri",
-            &[
-                Value::from(GL_TEXTURE_2D),
-                Value::from(GL_TEXTURE_WRAP_S),
-                Value::from(GL_CLAMP_TO_EDGE),
-            ],
-        );
-        let _ = self.gl.call(
-            "texParameteri",
-            &[
-                Value::from(GL_TEXTURE_2D),
-                Value::from(GL_TEXTURE_WRAP_T),
-                Value::from(GL_CLAMP_TO_EDGE),
-            ],
-        );
-        let _ = self
-            .gl
-            .call("bindTexture", &[Value::from(GL_TEXTURE_2D), Value::null()]);
+        // For reads without a sampler, which cannot filter every format.
+        for filter in [GL_TEXTURE_MIN_FILTER, GL_TEXTURE_MAG_FILTER] {
+            nums(gl, "texParameteri", &[target, filter, GL_NEAREST]);
+        }
+        let _ = gl.call("bindTexture", &[Value::from(target), Value::null()]);
         Ok(HalTexture {
-            texture: tex,
+            object,
+            kind,
             format: desc.format,
-            width: w,
-            height: h,
+            mips,
+            size: desc.size,
         })
     }
 
     pub(crate) fn create_sampler(&self, desc: &SamplerDescriptor) -> GpuResult<HalSampler> {
-        let smp = self.gl.call("createSampler", &[]);
-        let is_cmp = desc.compare.is_some();
-        let _ = self.gl.call(
-            "samplerParameteri",
-            &[
-                smp.clone(),
-                Value::from(GL_TEXTURE_MIN_FILTER),
-                Value::from(gl_min_filter(desc.min_filter, desc.mipmap_filter, is_cmp)),
-            ],
+        let object = GlObject::new(&self.gl, "createSampler", "deleteSampler");
+        let param = |method: &str, name: f64, value: f64| {
+            let args = [object.value(), Value::from(name), Value::from(value)];
+            let _ = self.gl.call(method, &args);
+        };
+        let int = |name: f64, value: f64| param("samplerParameteri", name, value);
+        int(
+            GL_TEXTURE_MIN_FILTER,
+            gl_min_filter(desc.min_filter, desc.mipmap_filter),
         );
-        let _ = self.gl.call(
-            "samplerParameteri",
-            &[
-                smp.clone(),
-                Value::from(GL_TEXTURE_MAG_FILTER),
-                Value::from(gl_filter(desc.mag_filter)),
-            ],
-        );
-        let _ = self.gl.call(
-            "samplerParameteri",
-            &[
-                smp.clone(),
-                Value::from(GL_TEXTURE_WRAP_S),
-                Value::from(gl_address(desc.address_mode_u)),
-            ],
-        );
-        let _ = self.gl.call(
-            "samplerParameteri",
-            &[
-                smp.clone(),
-                Value::from(GL_TEXTURE_WRAP_T),
-                Value::from(gl_address(desc.address_mode_v)),
-            ],
-        );
-        let _ = self.gl.call(
-            "samplerParameteri",
-            &[
-                smp.clone(),
-                Value::from(GL_TEXTURE_WRAP_R),
-                Value::from(gl_address(desc.address_mode_w)),
-            ],
-        );
-        if let Some(cmp) = desc.compare {
-            let _ = self.gl.call(
-                "samplerParameteri",
-                &[
-                    smp.clone(),
-                    Value::from(GL_TEXTURE_COMPARE_MODE),
-                    Value::from(GL_COMPARE_REF_TO_TEXTURE),
-                ],
-            );
-            let _ = self.gl.call(
-                "samplerParameteri",
-                &[
-                    smp.clone(),
-                    Value::from(GL_TEXTURE_COMPARE_FUNC),
-                    Value::from(gl_compare(cmp)),
-                ],
-            );
-        } else {
-            let _ = self.gl.call(
-                "samplerParameteri",
-                &[
-                    smp.clone(),
-                    Value::from(GL_TEXTURE_COMPARE_MODE),
-                    Value::from(GL_NONE),
-                ],
-            );
+        int(GL_TEXTURE_MAG_FILTER, gl_filter(desc.mag_filter));
+        int(GL_TEXTURE_WRAP_S, gl_address(desc.address_mode_u));
+        int(GL_TEXTURE_WRAP_T, gl_address(desc.address_mode_v));
+        int(GL_TEXTURE_WRAP_R, gl_address(desc.address_mode_w));
+        match desc.compare {
+            Some(cmp) => {
+                int(GL_TEXTURE_COMPARE_MODE, GL_COMPARE_REF_TO_TEXTURE);
+                int(GL_TEXTURE_COMPARE_FUNC, gl_compare(cmp));
+            }
+            None => int(GL_TEXTURE_COMPARE_MODE, GL_NONE),
         }
+        param(
+            "samplerParameterf",
+            GL_TEXTURE_MIN_LOD,
+            desc.lod_min_clamp as f64,
+        );
+        param(
+            "samplerParameterf",
+            GL_TEXTURE_MAX_LOD,
+            desc.lod_max_clamp as f64,
+        );
         if self.has_aniso && desc.anisotropy_clamp > 1 {
-            let max_a = (desc.anisotropy_clamp.min(16)) as f64;
-            let _ = self.gl.call(
-                "samplerParameterf",
-                &[
-                    smp.clone(),
-                    Value::from(GL_TEXTURE_MAX_ANISOTROPY_EXT),
-                    Value::from(max_a),
-                ],
-            );
+            let most = desc.anisotropy_clamp.min(16) as f64;
+            param("samplerParameterf", GL_TEXTURE_MAX_ANISOTROPY_EXT, most);
         }
-        Ok(HalSampler { sampler: smp })
+        Ok(HalSampler { object })
     }
 
     pub(crate) fn create_query_set(&self, _desc: &QuerySetDescriptor) -> GpuResult<HalQuerySet> {
-        Ok(HalQuerySet)
+        unsupported("query sets")
     }
 
     pub(crate) fn create_blas(&self, _desc: &BlasDescriptor) -> GpuResult<HalBlas> {
-        Err(GpuError::Unsupported(
-            "WebGL2 does not support hardware ray tracing".to_string(),
-        ))
+        unsupported("hardware ray tracing")
     }
 
     pub(crate) fn create_tlas(&self, _desc: &TlasDescriptor) -> GpuResult<HalTlas> {
-        Err(GpuError::Unsupported(
-            "WebGL2 does not support hardware ray tracing".to_string(),
-        ))
+        unsupported("hardware ray tracing")
     }
 
     pub(crate) fn create_shader_module(
@@ -786,9 +768,7 @@ impl HalDevice {
             ShaderSource::Wgsl(code) => Ok(HalShaderModule {
                 wgsl: (*code).to_string(),
             }),
-            _ => Err(GpuError::Unsupported(
-                "WebGL2 backend requires ShaderSource::Wgsl".to_string(),
-            )),
+            _ => unsupported("a shader that is not ShaderSource::Wgsl"),
         }
     }
 
@@ -809,195 +789,161 @@ impl HalDevice {
             let log = self.gl.call("getShaderInfoLog", &[sh.clone()]).string();
             let _ = self.gl.call("deleteShader", &[sh]);
             return Err(GpuError::ShaderCompilation(
-                format!(
-                "WebGL2 GLSL compile failed: {}\n---\n{}",
-                log, src
-            ),
+                format!("WebGL2 GLSL compile failed: {}\n---\n{}", log, src),
             ));
         }
         Ok(sh)
+    }
+
+    fn link(&self, vertex: &str, fragment: &str) -> GpuResult<Arc<GlObject>> {
+        let vs = self.compile_gl_shader(GL_VERTEX_SHADER, vertex)?;
+        let fs = self.compile_gl_shader(GL_FRAGMENT_SHADER, fragment)?;
+        let program = GlObject::new(&self.gl, "createProgram", "deleteProgram");
+        for shader in [&vs, &fs] {
+            let _ = self
+                .gl
+                .call("attachShader", &[program.value(), shader.clone()]);
+        }
+        let _ = self.gl.call("linkProgram", &[program.value()]);
+        let linked = self
+            .gl
+            .call(
+                "getProgramParameter",
+                &[program.value(), Value::from(GL_LINK_STATUS)],
+            )
+            .truthy();
+        for shader in [vs, fs] {
+            let _ = self.gl.call("deleteShader", &[shader]);
+        }
+        if !linked {
+            let log = self
+                .gl
+                .call("getProgramInfoLog", &[program.value()])
+                .string();
+            return Err(GpuError::ShaderCompilation(
+                format!("WebGL2 program link failed: {}", log),
+            ));
+        }
+        Ok(program)
     }
 
     pub(crate) fn create_render_pipeline(
         &self,
         desc: &RenderPipelineDescriptor,
     ) -> GpuResult<HalRenderPipeline> {
+        if desc.multisample.count > 1 {
+            return unsupported("multisampled pipelines");
+        }
+        if desc.multisample.mask & 1 == 0 {
+            return unsupported("a sample mask");
+        }
         let vs_mod = desc.vertex.module.inner.as_webgl()?;
-        let vs_glsl = compile_wgsl_to_glsl_stage(&vs_mod.wgsl, desc.vertex.entry_point, false)?;
-        let (fs_source, fs_uniform_blocks, fs_samplers, blend, write_mask) =
-            if let Some(ref frag) = desc.fragment {
-                let fs_mod = frag.module.inner.as_webgl()?;
-                let fs_glsl = compile_wgsl_to_glsl_stage(&fs_mod.wgsl, frag.entry_point, true)?;
-                let (b, wm) = frag
-                    .targets
-                    .first()
-                    .map_or((None, ColorWrites::NONE), |t| (t.blend, t.write_mask));
-                (
-                    fs_glsl.source,
-                    fs_glsl.uniform_blocks,
-                    fs_glsl.samplers,
-                    b,
-                    wm,
-                )
-            } else {
-                // Depth-only pipeline (e.g. directional shadow map pass): WebGL2 requires a
-                // linked fragment shader even when writing only to the depth attachment.
-                (
-                    "#version 300 es\nprecision highp float;\nvoid main() {}\n".to_string(),
-                    Vec::new(),
-                    Vec::new(),
-                    None,
-                    ColorWrites::NONE,
-                )
-            };
-
-        let vs_obj = self.compile_gl_shader(GL_VERTEX_SHADER, &vs_glsl.source)?;
-        let fs_obj = self.compile_gl_shader(GL_FRAGMENT_SHADER, &fs_source)?;
-
-        let prog = self.gl.call("createProgram", &[]);
-        let _ = self
-            .gl
-            .call("attachShader", &[prog.clone(), vs_obj.clone()]);
-        let _ = self
-            .gl
-            .call("attachShader", &[prog.clone(), fs_obj.clone()]);
-        let _ = self.gl.call("linkProgram", &[prog.clone()]);
-        let linked = self
-            .gl
-            .call(
-                "getProgramParameter",
-                &[prog.clone(), Value::from(GL_LINK_STATUS)],
-            )
-            .truthy();
-        let _ = self.gl.call("deleteShader", &[vs_obj]);
-        let _ = self.gl.call("deleteShader", &[fs_obj]);
-        if !linked {
-            let log = self.gl.call("getProgramInfoLog", &[prog.clone()]).string();
-            let _ = self.gl.call("deleteProgram", &[prog]);
-            return Err(GpuError::ShaderCompilation(
-                format!(
-                "WebGL2 program link failed: {}",
-                log
-            ),
-            ));
+        let vs = compile_wgsl_to_glsl_stage(&vs_mod.wgsl, desc.vertex.entry_point, false)?;
+        // WebGL2 needs a fragment shader even when only the depth is written.
+        let mut fs_source = "#version 300 es\nprecision highp float;\nvoid main() {}\n".to_string();
+        let mut blocks = vs.uniform_blocks;
+        let mut pairs = vs.samplers;
+        let mut blend = None;
+        let mut write_mask = ColorWrites::NONE;
+        if let Some(frag) = &desc.fragment {
+            let fs_mod = frag.module.inner.as_webgl()?;
+            let fs = compile_wgsl_to_glsl_stage(&fs_mod.wgsl, frag.entry_point, true)?;
+            fs_source = fs.source;
+            blocks.extend(fs.uniform_blocks);
+            pairs.extend(fs.samplers);
+            if let Some(first) = frag.targets.first() {
+                blend = first.blend;
+                write_mask = first.write_mask;
+                let differs = |t: &crate::types::ColorTargetState| {
+                    t.blend != first.blend || t.write_mask != first.write_mask
+                };
+                if frag.targets.iter().any(differs) {
+                    return unsupported("color targets with different blending or write masks");
+                }
+            }
         }
+        let program = self.link(&vs.source, &fs_source)?;
+        let gl = &self.gl;
+        let place =
+            |name: &str| gl.call("getUniformLocation", &[program.value(), Value::from(name)]);
 
-        // Deduplicate & bind uniform blocks across VS and FS
+        // A block that both stages use is one for the program.
         let mut uniform_blocks: Vec<GlslUniformBlock> = Vec::new();
-        let mut seen_ub: HashMap<(u32, u32), u32> = HashMap::new();
-        let mut next_slot = 0u32;
-        for ub in vs_glsl
-            .uniform_blocks
-            .iter()
-            .chain(fs_uniform_blocks.iter())
-        {
-            if seen_ub.contains_key(&(ub.group, ub.binding)) {
+        for block in blocks {
+            let same = |b: &GlslUniformBlock| b.block_name == block.block_name;
+            if uniform_blocks.iter().any(same) {
                 continue;
             }
-            let idx = self
-                .gl
-                .call(
-                    "getUniformBlockIndex",
-                    &[prog.clone(), Value::from(ub.block_name.as_str())],
-                )
+            let name = Value::from(block.block_name.as_str());
+            let index = gl
+                .call("getUniformBlockIndex", &[program.value(), name])
                 .float();
-            if idx != GL_INVALID_INDEX && idx >= 0.0 {
-                let slot = next_slot;
-                next_slot += 1;
-                let _ = self.gl.call(
-                    "uniformBlockBinding",
-                    &[prog.clone(), Value::from(idx), Value::from(slot as f64)],
-                );
-                seen_ub.insert((ub.group, ub.binding), slot);
-                uniform_blocks.push(GlslUniformBlock {
-                    block_name: ub.block_name.clone(),
-                    group: ub.group,
-                    binding: ub.binding,
-                    slot,
-                });
-            }
-        }
-
-        // Bind sampler uniform locations to sequential WebGL2 texture units
-        let _ = self.gl.call("useProgram", &[prog.clone()]);
-        let mut samplers: Vec<GlslSamplerBinding> = Vec::new();
-        let mut next_unit = 0u32;
-        for sb in fs_samplers.iter().chain(vs_glsl.samplers.iter()) {
-            if samplers.iter().any(|x| x.uniform_name == sb.uniform_name) {
+            if index == GL_INVALID_INDEX || index < 0.0 {
                 continue;
             }
-            let loc = self.gl.call(
-                "getUniformLocation",
-                &[prog.clone(), Value::from(sb.uniform_name.as_str())],
+            let slot = uniform_blocks.len() as u32;
+            let _ = gl.call(
+                "uniformBlockBinding",
+                &[program.value(), Value::from(index), Value::from(slot)],
             );
-            if loc.type_of() == Type::Object {
-                let unit = next_unit;
-                next_unit += 1;
-                let _ = self.gl.call("uniform1i", &[loc, Value::from(unit as f64)]);
-                samplers.push(GlslSamplerBinding {
-                    uniform_name: sb.uniform_name.clone(),
-                    tex_group: sb.tex_group,
-                    tex_binding: sb.tex_binding,
-                    smp_group: sb.smp_group,
-                    smp_binding: sb.smp_binding,
-                    unit,
-                    kind: sb.kind,
-                });
-            }
+            uniform_blocks.push(GlslUniformBlock { slot, ..block });
         }
 
-        let y_flip_loc = self.gl.call(
-            "getUniformLocation",
-            &[prog.clone(), Value::from("_fero_y_flip")],
-        );
-        let fb_height_loc = self.gl.call(
-            "getUniformLocation",
-            &[prog.clone(), Value::from("_fero_fb_height")],
-        );
+        // Every pair of a texture and a sampler has a unit.
+        let _ = gl.call("useProgram", &[program.value()]);
+        let mut samplers: Vec<GlslSamplerBinding> = Vec::new();
+        for pair in pairs {
+            let at = place(&pair.uniform_name);
+            if at.type_of() != Type::Object {
+                continue;
+            }
+            let unit = samplers.len() as u32;
+            let _ = gl.call("uniform1i", &[at, Value::from(unit)]);
+            samplers.push(GlslSamplerBinding { unit, ..pair });
+        }
 
-        // Flatten vertex attribute descriptors
         let mut attrs: Vec<GlVertexAttr> = Vec::new();
         for (slot, vb) in desc.vertex.buffers.iter().enumerate() {
-            let step_inst = vb.step_mode == VertexStepMode::Instance;
             for a in vb.attributes.iter() {
+                if a.shader_location >= MAX_ATTRIBUTES {
+                    return unsupported(&format!("a vertex attribute at {}", a.shader_location));
+                }
                 attrs.push(GlVertexAttr {
                     slot: slot as u32,
                     location: a.shader_location,
                     offset: a.offset,
                     stride: vb.array_stride,
-                    step_instance: step_inst,
+                    step_instance: vb.step_mode == VertexStepMode::Instance,
                     format: a.format,
                 });
             }
         }
 
-        let (depth_enable, depth_write, depth_compare) = match desc.depth_stencil {
-            Some(ds) => (
-                ds.depth_write_enabled || ds.depth_compare != CompareFunction::Always,
-                ds.depth_write_enabled,
-                gl_compare(ds.depth_compare),
-            ),
-            None => (false, false, gl_compare(CompareFunction::Always)),
-        };
-
+        let depth = desc
+            .depth_stencil
+            .map(|ds| (ds.depth_write_enabled, ds.depth_compare));
         Ok(HalRenderPipeline {
-            program: prog,
-            y_flip_loc,
-            fb_height_loc,
-            uniform_blocks,
-            samplers,
-            attrs,
-            topology: gl_topology(desc.primitive.topology),
-            front_face: match desc.primitive.front_face {
-                FrontFace::Ccw => GL_CCW,
-                FrontFace::Cw => GL_CW,
-            },
-            cull_mode: desc.primitive.cull_mode,
-            blend,
-            write_mask,
-            depth_enable,
-            depth_write,
-            depth_compare,
+            inner: Arc::new(GlPipeline {
+                y_flip: place("_fero_y_flip"),
+                fb_height: place("_fero_fb_height"),
+                base_vertex: place("_fero_base_vertex"),
+                first_instance: place("_fero_first_instance"),
+                program: program.clone(),
+                uniform_blocks,
+                samplers,
+                attrs,
+                topology: gl_topology(desc.primitive.topology),
+                front_face: desc.primitive.front_face,
+                cull_mode: desc.primitive.cull_mode,
+                blend,
+                write_mask,
+                depth: depth.filter(|d| d.0 || d.1 != CompareFunction::Always),
+                stencil: desc
+                    .depth_stencil
+                    .map(|ds| ds.stencil)
+                    .filter(|s| s.is_enabled()),
+                alpha_to_coverage: desc.multisample.alpha_to_coverage_enabled,
+            }),
         })
     }
 
@@ -1005,10 +951,12 @@ impl HalDevice {
         &self,
         _desc: &ComputePipelineDescriptor,
     ) -> GpuResult<HalComputePipeline> {
-        Err(GpuError::Unsupported(
-            "WebGL2 does not support compute shaders".to_string(),
-        ))
+        unsupported("compute shaders")
     }
+
+    // -----------------------------------------------------------------------
+    // Uploads and copies
+    // -----------------------------------------------------------------------
 
     pub(crate) fn write_buffer(
         &self,
@@ -1016,25 +964,8 @@ impl HalDevice {
         offset: u64,
         data: &[u8],
     ) -> GpuResult<()> {
-        if data.is_empty() {
-            return Ok(());
-        }
         check::range("write_buffer", offset, data.len() as u64, buffer.size)?;
-        let arr = global()
-            .get("Uint8Array")
-            .new(&[Value::from(data.len() as f64)]);
-        let _ = copy_bytes_to_js(&arr, data);
-        let _ = self.gl.call(
-            "bindBuffer",
-            &[Value::from(buffer.target), buffer.buffer.clone()],
-        );
-        let _ = self.gl.call(
-            "bufferSubData",
-            &[Value::from(buffer.target), Value::from(offset as f64), arr],
-        );
-        let _ = self
-            .gl
-            .call("bindBuffer", &[Value::from(buffer.target), Value::null()]);
+        buffer.write(offset, data);
         Ok(())
     }
 
@@ -1047,798 +978,1067 @@ impl HalDevice {
         layout: TexelCopyBufferLayout,
         size: Extent3d,
     ) -> GpuResult<()> {
-        let (_, fmt, ty, bpp) = gl_tex_format(dst.format);
-        let slice = if (layout.offset as usize) < data.len() {
-            &data[(layout.offset as usize)..]
-        } else {
-            &[]
-        };
-        let arr = global()
-            .get("Uint8Array")
-            .new(&[Value::from(slice.len() as f64)]);
-        let _ = copy_bytes_to_js(&arr, slice);
-        let upload_arr = if (ty == GL_HALF_FLOAT || ty == GL_UNSIGNED_SHORT) && slice.len() % 2 == 0
-        {
-            global().get("Uint16Array").new(&[arr.get("buffer")])
-        } else if ty == GL_FLOAT && slice.len() % 4 == 0 {
-            global().get("Float32Array").new(&[arr.get("buffer")])
-        } else {
-            arr
-        };
+        if dst.format.has_stencil() {
+            return unsupported("copies into a depth-stencil texture");
+        }
+        let (w, h) = (size.width as usize, size.height as usize);
+        let row = w * dst.format.block_copy_size() as usize;
+        if row == 0 || h == 0 {
+            return Ok(());
+        }
+        let stride = layout.bytes_per_row.map_or(row, |b| b as usize);
+        let rows = layout.rows_per_image.map_or(h, |r| r as usize);
+        for z in 0..size.depth_or_array_layers {
+            let start = layout.offset as usize + z as usize * stride * rows;
+            let layer = &data[start..start + stride * (h - 1) + row];
+            let at = Origin3d {
+                z: origin.z + z,
+                ..origin
+            };
+            if stride == row && !is_bgra(dst.format) {
+                self.write_layer(dst, mip_level, at, (size.width, size.height), layer)?;
+                continue;
+            }
+            let mut texels = Vec::with_capacity(row * h);
+            for y in 0..h {
+                texels.extend_from_slice(&layer[y * stride..y * stride + row]);
+            }
+            if is_bgra(dst.format) {
+                swap_red_and_blue(&mut texels);
+            }
+            self.write_layer(dst, mip_level, at, (size.width, size.height), &texels)?;
+        }
+        Ok(())
+    }
 
-        let row_pixels = layout.bytes_per_row.map_or(0, |bpr| bpr / bpp.max(1));
-
-        let _ = self.gl.call(
-            "bindTexture",
-            &[Value::from(GL_TEXTURE_2D), dst.texture.clone()],
-        );
-        let _ = self.gl.call(
-            "pixelStorei",
-            &[Value::from(GL_UNPACK_ALIGNMENT), Value::from(1.0)],
-        );
-        let _ = self.gl.call(
-            "pixelStorei",
-            &[
-                Value::from(GL_UNPACK_ROW_LENGTH),
-                Value::from(row_pixels as f64),
-            ],
-        );
-        let _ = self.gl.call(
-            "texSubImage2D",
-            &[
-                Value::from(GL_TEXTURE_2D),
-                Value::from(mip_level as f64),
-                Value::from(origin.x as f64),
-                Value::from(origin.y as f64),
-                Value::from(size.width as f64),
-                Value::from(size.height as f64),
-                Value::from(fmt),
-                Value::from(ty),
-                upload_arr,
-            ],
-        );
-        let _ = self.gl.call(
-            "pixelStorei",
-            &[Value::from(GL_UNPACK_ROW_LENGTH), Value::from(0.0)],
-        );
-        let _ = self
-            .gl
-            .call("bindTexture", &[Value::from(GL_TEXTURE_2D), Value::null()]);
+    /// Writes rows without gaps into one layer.
+    fn write_layer(
+        &self,
+        dst: &HalTexture,
+        mip: u32,
+        at: Origin3d,
+        size: (u32, u32),
+        texels: &[u8],
+    ) -> GpuResult<()> {
+        let (_, format, ty) = gl_tex_format(dst.format)?;
+        let bytes = js_bytes(texels);
+        let class = match ty {
+            GL_HALF_FLOAT | GL_UNSIGNED_SHORT => "Uint16Array",
+            GL_FLOAT => "Float32Array",
+            GL_UNSIGNED_INT => "Uint32Array",
+            GL_INT => "Int32Array",
+            _ => "",
+        };
+        let pixels = if class.is_empty() {
+            bytes
+        } else {
+            global().get(class).new(&[bytes.get("buffer")])
+        };
+        let gl = &self.gl;
+        let target = gl_target(dst.kind);
+        let _ = gl.call("bindTexture", &[Value::from(target), dst.object.value()]);
+        let place = |z: &[f64], depth: &[f64], target: f64| {
+            let mut args = vec![target, mip as f64, at.x as f64, at.y as f64];
+            args.extend_from_slice(z);
+            args.extend_from_slice(&[size.0 as f64, size.1 as f64]);
+            args.extend_from_slice(depth);
+            args.extend_from_slice(&[format, ty]);
+            let mut args: Vec<Value> = args.into_iter().map(Value::from).collect();
+            args.push(pixels.clone());
+            args
+        };
+        let z = at.z as f64;
+        match dst.kind {
+            GlslTextureKind::D2 => {
+                let _ = gl.call("texSubImage2D", &place(&[], &[], target));
+            }
+            GlslTextureKind::Cube => {
+                let face = GL_TEXTURE_CUBE_MAP_POSITIVE_X + z;
+                let _ = gl.call("texSubImage2D", &place(&[], &[], face));
+            }
+            _ => {
+                let _ = gl.call("texSubImage3D", &place(&[z], &[1.0], target));
+            }
+        }
+        let _ = gl.call("bindTexture", &[Value::from(target), Value::null()]);
         Ok(())
     }
 
     pub(crate) fn read_buffer_blocking(
         &self,
-        _buffer: &HalBuffer,
-        _offset: u64,
-        _size: u64,
+        buffer: &HalBuffer,
+        offset: u64,
+        size: u64,
     ) -> GpuResult<Vec<u8>> {
-        Err(GpuError::Unsupported(
-            "blocking buffer readback is unsupported on WebGL2".to_string(),
-        ))
+        check::range("read_blocking", offset, size, buffer.size)?;
+        let mut out = vec![0u8; size as usize];
+        if size == 0 {
+            return Ok(out);
+        }
+        let bytes = global().get("Uint8Array").new(&[Value::from(size as f64)]);
+        let target = Value::from(GL_COPY_READ_BUFFER);
+        let _ = self
+            .gl
+            .call("bindBuffer", &[target.clone(), buffer.object.value()]);
+        let at = Value::from(offset as f64);
+        let _ = self
+            .gl
+            .call("getBufferSubData", &[target.clone(), at, bytes.clone()]);
+        let _ = self.gl.call("bindBuffer", &[target, Value::null()]);
+        let _ = copy_bytes_to_fero(&mut out, &bytes);
+        Ok(out)
     }
 
-    fn apply_bindings_and_verts(
-        &self,
-        pipe: &HalRenderPipeline,
-        groups: &HashMap<u32, (Arc<Vec<BoundEntry>>, Vec<u32>)>,
-        vbufs: &HashMap<u32, (HalBuffer, u64)>,
-        max_attr_bound: &mut u32,
-    ) {
-        // Bind UBOs
-        for ub in pipe.uniform_blocks.iter() {
-            if let Some((entries, _dyn_offs)) = groups.get(&ub.group) {
-                for e in entries.iter() {
-                    if e.binding == ub.binding {
-                        if let BoundResource::Buffer {
-                            buffer,
-                            offset,
-                            size,
-                        } = &e.resource
-                        {
-                            if let Ok(gb) = buffer.as_webgl() {
-                                let sz = size.unwrap_or(gb.size.saturating_sub(*offset)).max(16);
-                                let _ = self.gl.call(
-                                    "bindBufferRange",
-                                    &[
-                                        Value::from(GL_UNIFORM_BUFFER),
-                                        Value::from(ub.slot as f64),
-                                        gb.buffer.clone(),
-                                        Value::from(*offset as f64),
-                                        Value::from(sz as f64),
-                                    ],
-                                );
-                            }
-                        }
-                    }
-                }
-            }
-        }
-
-        // Bind textures + samplers
-        for sb in pipe.samplers.iter() {
+    /// Puts one layer of a mip level into the framebuffer that is bound, or takes it out.
+    fn attach(&self, point: f64, texture: Option<(&HalTexture, u32, u32)>) {
+        let fb = GL_FRAMEBUFFER;
+        let Some((texture, mip, layer)) = texture else {
             let _ = self.gl.call(
-                "activeTexture",
-                &[Value::from(GL_TEXTURE0 + (sb.unit as f64))],
+                "framebufferTexture2D",
+                &[
+                    Value::from(fb),
+                    Value::from(point),
+                    Value::from(GL_TEXTURE_2D),
+                    Value::null(),
+                    Value::from(0.0),
+                ],
             );
-            if let Some((entries, _)) = groups.get(&sb.tex_group) {
-                for e in entries.iter() {
-                    if e.binding == sb.tex_binding {
-                        if let BoundResource::TextureView(tv) = &e.resource {
-                            if let Ok(gtv) = tv.as_webgl() {
-                                if let Some(ref tex) = gtv.texture {
-                                    let _ = self.gl.call(
-                                        "bindTexture",
-                                        &[Value::from(GL_TEXTURE_2D), tex.clone()],
-                                    );
-                                }
-                            }
-                        }
-                    }
-                }
+            return;
+        };
+        let object = texture.object.value();
+        let (fb, point, mip) = (Value::from(fb), Value::from(point), Value::from(mip));
+        let target = match texture.kind {
+            GlslTextureKind::D2 => GL_TEXTURE_2D,
+            GlslTextureKind::Cube => GL_TEXTURE_CUBE_MAP_POSITIVE_X + layer as f64,
+            _ => {
+                let args = [fb, point, object, mip, Value::from(layer)];
+                let _ = self.gl.call("framebufferTextureLayer", &args);
+                return;
             }
-            let mut bound_sampler = false;
-            if let (Some(sg), Some(sbnd)) = (sb.smp_group, sb.smp_binding) {
-                if let Some((entries, _)) = groups.get(&sg) {
-                    for e in entries.iter() {
-                        if e.binding == sbnd {
-                            if let BoundResource::Sampler(s) = &e.resource {
-                                if let Ok(gs) = s.as_webgl() {
-                                    let _ = self.gl.call(
-                                        "bindSampler",
-                                        &[Value::from(sb.unit as f64), gs.sampler.clone()],
-                                    );
-                                    bound_sampler = true;
-                                }
-                            }
-                        }
-                    }
-                }
-            }
-            if !bound_sampler {
-                let _ = self
-                    .gl
-                    .call("bindSampler", &[Value::from(sb.unit as f64), Value::null()]);
-            }
-        }
-
-        // Disable previously enabled attributes beyond what this pipeline uses
-        let mut active_mask = 0u32;
-        for a in pipe.attrs.iter() {
-            if a.location < 32 {
-                active_mask |= 1u32 << a.location;
-            }
-            if let Some((vb, base_off)) = vbufs.get(&a.slot) {
-                let (comps, gl_ty, norm, is_int) = gl_vertex_attr(a.format);
-                let _ = self.gl.call(
-                    "bindBuffer",
-                    &[Value::from(GL_ARRAY_BUFFER), vb.buffer.clone()],
-                );
-                let _ = self
-                    .gl
-                    .call("enableVertexAttribArray", &[Value::from(a.location as f64)]);
-                if is_int {
-                    let _ = self.gl.call(
-                        "vertexAttribIPointer",
-                        &[
-                            Value::from(a.location as f64),
-                            Value::from(comps as f64),
-                            Value::from(gl_ty),
-                            Value::from(a.stride as f64),
-                            Value::from((base_off + a.offset) as f64),
-                        ],
-                    );
-                } else {
-                    let _ = self.gl.call(
-                        "vertexAttribPointer",
-                        &[
-                            Value::from(a.location as f64),
-                            Value::from(comps as f64),
-                            Value::from(gl_ty),
-                            Value::from(norm),
-                            Value::from(a.stride as f64),
-                            Value::from((base_off + a.offset) as f64),
-                        ],
-                    );
-                }
-                let _ = self.gl.call(
-                    "vertexAttribDivisor",
-                    &[
-                        Value::from(a.location as f64),
-                        Value::from(if a.step_instance { 1.0 } else { 0.0 }),
-                    ],
-                );
-            }
-        }
-        let stale = (*max_attr_bound) & !active_mask;
-        for loc in 0..16u32 {
-            if (stale & (1u32 << loc)) != 0 {
-                let _ = self
-                    .gl
-                    .call("disableVertexAttribArray", &[Value::from(loc as f64)]);
-                let _ = self.gl.call(
-                    "vertexAttribDivisor",
-                    &[Value::from(loc as f64), Value::from(0.0)],
-                );
-            }
-        }
-        *max_attr_bound = active_mask;
+        };
+        let args = [fb, point, Value::from(target), object, mip];
+        let _ = self.gl.call("framebufferTexture2D", &args);
     }
+
+    fn bind_framebuffer(&self, fbo: Option<&Arc<GlObject>>) {
+        let fbo = fbo.map_or_else(Value::null, |f| f.value());
+        let _ = self
+            .gl
+            .call("bindFramebuffer", &[Value::from(GL_FRAMEBUFFER), fbo]);
+    }
+
+    /// An error if the attachments of the bound framebuffer do not work together. The question
+    /// waits for the GPU, so it is asked once for each combination of formats.
+    fn check_framebuffer(&self, formats: Vec<TextureFormat>) -> GpuResult<()> {
+        let Ok(mut complete) = self.complete.lock() else {
+            return Ok(());
+        };
+        if complete.contains(&formats) {
+            return Ok(());
+        }
+        let status = self
+            .gl
+            .call("checkFramebufferStatus", &[Value::from(GL_FRAMEBUFFER)])
+            .float();
+        if status != GL_FRAMEBUFFER_COMPLETE {
+            return unsupported(&format!("a framebuffer of {:?} ({})", formats, status));
+        }
+        complete.push(formats);
+        Ok(())
+    }
+
+    fn copy_buffer_to_texture(
+        &self,
+        src: &HalBuffer,
+        layout: &TexelCopyBufferLayout,
+        dst: &HalTexture,
+        mip: u32,
+        origin: Origin3d,
+        size: Extent3d,
+    ) -> GpuResult<()> {
+        let row = size.width as u64 * dst.format.block_copy_size() as u64;
+        let layers = size.depth_or_array_layers as u64;
+        if row == 0 || size.height == 0 || layers == 0 {
+            return Ok(());
+        }
+        let stride = layout.bytes_per_row.map_or(row, |b| b as u64);
+        let rows = layout.rows_per_image.unwrap_or(size.height) as u64;
+        let len = stride * (rows * (layers - 1) + size.height as u64 - 1) + row;
+        let data = self.read_buffer_blocking(src, layout.offset, len)?;
+        let layout = TexelCopyBufferLayout {
+            offset: 0,
+            ..*layout
+        };
+        self.write_texture(dst, mip, origin, &data, layout, size)
+    }
+
+    fn copy_texture_to_buffer(
+        &self,
+        src: &HalTexture,
+        mip: u32,
+        origin: Origin3d,
+        dst: &HalBuffer,
+        layout: &TexelCopyBufferLayout,
+        size: Extent3d,
+    ) -> GpuResult<()> {
+        // `readPixels` gives four numbers for each texel.
+        let (format, ty, class, wide) = match src.format {
+            TextureFormat::R8Unorm
+            | TextureFormat::Rg8Unorm
+            | TextureFormat::Rgba8Unorm
+            | TextureFormat::Rgba8UnormSrgb
+            | TextureFormat::Bgra8Unorm
+            | TextureFormat::Bgra8UnormSrgb => (GL_RGBA, GL_UNSIGNED_BYTE, "Uint8Array", 4),
+            TextureFormat::R32Float | TextureFormat::Rg32Float | TextureFormat::Rgba32Float => {
+                (GL_RGBA, GL_FLOAT, "Float32Array", 16)
+            }
+            TextureFormat::R32Uint => (GL_RGBA_INTEGER, GL_UNSIGNED_INT, "Uint32Array", 16),
+            TextureFormat::R32Sint => (GL_RGBA_INTEGER, GL_INT, "Int32Array", 16),
+            other => return unsupported(&format!("copies out of {:?} textures", other)),
+        };
+        let (w, h) = (size.width as usize, size.height as usize);
+        let texel = src.format.block_copy_size() as usize;
+        let row = w * texel;
+        if row == 0 || h == 0 {
+            return Ok(());
+        }
+        let stride = layout.bytes_per_row.map_or(row, |b| b as usize);
+        let rows = layout.rows_per_image.map_or(h, |r| r as usize);
+        self.bind_framebuffer(Some(&self.read_fbo));
+        for z in 0..size.depth_or_array_layers {
+            self.attach(GL_COLOR_ATTACHMENT0, Some((src, mip, origin.z + z)));
+            if let Err(e) = self.check_framebuffer(vec![src.format]) {
+                self.end_copy();
+                return Err(e);
+            }
+            let pixels = global().get(class).new(&[Value::from((w * h * 4) as f64)]);
+            let mut args: Vec<Value> = [origin.x, origin.y, size.width, size.height]
+                .into_iter()
+                .map(Value::from)
+                .collect();
+            args.extend([Value::from(format), Value::from(ty), pixels.clone()]);
+            let _ = self.gl.call("readPixels", &args);
+            let bytes = global().get("Uint8Array").new(&[pixels.get("buffer")]);
+            let mut all = vec![0u8; w * h * wide];
+            let _ = copy_bytes_to_fero(&mut all, &bytes);
+            if is_bgra(src.format) {
+                swap_red_and_blue(&mut all);
+            }
+            let mut texels = all;
+            if texel != wide {
+                texels = texels
+                    .chunks_exact(wide)
+                    .flat_map(|t| t[..texel].to_vec())
+                    .collect();
+            }
+            let start = layout.offset + (z as usize * stride * rows) as u64;
+            if stride == row {
+                dst.write(start, &texels);
+                continue;
+            }
+            for (y, line) in texels.chunks_exact(row).enumerate() {
+                dst.write(start + (y * stride) as u64, line);
+            }
+        }
+        self.end_copy();
+        Ok(())
+    }
+
+    fn end_copy(&self) {
+        self.attach(GL_COLOR_ATTACHMENT0, None);
+        self.bind_framebuffer(None);
+    }
+
+    fn copy_texture_to_texture(
+        &self,
+        src: (&HalTexture, u32, Origin3d),
+        dst: (&HalTexture, u32, Origin3d),
+        size: Extent3d,
+    ) -> GpuResult<()> {
+        let (from, from_mip, from_at) = src;
+        let (to, to_mip, to_at) = dst;
+        if from.format.is_depth_stencil() {
+            return unsupported("copies of depth textures");
+        }
+        let gl = &self.gl;
+        let target = gl_target(to.kind);
+        self.bind_framebuffer(Some(&self.read_fbo));
+        let _ = gl.call("bindTexture", &[Value::from(target), to.object.value()]);
+        let mut result = Ok(());
+        for z in 0..size.depth_or_array_layers {
+            self.attach(GL_COLOR_ATTACHMENT0, Some((from, from_mip, from_at.z + z)));
+            result = self.check_framebuffer(vec![from.format]);
+            if result.is_err() {
+                break;
+            }
+            let to_z = (to_at.z + z) as f64;
+            let place = [to_mip as f64, to_at.x as f64, to_at.y as f64];
+            let area = [from_at.x, from_at.y, size.width, size.height].map(|n| n as f64);
+            let (name, first, layer): (&str, f64, &[f64]) = match to.kind {
+                GlslTextureKind::D2 => ("copyTexSubImage2D", target, &[]),
+                GlslTextureKind::Cube => (
+                    "copyTexSubImage2D",
+                    GL_TEXTURE_CUBE_MAP_POSITIVE_X + to_z,
+                    &[],
+                ),
+                _ => ("copyTexSubImage3D", target, &[to_z]),
+            };
+            nums(
+                gl,
+                name,
+                &[&[first][..], &place[..], layer, &area[..]].concat(),
+            );
+        }
+        let _ = gl.call("bindTexture", &[Value::from(target), Value::null()]);
+        self.end_copy();
+        result
+    }
+
+    // -----------------------------------------------------------------------
+    // Submission
+    // -----------------------------------------------------------------------
 
     pub(crate) fn submit(&self, command_buffers: &[Vec<RecordedCommand>]) -> GpuResult<()> {
-        let mut max_attr_bound = 0u32;
-        for batch in command_buffers.iter() {
-            for cmd in batch.iter() {
-                match cmd {
-                    RecordedCommand::CopyBufferToBuffer {
-                        src,
-                        src_offset,
-                        dst,
-                        dst_offset,
-                        size,
-                    } => {
-                        let s = src.as_webgl()?;
-                        let d = dst.as_webgl()?;
-                        let _ = self.gl.call(
-                            "bindBuffer",
-                            &[Value::from(GL_COPY_READ_BUFFER), s.buffer.clone()],
-                        );
-                        let _ = self.gl.call(
-                            "bindBuffer",
-                            &[Value::from(GL_COPY_WRITE_BUFFER), d.buffer.clone()],
-                        );
-                        let _ = self.gl.call(
-                            "copyBufferSubData",
-                            &[
-                                Value::from(GL_COPY_READ_BUFFER),
-                                Value::from(GL_COPY_WRITE_BUFFER),
-                                Value::from(*src_offset as f64),
-                                Value::from(*dst_offset as f64),
-                                Value::from(*size as f64),
-                            ],
-                        );
+        for cmd in command_buffers.iter().flat_map(|b| b.iter()) {
+            match cmd {
+                RecordedCommand::CopyBufferToBuffer {
+                    src,
+                    src_offset,
+                    dst,
+                    dst_offset,
+                    size,
+                } => {
+                    let gl = &self.gl;
+                    let (read, write) = (GL_COPY_READ_BUFFER, GL_COPY_WRITE_BUFFER);
+                    let (src, dst) = (src.as_webgl()?, dst.as_webgl()?);
+                    let _ = gl.call("bindBuffer", &[Value::from(read), src.object.value()]);
+                    let _ = gl.call("bindBuffer", &[Value::from(write), dst.object.value()]);
+                    let place = [*src_offset as f64, *dst_offset as f64, *size as f64];
+                    let args = [read, write, place[0], place[1], place[2]];
+                    nums(gl, "copyBufferSubData", &args);
+                    for target in [read, write] {
+                        let _ = gl.call("bindBuffer", &[Value::from(target), Value::null()]);
                     }
-                    RecordedCommand::RenderPass {
-                        color_attachments,
-                        depth_stencil_attachment,
-                        commands,
-                    } => {
-                        let mut fb_w = (self.gl.get("drawingBufferWidth").float() as u32).max(1);
-                        let mut fb_h = (self.gl.get("drawingBufferHeight").float() as u32).max(1);
-                        let mut is_swapchain = true;
-
-                        // Clear texture units before attaching FBO targets so textures sampled
-                        // in a previous pass never trigger a WebGL2 feedback-loop error.
-                        for unit in 0..8u32 {
-                            let _ = self
-                                .gl
-                                .call("activeTexture", &[Value::from(GL_TEXTURE0 + (unit as f64))]);
-                            let _ = self
-                                .gl
-                                .call("bindTexture", &[Value::from(GL_TEXTURE_2D), Value::null()]);
-                            let _ = self
-                                .gl
-                                .call("bindSampler", &[Value::from(unit as f64), Value::null()]);
-                        }
-
-                        let offscreen_color: Option<(Value, u32, u32)> =
-                            if let Some(ca0) = color_attachments.first() {
-                                let tv = ca0.view.as_webgl()?;
-                                fb_w = tv.width.max(1);
-                                fb_h = tv.height.max(1);
-                                tv.texture.as_ref().map(|t| (t.clone(), fb_w, fb_h))
-                            } else {
-                                None
-                            };
-                        let offscreen_depth: Option<(Value, TextureFormat, u32, u32)> =
-                            if let Some(ref ds) = *depth_stencil_attachment {
-                                let dtv = ds.view.as_webgl()?;
-                                dtv.texture.as_ref().map(|t| {
-                                    (t.clone(), dtv.format, dtv.width.max(1), dtv.height.max(1))
-                                })
-                            } else {
-                                None
-                            };
-
-                        if offscreen_color.is_some()
-                            || (color_attachments.is_empty() && offscreen_depth.is_some())
-                        {
-                            is_swapchain = false;
-                            if let Some((_, cw, ch)) = offscreen_color {
-                                fb_w = cw;
-                                fb_h = ch;
-                            } else if let Some((_, _, dw, dh)) = offscreen_depth {
-                                fb_w = dw;
-                                fb_h = dh;
-                            }
-                            let _ = self.gl.call(
-                                "bindFramebuffer",
-                                &[Value::from(GL_FRAMEBUFFER), self.fbo.clone()],
-                            );
-                            // Always reset color and depth/stencil slots on the shared FBO so
-                            // attachments from previous passes with different sizes/formats
-                            // never linger.
-                            let _ = self.gl.call(
-                                "framebufferTexture2D",
-                                &[
-                                    Value::from(GL_FRAMEBUFFER),
-                                    Value::from(GL_COLOR_ATTACHMENT0),
-                                    Value::from(GL_TEXTURE_2D),
-                                    offscreen_color
-                                        .as_ref()
-                                        .map_or_else(Value::null, |(t, _, _)| t.clone()),
-                                    Value::from(0.0),
-                                ],
-                            );
-                            let _ = self.gl.call(
-                                "framebufferTexture2D",
-                                &[
-                                    Value::from(GL_FRAMEBUFFER),
-                                    Value::from(GL_DEPTH_STENCIL_ATTACHMENT),
-                                    Value::from(GL_TEXTURE_2D),
-                                    Value::null(),
-                                    Value::from(0.0),
-                                ],
-                            );
-                            let _ = self.gl.call(
-                                "framebufferTexture2D",
-                                &[
-                                    Value::from(GL_FRAMEBUFFER),
-                                    Value::from(GL_DEPTH_ATTACHMENT),
-                                    Value::from(GL_TEXTURE_2D),
-                                    Value::null(),
-                                    Value::from(0.0),
-                                ],
-                            );
-                            if let Some((ref dtex, dfmt, _, _)) = offscreen_depth {
-                                let has_stencil = dfmt.has_stencil()
-                                    || depth_stencil_attachment
-                                        .as_ref()
-                                        .is_some_and(|ds| ds.stencil_load_op.is_some());
-                                let att = if has_stencil {
-                                    GL_DEPTH_STENCIL_ATTACHMENT
-                                } else {
-                                    GL_DEPTH_ATTACHMENT
-                                };
-                                let _ = self.gl.call(
-                                    "framebufferTexture2D",
-                                    &[
-                                        Value::from(GL_FRAMEBUFFER),
-                                        Value::from(att),
-                                        Value::from(GL_TEXTURE_2D),
-                                        dtex.clone(),
-                                        Value::from(0.0),
-                                    ],
-                                );
-                            }
-                            let db = js_arr();
-                            let _ = db.call(
-                                "push",
-                                &[Value::from(if offscreen_color.is_some() {
-                                    GL_COLOR_ATTACHMENT0
-                                } else {
-                                    GL_NONE
-                                })],
-                            );
-                            let _ = self.gl.call("drawBuffers", &[db]);
-                        } else {
-                            let _ = self.gl.call(
-                                "bindFramebuffer",
-                                &[Value::from(GL_FRAMEBUFFER), Value::null()],
-                            );
-                        }
-
-                        let _ = self.gl.call("disable", &[Value::from(GL_SCISSOR_TEST)]);
-                        let _ = self.gl.call(
-                            "viewport",
-                            &[
-                                Value::from(0.0),
-                                Value::from(0.0),
-                                Value::from(fb_w as f64),
-                                Value::from(fb_h as f64),
-                            ],
-                        );
-
-                        let mut clear_mask = 0u32;
-                        if let Some(ca0) = color_attachments.first() {
-                            if let LoadOp::Clear(Color { r, g, b, a }) = ca0.load_op {
-                                let _ = self.gl.call(
-                                    "colorMask",
-                                    &[
-                                        Value::from(true),
-                                        Value::from(true),
-                                        Value::from(true),
-                                        Value::from(true),
-                                    ],
-                                );
-                                let _ = self.gl.call(
-                                    "clearColor",
-                                    &[
-                                        Value::from(r),
-                                        Value::from(g),
-                                        Value::from(b),
-                                        Value::from(a),
-                                    ],
-                                );
-                                clear_mask |= GL_COLOR_BUFFER_BIT as u32;
-                            }
-                        }
-                        if let Some(ref ds) = *depth_stencil_attachment {
-                            if let Some(LoadOp::Clear(v)) = ds.depth_load_op {
-                                let _ = self.gl.call("depthMask", &[Value::from(true)]);
-                                let _ = self.gl.call("clearDepth", &[Value::from(v as f64)]);
-                                clear_mask |= GL_DEPTH_BUFFER_BIT as u32;
-                            }
-                            if let Some(LoadOp::Clear(v)) = ds.stencil_load_op {
-                                let _ = self.gl.call("clearStencil", &[Value::from(v as f64)]);
-                                clear_mask |= GL_STENCIL_BUFFER_BIT as u32;
-                            }
-                        }
-                        if clear_mask != 0 {
-                            let _ = self.gl.call("clear", &[Value::from(clear_mask as f64)]);
-                        }
-
-                        let mut cur_pipe: Option<HalRenderPipeline> = None;
-                        let mut groups: HashMap<u32, (Arc<Vec<BoundEntry>>, Vec<u32>)> =
-                            HashMap::new();
-                        let mut vbufs: HashMap<u32, (HalBuffer, u64)> = HashMap::new();
-                        let mut ibuf: Option<(HalBuffer, IndexFormat, u64)> = None;
-
-                        for rc in commands.iter() {
-                            match rc {
-                                RenderCmd::SetPipeline(p) => {
-                                    let gp = p.as_webgl()?.clone();
-                                    let _ = self.gl.call("useProgram", &[gp.program.clone()]);
-                                    if gp.y_flip_loc.type_of() == Type::Object {
-                                        let _ = self.gl.call(
-                                            "uniform1f",
-                                            &[
-                                                gp.y_flip_loc.clone(),
-                                                Value::from(if is_swapchain { 1.0 } else { -1.0 }),
-                                            ],
-                                        );
-                                    }
-                                    if gp.fb_height_loc.type_of() == Type::Object {
-                                        let _ = self.gl.call(
-                                            "uniform1f",
-                                            &[gp.fb_height_loc.clone(), Value::from(fb_h as f64)],
-                                        );
-                                    }
-                                    // Offscreen FBO passes apply `_fero_y_flip = -1.0` so UV
-                                    // top-down orientation matches WebGPU; flip triangle front
-                                    // face accordingly so back-face culling and `gl_FrontFacing`
-                                    // stay consistent.
-                                    let effective_front_face = if is_swapchain {
-                                        gp.front_face
-                                    } else if gp.front_face == GL_CCW {
-                                        GL_CW
-                                    } else {
-                                        GL_CCW
-                                    };
-                                    let _ = self
-                                        .gl
-                                        .call("frontFace", &[Value::from(effective_front_face)]);
-                                    match gp.cull_mode {
-                                        None => {
-                                            let _ = self
-                                                .gl
-                                                .call("disable", &[Value::from(GL_CULL_FACE)]);
-                                        }
-                                        Some(Face::Front) => {
-                                            let _ = self
-                                                .gl
-                                                .call("enable", &[Value::from(GL_CULL_FACE)]);
-                                            let _ =
-                                                self.gl.call("cullFace", &[Value::from(GL_FRONT)]);
-                                        }
-                                        Some(Face::Back) => {
-                                            let _ = self
-                                                .gl
-                                                .call("enable", &[Value::from(GL_CULL_FACE)]);
-                                            let _ =
-                                                self.gl.call("cullFace", &[Value::from(GL_BACK)]);
-                                        }
-                                    }
-                                    if let Some(b) = gp.blend {
-                                        let _ = self.gl.call("enable", &[Value::from(GL_BLEND)]);
-                                        let _ = self.gl.call(
-                                            "blendFuncSeparate",
-                                            &[
-                                                Value::from(gl_blend_factor(b.color.src_factor)),
-                                                Value::from(gl_blend_factor(b.color.dst_factor)),
-                                                Value::from(gl_blend_factor(b.alpha.src_factor)),
-                                                Value::from(gl_blend_factor(b.alpha.dst_factor)),
-                                            ],
-                                        );
-                                        let _ = self.gl.call(
-                                            "blendEquationSeparate",
-                                            &[
-                                                Value::from(gl_blend_op(b.color.operation)),
-                                                Value::from(gl_blend_op(b.alpha.operation)),
-                                            ],
-                                        );
-                                    } else {
-                                        let _ = self.gl.call("disable", &[Value::from(GL_BLEND)]);
-                                    }
-                                    let _ = self.gl.call(
-                                        "colorMask",
-                                        &[
-                                            Value::from(gp.write_mask.contains(ColorWrites::RED)),
-                                            Value::from(gp.write_mask.contains(ColorWrites::GREEN)),
-                                            Value::from(gp.write_mask.contains(ColorWrites::BLUE)),
-                                            Value::from(gp.write_mask.contains(ColorWrites::ALPHA)),
-                                        ],
-                                    );
-                                    if gp.depth_enable {
-                                        let _ =
-                                            self.gl.call("enable", &[Value::from(GL_DEPTH_TEST)]);
-                                        let _ = self
-                                            .gl
-                                            .call("depthMask", &[Value::from(gp.depth_write)]);
-                                        let _ = self
-                                            .gl
-                                            .call("depthFunc", &[Value::from(gp.depth_compare)]);
-                                    } else {
-                                        let _ =
-                                            self.gl.call("disable", &[Value::from(GL_DEPTH_TEST)]);
-                                    }
-                                    cur_pipe = Some(gp);
-                                }
-                                RenderCmd::SetBindGroup {
-                                    group,
-                                    entries,
-                                    dynamic_offsets,
-                                } => {
-                                    groups
-                                        .insert(*group, (entries.clone(), dynamic_offsets.clone()));
-                                }
-                                RenderCmd::SetVertexBuffer {
-                                    slot,
-                                    buffer,
-                                    offset,
-                                } => {
-                                    let gb = buffer.as_webgl()?.clone();
-                                    vbufs.insert(*slot, (gb, *offset));
-                                }
-                                RenderCmd::SetIndexBuffer {
-                                    buffer,
-                                    format,
-                                    offset,
-                                } => {
-                                    let gb = buffer.as_webgl()?.clone();
-                                    ibuf = Some((gb, *format, *offset));
-                                }
-                                RenderCmd::SetViewport {
-                                    x,
-                                    y,
-                                    width,
-                                    height,
-                                    min_depth,
-                                    max_depth,
-                                } => {
-                                    let gl_y = if is_swapchain {
-                                        (fb_h as f32) - *y - *height
-                                    } else {
-                                        *y
-                                    };
-                                    let _ = self.gl.call(
-                                        "viewport",
-                                        &[
-                                            Value::from(*x as f64),
-                                            Value::from(gl_y as f64),
-                                            Value::from(*width as f64),
-                                            Value::from(*height as f64),
-                                        ],
-                                    );
-                                    let _ = self.gl.call(
-                                        "depthRange",
-                                        &[
-                                            Value::from(*min_depth as f64),
-                                            Value::from(*max_depth as f64),
-                                        ],
-                                    );
-                                }
-                                RenderCmd::SetScissorRect {
-                                    x,
-                                    y,
-                                    width,
-                                    height,
-                                } => {
-                                    let gl_y = if is_swapchain {
-                                        fb_h.saturating_sub(y + height)
-                                    } else {
-                                        *y
-                                    };
-                                    let _ = self.gl.call("enable", &[Value::from(GL_SCISSOR_TEST)]);
-                                    let _ = self.gl.call(
-                                        "scissor",
-                                        &[
-                                            Value::from(*x as f64),
-                                            Value::from(gl_y as f64),
-                                            Value::from(*width as f64),
-                                            Value::from(*height as f64),
-                                        ],
-                                    );
-                                }
-                                RenderCmd::SetBlendConstant(c) => {
-                                    let _ = self.gl.call(
-                                        "blendColor",
-                                        &[
-                                            Value::from(c.r),
-                                            Value::from(c.g),
-                                            Value::from(c.b),
-                                            Value::from(c.a),
-                                        ],
-                                    );
-                                }
-                                RenderCmd::Draw {
-                                    vertex_count,
-                                    instance_count,
-                                    first_vertex,
-                                    first_instance,
-                                } => {
-                                    if let Some(ref p) = cur_pipe {
-                                        // WebGL2 has no firstInstance parameter; adjust instanced
-                                        // vertex buffer byte offsets directly!
-                                        let mut adj_vbufs = vbufs.clone();
-                                        if *first_instance > 0 {
-                                            let mut seen_slots = 0u32;
-                                            for a in p.attrs.iter() {
-                                                if a.step_instance
-                                                    && (seen_slots & (1u32 << a.slot)) == 0
-                                                {
-                                                    seen_slots |= 1u32 << a.slot;
-                                                    if let Some(entry) = adj_vbufs.get_mut(&a.slot)
-                                                    {
-                                                        entry.1 +=
-                                                            (*first_instance as u64) * a.stride;
-                                                    }
-                                                }
-                                            }
-                                        }
-                                        self.apply_bindings_and_verts(
-                                            p,
-                                            &groups,
-                                            &adj_vbufs,
-                                            &mut max_attr_bound,
-                                        );
-                                        if *instance_count <= 1
-                                            && !p.attrs.iter().any(|a| a.step_instance)
-                                        {
-                                            let _ = self.gl.call(
-                                                "drawArrays",
-                                                &[
-                                                    Value::from(p.topology),
-                                                    Value::from(*first_vertex as f64),
-                                                    Value::from(*vertex_count as f64),
-                                                ],
-                                            );
-                                        } else {
-                                            let _ = self.gl.call(
-                                                "drawArraysInstanced",
-                                                &[
-                                                    Value::from(p.topology),
-                                                    Value::from(*first_vertex as f64),
-                                                    Value::from(*vertex_count as f64),
-                                                    Value::from(*instance_count as f64),
-                                                ],
-                                            );
-                                        }
-                                    }
-                                }
-                                RenderCmd::DrawIndexed {
-                                    index_count,
-                                    instance_count,
-                                    first_index,
-                                    base_vertex: _,
-                                    first_instance,
-                                } => {
-                                    if let (Some(ref p), Some((ref ib, ifmt, ioff))) =
-                                        (&cur_pipe, &ibuf)
-                                    {
-                                        let mut adj_vbufs = vbufs.clone();
-                                        if *first_instance > 0 {
-                                            let mut seen_slots = 0u32;
-                                            for a in p.attrs.iter() {
-                                                if a.step_instance
-                                                    && (seen_slots & (1u32 << a.slot)) == 0
-                                                {
-                                                    seen_slots |= 1u32 << a.slot;
-                                                    if let Some(entry) = adj_vbufs.get_mut(&a.slot)
-                                                    {
-                                                        entry.1 +=
-                                                            (*first_instance as u64) * a.stride;
-                                                    }
-                                                }
-                                            }
-                                        }
-                                        self.apply_bindings_and_verts(
-                                            p,
-                                            &groups,
-                                            &adj_vbufs,
-                                            &mut max_attr_bound,
-                                        );
-                                        let _ = self.gl.call(
-                                            "bindBuffer",
-                                            &[
-                                                Value::from(GL_ELEMENT_ARRAY_BUFFER),
-                                                ib.buffer.clone(),
-                                            ],
-                                        );
-                                        let (gl_itype, isz) = match ifmt {
-                                            IndexFormat::Uint16 => (GL_UNSIGNED_SHORT, 2u64),
-                                            IndexFormat::Uint32 => (GL_UNSIGNED_INT, 4u64),
-                                        };
-                                        let byte_off = ioff + (*first_index as u64) * isz;
-                                        if *instance_count <= 1 {
-                                            let _ = self.gl.call(
-                                                "drawElements",
-                                                &[
-                                                    Value::from(p.topology),
-                                                    Value::from(*index_count as f64),
-                                                    Value::from(gl_itype),
-                                                    Value::from(byte_off as f64),
-                                                ],
-                                            );
-                                        } else {
-                                            let _ = self.gl.call(
-                                                "drawElementsInstanced",
-                                                &[
-                                                    Value::from(p.topology),
-                                                    Value::from(*index_count as f64),
-                                                    Value::from(gl_itype),
-                                                    Value::from(byte_off as f64),
-                                                    Value::from(*instance_count as f64),
-                                                ],
-                                            );
-                                        }
-                                    }
-                                }
-                                _ => {}
-                            }
-                        }
-
-                        if !is_swapchain {
-                            let _ = self.gl.call(
-                                "bindFramebuffer",
-                                &[Value::from(GL_FRAMEBUFFER), Value::null()],
-                            );
-                        }
-                    }
-                    _ => {}
+                }
+                RecordedCommand::CopyBufferToTexture {
+                    src,
+                    src_layout,
+                    dst,
+                    dst_mip,
+                    dst_origin,
+                    size,
+                } => self.copy_buffer_to_texture(
+                    src.as_webgl()?,
+                    src_layout,
+                    dst.as_webgl()?,
+                    *dst_mip,
+                    *dst_origin,
+                    *size,
+                )?,
+                RecordedCommand::CopyTextureToBuffer {
+                    src,
+                    src_mip,
+                    src_origin,
+                    dst,
+                    dst_layout,
+                    size,
+                } => self.copy_texture_to_buffer(
+                    src.as_webgl()?,
+                    *src_mip,
+                    *src_origin,
+                    dst.as_webgl()?,
+                    dst_layout,
+                    *size,
+                )?,
+                RecordedCommand::CopyTextureToTexture {
+                    src,
+                    src_mip,
+                    src_origin,
+                    dst,
+                    dst_mip,
+                    dst_origin,
+                    size,
+                } => self.copy_texture_to_texture(
+                    (src.as_webgl()?, *src_mip, *src_origin),
+                    (dst.as_webgl()?, *dst_mip, *dst_origin),
+                    *size,
+                )?,
+                RecordedCommand::RenderPass {
+                    color_attachments,
+                    depth_stencil_attachment,
+                    commands,
+                } => {
+                    let depth = depth_stencil_attachment.as_ref();
+                    self.render_pass(color_attachments, depth, commands)?;
+                }
+                RecordedCommand::ComputePass { commands } if commands.is_empty() => {}
+                RecordedCommand::ComputePass { .. } => return unsupported("compute passes"),
+                RecordedCommand::WriteTimestamp { .. }
+                | RecordedCommand::ResolveQuerySet { .. } => return unsupported("queries"),
+                RecordedCommand::BuildAccelerationStructures { .. } => {
+                    return unsupported("hardware ray tracing");
                 }
             }
         }
         Ok(())
     }
 
+    fn render_pass(
+        &self,
+        colors: &[ColorAttachmentRecord],
+        depth: Option<&DepthStencilAttachmentRecord>,
+        commands: &[RenderCmd],
+    ) -> GpuResult<()> {
+        let gl = &self.gl;
+        let mut views = Vec::with_capacity(colors.len());
+        for c in colors.iter() {
+            if c.resolve_target.is_some() {
+                return unsupported("a resolve target");
+            }
+            views.push(c.view.as_webgl()?);
+        }
+        let depth_view = match depth {
+            Some(d) => Some(d.view.as_webgl()?),
+            None => None,
+        };
+        let is_canvas = views.iter().any(|v| v.texture.is_none());
+        if is_canvas && views.len() > 1 {
+            return unsupported("the canvas together with other color attachments");
+        }
+        let Some(first) = views.first().copied().or(depth_view) else {
+            return Ok(());
+        };
+        let size = if is_canvas {
+            let read = |name: &str| (gl.get(name).float() as u32).max(1);
+            (read("drawingBufferWidth"), read("drawingBufferHeight"))
+        } else {
+            (first.width, first.height)
+        };
+
+        // The canvas has a depth buffer of its own, which stands for the depth attachment.
+        let mut points: Vec<f64> = Vec::new();
+        if is_canvas {
+            self.bind_framebuffer(None);
+        } else {
+            self.bind_framebuffer(Some(&self.draw_fbo));
+            let buffers = js_arr();
+            let mut formats = Vec::new();
+            for (i, view) in views.iter().enumerate() {
+                let point = GL_COLOR_ATTACHMENT0 + i as f64;
+                self.attach(point, view.attachment());
+                points.push(point);
+                formats.push(view.format);
+                let _ = buffers.call("push", &[Value::from(point)]);
+            }
+            if views.is_empty() {
+                let _ = buffers.call("push", &[Value::from(GL_NONE)]);
+            }
+            if let Some(view) = depth_view {
+                let point = if view.format.has_stencil() {
+                    GL_DEPTH_STENCIL_ATTACHMENT
+                } else {
+                    GL_DEPTH_ATTACHMENT
+                };
+                self.attach(point, view.attachment());
+                points.push(point);
+                formats.push(view.format);
+            }
+            let _ = gl.call("drawBuffers", &[buffers]);
+            if let Err(e) = self.check_framebuffer(formats) {
+                self.end_pass(&points);
+                return Err(e);
+            }
+        }
+
+        // What the passes before have left behind.
+        set(gl, GL_SCISSOR_TEST, false);
+        nums(gl, "viewport", &[0.0, 0.0, size.0 as f64, size.1 as f64]);
+        nums(gl, "depthRange", &[0.0, 1.0]);
+        nums(gl, "blendColor", &[0.0; 4]);
+        let all = Value::from(true);
+        let _ = gl.call(
+            "colorMask",
+            &[all.clone(), all.clone(), all.clone(), all.clone()],
+        );
+        let _ = gl.call("depthMask", &[all]);
+        nums(gl, "stencilMask", &[0xffffffffu32 as f64]);
+        self.clear(colors, &views, depth);
+
+        let mut pass = Pass {
+            device: self,
+            is_canvas,
+            size,
+            pipeline: None,
+            groups: HashMap::new(),
+            vertices: HashMap::new(),
+            indices: None,
+            stencil_reference: 0,
+            is_bound: false,
+            bound_vertices: None,
+            enabled: 0,
+            units: Vec::new(),
+        };
+        let mut result = Ok(());
+        for command in commands.iter() {
+            result = pass.run(command);
+            if result.is_err() {
+                break;
+            }
+        }
+        pass.finish();
+        self.end_pass(&points);
+        result
+    }
+
+    fn end_pass(&self, points: &[f64]) {
+        for point in points.iter() {
+            self.attach(*point, None);
+        }
+        self.bind_framebuffer(None);
+    }
+
+    fn clear(
+        &self,
+        colors: &[ColorAttachmentRecord],
+        views: &[&HalTextureView],
+        depth: Option<&DepthStencilAttachmentRecord>,
+    ) {
+        let clear = |name: &str, buffer: f64, index: usize, values: &[f64]| {
+            let list = js_arr();
+            for v in values.iter() {
+                let _ = list.call("push", &[Value::from(*v)]);
+            }
+            let args = [Value::from(buffer), Value::from(index), list];
+            let _ = self.gl.call(name, &args);
+        };
+        for (i, (c, view)) in colors.iter().zip(views).enumerate() {
+            let LoadOp::Clear(Color { r, g, b, a }) = c.load_op else {
+                continue;
+            };
+            let name = match view.format {
+                TextureFormat::R32Uint => "clearBufferuiv",
+                TextureFormat::R32Sint => "clearBufferiv",
+                _ => "clearBufferfv",
+            };
+            clear(name, GL_COLOR, i, &[r, g, b, a]);
+        }
+        let Some(depth) = depth else {
+            return;
+        };
+        if let Some(LoadOp::Clear(v)) = depth.depth_load_op {
+            clear("clearBufferfv", GL_DEPTH, 0, &[v as f64]);
+        }
+        if let Some(LoadOp::Clear(v)) = depth.stencil_load_op {
+            clear("clearBufferiv", GL_STENCIL, 0, &[v as f64]);
+        }
+    }
+
     pub(crate) fn poll_wait(&self) {
-        let _ = self.gl.call("flush", &[]);
+        let _ = self.gl.call("finish", &[]);
+    }
+}
+
+/// The attributes that every WebGL2 has.
+const MAX_ATTRIBUTES: u32 = 16;
+
+/// The state of a render pass. Bindings and vertex buffers go to WebGL2 in front of a draw.
+struct Pass<'a> {
+    device: &'a HalDevice,
+    is_canvas: bool,
+    size: (u32, u32),
+    pipeline: Option<Arc<GlPipeline>>,
+    groups: HashMap<u32, (Arc<Vec<BoundEntry>>, Vec<u32>)>,
+    vertices: HashMap<u32, (HalBuffer, u64)>,
+    indices: Option<(HalBuffer, IndexFormat, u64)>,
+    stencil_reference: u32,
+    /// Whether the groups are bound for the pipeline.
+    is_bound: bool,
+    /// The base vertex and first instance for which the vertex buffers are bound.
+    bound_vertices: Option<(i32, u32)>,
+    /// Bit mask of the enabled attributes.
+    enabled: u32,
+    /// Units and targets that have a texture.
+    units: Vec<(u32, f64)>,
+}
+
+/// What a draw takes: vertices or indices, instances, and where they start.
+struct DrawCall {
+    count: u32,
+    instances: u32,
+    first: u32,
+    base_vertex: i32,
+    first_instance: u32,
+    is_indexed: bool,
+}
+
+impl Pass<'_> {
+    fn run(&mut self, command: &RenderCmd) -> GpuResult<()> {
+        let gl = &self.device.gl;
+        match command {
+            RenderCmd::SetPipeline(p) => {
+                self.pipeline = Some(p.as_webgl()?.inner.clone());
+                self.is_bound = false;
+                self.bound_vertices = None;
+                self.set_pipeline();
+            }
+            RenderCmd::SetBindGroup {
+                group,
+                entries,
+                dynamic_offsets,
+            } => {
+                self.groups
+                    .insert(*group, (entries.clone(), dynamic_offsets.clone()));
+                self.is_bound = false;
+            }
+            RenderCmd::SetVertexBuffer {
+                slot,
+                buffer,
+                offset,
+            } => {
+                self.vertices
+                    .insert(*slot, (buffer.as_webgl()?.clone(), *offset));
+                self.bound_vertices = None;
+            }
+            RenderCmd::SetIndexBuffer {
+                buffer,
+                format,
+                offset,
+            } => self.indices = Some((buffer.as_webgl()?.clone(), *format, *offset)),
+            RenderCmd::SetViewport {
+                x,
+                y,
+                width,
+                height,
+                min_depth,
+                max_depth,
+            } => {
+                let y = if self.is_canvas {
+                    self.size.1 as f32 - *y - *height
+                } else {
+                    *y
+                };
+                nums(gl, "viewport", &[*x, y, *width, *height].map(|n| n as f64));
+                nums(gl, "depthRange", &[*min_depth as f64, *max_depth as f64]);
+            }
+            RenderCmd::SetScissorRect {
+                x,
+                y,
+                width,
+                height,
+            } => {
+                // Without the part that is below the frame.
+                let end = y.saturating_add(*height).min(self.size.1);
+                let top = (*y).min(end);
+                let y = if self.is_canvas {
+                    self.size.1 - end
+                } else {
+                    top
+                };
+                set(gl, GL_SCISSOR_TEST, true);
+                nums(gl, "scissor", &[*x, y, *width, end - top].map(|n| n as f64));
+            }
+            RenderCmd::SetStencilReference(reference) => {
+                self.stencil_reference = *reference;
+                self.set_stencil();
+            }
+            RenderCmd::SetBlendConstant(c) => nums(gl, "blendColor", &[c.r, c.g, c.b, c.a]),
+            RenderCmd::BeginOcclusionQuery { .. } | RenderCmd::EndOcclusionQuery => {
+                return unsupported("queries");
+            }
+            RenderCmd::Draw {
+                vertex_count,
+                instance_count,
+                first_vertex,
+                first_instance,
+            } => self.draw(&DrawCall {
+                count: *vertex_count,
+                instances: *instance_count,
+                first: *first_vertex,
+                base_vertex: 0,
+                first_instance: *first_instance,
+                is_indexed: false,
+            })?,
+            RenderCmd::DrawIndexed {
+                index_count,
+                instance_count,
+                first_index,
+                base_vertex,
+                first_instance,
+            } => self.draw(&DrawCall {
+                count: *index_count,
+                instances: *instance_count,
+                first: *first_index,
+                base_vertex: *base_vertex,
+                first_instance: *first_instance,
+                is_indexed: true,
+            })?,
+            RenderCmd::DrawIndirect {
+                indirect_buffer,
+                indirect_offset,
+            } => {
+                let n = self.indirect(indirect_buffer.as_webgl()?, *indirect_offset, 4)?;
+                self.draw(&DrawCall {
+                    count: n[0],
+                    instances: n[1],
+                    first: n[2],
+                    base_vertex: 0,
+                    first_instance: n[3],
+                    is_indexed: false,
+                })?;
+            }
+            RenderCmd::DrawIndexedIndirect {
+                indirect_buffer,
+                indirect_offset,
+            } => {
+                let n = self.indirect(indirect_buffer.as_webgl()?, *indirect_offset, 5)?;
+                self.draw(&DrawCall {
+                    count: n[0],
+                    instances: n[1],
+                    first: n[2],
+                    base_vertex: n[3] as i32,
+                    first_instance: n[4],
+                    is_indexed: true,
+                })?;
+            }
+        }
+        Ok(())
+    }
+
+    /// The numbers of an indirect draw. WebGL2 has none, so the CPU reads them.
+    fn indirect(&self, buffer: &HalBuffer, offset: u64, count: u64) -> GpuResult<Vec<u32>> {
+        let bytes = self
+            .device
+            .read_buffer_blocking(buffer, offset, count * 4)?;
+        Ok(bytes
+            .chunks_exact(4)
+            .map(|b| u32::from_le_bytes([b[0], b[1], b[2], b[3]]))
+            .collect())
+    }
+
+    fn set_pipeline(&self) {
+        let gl = &self.device.gl;
+        let Some(p) = &self.pipeline else {
+            return;
+        };
+        let _ = gl.call("useProgram", &[p.program.value()]);
+        uniform(
+            gl,
+            "uniform1f",
+            &p.y_flip,
+            if self.is_canvas { 1.0 } else { -1.0 },
+        );
+        let height = if self.is_canvas {
+            self.size.1 as f64
+        } else {
+            0.0
+        };
+        uniform(gl, "uniform1f", &p.fb_height, height);
+        // Passes into textures draw upside down, so there the triangles turn the other way.
+        let is_ccw = (p.front_face == FrontFace::Ccw) == self.is_canvas;
+        nums(gl, "frontFace", &[if is_ccw { GL_CCW } else { GL_CW }]);
+        set(gl, GL_CULL_FACE, p.cull_mode.is_some());
+        match p.cull_mode {
+            Some(Face::Front) => nums(gl, "cullFace", &[GL_FRONT]),
+            Some(Face::Back) => nums(gl, "cullFace", &[GL_BACK]),
+            None => {}
+        }
+        set(gl, GL_BLEND, p.blend.is_some());
+        if let Some(b) = p.blend {
+            let factors = [
+                b.color.src_factor,
+                b.color.dst_factor,
+                b.alpha.src_factor,
+                b.alpha.dst_factor,
+            ];
+            nums(gl, "blendFuncSeparate", &factors.map(gl_blend_factor));
+            let operations = [b.color.operation, b.alpha.operation];
+            nums(gl, "blendEquationSeparate", &operations.map(gl_blend_op));
+        }
+        let channels = [
+            ColorWrites::RED,
+            ColorWrites::GREEN,
+            ColorWrites::BLUE,
+            ColorWrites::ALPHA,
+        ];
+        let _ = gl.call(
+            "colorMask",
+            &channels.map(|c| Value::from(p.write_mask.contains(c))),
+        );
+        set(gl, GL_DEPTH_TEST, p.depth.is_some());
+        if let Some((write, compare)) = p.depth {
+            let _ = gl.call("depthMask", &[Value::from(write)]);
+            nums(gl, "depthFunc", &[gl_compare(compare)]);
+        }
+        set(gl, GL_SAMPLE_ALPHA_TO_COVERAGE, p.alpha_to_coverage);
+        set(gl, GL_STENCIL_TEST, p.stencil.is_some());
+        self.set_stencil();
+    }
+
+    fn set_stencil(&self) {
+        let gl = &self.device.gl;
+        let Some(stencil) = self.pipeline.as_ref().and_then(|p| p.stencil) else {
+            return;
+        };
+        let reference = self.stencil_reference as f64;
+        let side = |face: f64, state: StencilFaceState| {
+            let compare = gl_compare(state.compare);
+            let mask = stencil.read_mask as f64;
+            nums(gl, "stencilFuncSeparate", &[face, compare, reference, mask]);
+            let ops = [state.fail_op, state.depth_fail_op, state.pass_op].map(gl_stencil_op);
+            nums(gl, "stencilOpSeparate", &[face, ops[0], ops[1], ops[2]]);
+        };
+        side(GL_FRONT, stencil.front);
+        side(GL_BACK, stencil.back);
+        nums(gl, "stencilMask", &[stencil.write_mask as f64]);
+    }
+
+    fn draw(&mut self, call: &DrawCall) -> GpuResult<()> {
+        let Some(p) = self.pipeline.clone() else {
+            return Ok(());
+        };
+        if call.count == 0 || call.instances == 0 {
+            return Ok(());
+        }
+        if !self.is_bound {
+            self.bind_groups(&p)?;
+            self.is_bound = true;
+        }
+        let start = (call.base_vertex, call.first_instance);
+        if self.bound_vertices != Some(start) {
+            self.bind_vertices(&p, start)?;
+            self.bound_vertices = Some(start);
+        }
+        let gl = &self.device.gl;
+        uniform(gl, "uniform1i", &p.base_vertex, call.base_vertex as f64);
+        uniform(
+            gl,
+            "uniform1i",
+            &p.first_instance,
+            call.first_instance as f64,
+        );
+        let (count, instances) = (call.count as f64, call.instances as f64);
+        if !call.is_indexed {
+            let args = [p.topology, call.first as f64, count, instances];
+            nums(gl, "drawArraysInstanced", &args);
+            return Ok(());
+        }
+        let Some((buffer, format, offset)) = &self.indices else {
+            return Err(GpuError::Validation(
+                "an indexed draw without an index buffer".to_string(),
+            ));
+        };
+        let _ = gl.call(
+            "bindBuffer",
+            &[Value::from(GL_ELEMENT_ARRAY_BUFFER), buffer.object.value()],
+        );
+        let ty = match format {
+            IndexFormat::Uint16 => GL_UNSIGNED_SHORT,
+            IndexFormat::Uint32 => GL_UNSIGNED_INT,
+        };
+        let at = offset + call.first as u64 * check::index_size(*format);
+        let args = [p.topology, count, ty, at as f64, instances];
+        nums(gl, "drawElementsInstanced", &args);
+        Ok(())
+    }
+
+    /// The resource at a binding, and the dynamic offset if it is a buffer.
+    fn resource(&self, group: u32, binding: u32) -> GpuResult<(&BoundResource, u64)> {
+        if let Some((entries, offsets)) = self.groups.get(&group) {
+            let mut offsets = offsets.iter();
+            for e in entries.iter() {
+                let is_buffer = matches!(e.resource, BoundResource::Buffer { .. });
+                let offset = if is_buffer { offsets.next() } else { None };
+                if e.binding == binding {
+                    return Ok((&e.resource, offset.map_or(0, |o| *o as u64)));
+                }
+            }
+        }
+        Err(GpuError::Validation(
+            format!("nothing is bound at @group({}) @binding({})", group, binding),
+        ))
+    }
+
+    fn bind_groups(&mut self, p: &GlPipeline) -> GpuResult<()> {
+        let gl = &self.device.gl;
+        let mut units = Vec::new();
+        for block in p.uniform_blocks.iter() {
+            let (resource, more) = self.resource(block.group, block.binding)?;
+            let BoundResource::Buffer {
+                buffer,
+                offset,
+                size,
+            } = resource
+            else {
+                return wrong_kind(block.group, block.binding);
+            };
+            let buffer = buffer.as_webgl()?;
+            let start = offset + more;
+            let rest = buffer.size.saturating_sub(start);
+            let len = size.unwrap_or(rest).next_multiple_of(16);
+            let len = len.min(buffer.room.saturating_sub(start));
+            let _ = gl.call(
+                "bindBufferRange",
+                &[
+                    Value::from(GL_UNIFORM_BUFFER),
+                    Value::from(block.slot),
+                    buffer.object.value(),
+                    Value::from(start as f64),
+                    Value::from(len as f64),
+                ],
+            );
+        }
+        for pair in p.samplers.iter() {
+            let (resource, _) = self.resource(pair.tex_group, pair.tex_binding)?;
+            let BoundResource::TextureView(view) = resource else {
+                return wrong_kind(pair.tex_group, pair.tex_binding);
+            };
+            let view = view.as_webgl()?;
+            let Some(texture) = &view.texture else {
+                return unsupported("the canvas as a texture in a shader");
+            };
+            view.check_kind(texture, pair)?;
+            let target = gl_target(texture.kind);
+            nums(gl, "activeTexture", &[GL_TEXTURE0 + pair.unit as f64]);
+            let _ = gl.call(
+                "bindTexture",
+                &[Value::from(target), texture.object.value()],
+            );
+            if texture.mips > 1 {
+                let last = view.base_mip + view.mips - 1;
+                let levels = [
+                    (GL_TEXTURE_BASE_LEVEL, view.base_mip),
+                    (GL_TEXTURE_MAX_LEVEL, last),
+                ];
+                for (name, level) in levels {
+                    nums(gl, "texParameteri", &[target, name, level as f64]);
+                }
+            }
+            units.push((pair.unit, target));
+            let sampler = match (pair.smp_group, pair.smp_binding) {
+                (Some(group), Some(binding)) => match self.resource(group, binding)?.0 {
+                    BoundResource::Sampler(s) => s.as_webgl()?.object.value(),
+                    _ => return wrong_kind(group, binding),
+                },
+                _ => Value::null(),
+            };
+            let _ = gl.call("bindSampler", &[Value::from(pair.unit), sampler]);
+        }
+        for unit in units {
+            if !self.units.contains(&unit) {
+                self.units.push(unit);
+            }
+        }
+        Ok(())
+    }
+
+    /// Binds the vertex buffers. WebGL2 has neither a base vertex nor a first instance, so they
+    /// move the start of the buffers.
+    fn bind_vertices(&mut self, p: &GlPipeline, start: (i32, u32)) -> GpuResult<()> {
+        let gl = &self.device.gl;
+        let mut used = 0u32;
+        for a in p.attrs.iter() {
+            let Some((buffer, base)) = self.vertices.get(&a.slot) else {
+                return Err(GpuError::Validation(
+                    format!("vertex buffer {} is not set", a.slot),
+                ));
+            };
+            let first = if a.step_instance {
+                start.1 as i64
+            } else {
+                start.0 as i64
+            };
+            let offset = (base + a.offset) as i64 + first * a.stride as i64;
+            if offset < 0 {
+                return Err(GpuError::Validation(
+                    format!("base vertex {} is in front of vertex buffer {}", start.0, a.slot),
+                ));
+            }
+            used |= 1 << a.location;
+            let (count, ty, normalized, is_int) = gl_vertex_attr(a.format);
+            let _ = gl.call(
+                "bindBuffer",
+                &[Value::from(GL_ARRAY_BUFFER), buffer.object.value()],
+            );
+            let location = a.location as f64;
+            nums(gl, "enableVertexAttribArray", &[location]);
+            let place = [a.stride as f64, offset as f64];
+            if is_int {
+                let args = [location, count as f64, ty, place[0], place[1]];
+                nums(gl, "vertexAttribIPointer", &args);
+            } else {
+                let _ = gl.call(
+                    "vertexAttribPointer",
+                    &[
+                        Value::from(location),
+                        Value::from(count),
+                        Value::from(ty),
+                        Value::from(normalized),
+                        Value::from(place[0]),
+                        Value::from(place[1]),
+                    ],
+                );
+            }
+            let divisor = if a.step_instance { 1.0 } else { 0.0 };
+            nums(gl, "vertexAttribDivisor", &[location, divisor]);
+        }
+        self.disable_attributes(self.enabled & !used);
+        self.enabled = used;
+        Ok(())
+    }
+
+    fn disable_attributes(&self, mask: u32) {
+        for location in (0..MAX_ATTRIBUTES).filter(|l| mask & (1 << l) != 0) {
+            let gl = &self.device.gl;
+            nums(gl, "disableVertexAttribArray", &[location as f64]);
+        }
+    }
+
+    /// Takes everything out again that would keep a texture from being drawn into, or that would
+    /// change another pass.
+    fn finish(&self) {
+        let gl = &self.device.gl;
+        self.disable_attributes(self.enabled);
+        for (unit, target) in self.units.iter() {
+            nums(gl, "activeTexture", &[GL_TEXTURE0 + *unit as f64]);
+            let _ = gl.call("bindTexture", &[Value::from(*target), Value::null()]);
+            let _ = gl.call("bindSampler", &[Value::from(*unit), Value::null()]);
+        }
+    }
+}
+
+fn wrong_kind<T>(group: u32, binding: u32) -> GpuResult<T> {
+    Err(GpuError::Validation(
+        format!(
+        "the resource at @group({}) @binding({}) is not what the shader wants",
+        group, binding
+    ),
+    ))
+}
+
+/// Sets a uniform, if the program uses it.
+fn uniform(gl: &Value, method: &str, location: &Value, value: f64) {
+    if location.type_of() == Type::Object {
+        let _ = gl.call(method, &[location.clone(), Value::from(value)]);
     }
 }
 
 impl HalBuffer {
     pub(crate) fn write_mapped(&self, offset: u64, data: &[u8]) -> GpuResult<()> {
         check::range("write_mapped", offset, data.len() as u64, self.size)?;
-        if data.is_empty() {
-            return Ok(());
-        }
-        let arr = global()
-            .get("Uint8Array")
-            .new(&[Value::from(data.len() as f64)]);
-        let _ = copy_bytes_to_js(&arr, data);
-        let _ = self.gl.call(
-            "bindBuffer",
-            &[Value::from(self.target), self.buffer.clone()],
-        );
-        let _ = self.gl.call(
-            "bufferSubData",
-            &[Value::from(self.target), Value::from(offset as f64), arr],
-        );
-        let _ = self
-            .gl
-            .call("bindBuffer", &[Value::from(self.target), Value::null()]);
+        self.write(offset, data);
         Ok(())
+    }
+
+    fn write(&self, offset: u64, data: &[u8]) {
+        if data.is_empty() {
+            return;
+        }
+        let gl = &self.object.gl;
+        let target = Value::from(self.target);
+        let _ = gl.call("bindBuffer", &[target.clone(), self.object.value()]);
+        let at = Value::from(offset as f64);
+        let _ = gl.call("bufferSubData", &[target.clone(), at, js_bytes(data)]);
+        let _ = gl.call("bindBuffer", &[target, Value::null()]);
     }
 }
 
@@ -1848,12 +2048,48 @@ impl HalTexture {
         desc: &TextureViewDescriptor,
         range: &ViewRange,
     ) -> GpuResult<HalTextureView> {
+        let format = desc.format.unwrap_or(self.format);
+        if format != self.format {
+            return unsupported("a view with another format than its texture");
+        }
+        if desc.aspect == TextureAspect::StencilOnly {
+            return unsupported("a view of the stencil");
+        }
+        let size = |n: u32| (n >> range.base_mip).max(1);
         Ok(HalTextureView {
-            texture: Some(self.texture.clone()),
-            format: desc.format.unwrap_or(self.format),
-            width: self.width,
-            height: self.height,
+            texture: Some(self.clone()),
+            format,
+            dimension: range.dimension,
+            base_mip: range.base_mip,
+            mips: range.mips,
+            base_layer: range.base_layer,
+            layers: range.layers,
+            width: size(self.size.width),
+            height: size(self.size.height),
         })
+    }
+}
+
+impl HalTextureView {
+    /// The layer that a pass draws into.
+    fn attachment(&self) -> Option<(&HalTexture, u32, u32)> {
+        let texture = self.texture.as_ref()?;
+        Some((texture, self.base_mip, self.base_layer))
+    }
+
+    /// A shader sees a texture of WebGL2 only as a whole, and as what it was made.
+    fn check_kind(&self, texture: &HalTexture, pair: &GlslSamplerBinding) -> GpuResult<()> {
+        let is_whole = texture.kind == GlslTextureKind::D3
+            || self.layers == texture.size.depth_or_array_layers;
+        if pair.kind == texture.kind && is_whole {
+            return Ok(());
+        }
+        unsupported(
+            &format!(
+            "a {:?} view of {} layers of a texture with {} layers in a shader",
+            self.dimension, self.layers, texture.size.depth_or_array_layers
+        ),
+        )
     }
 }
 
@@ -1868,31 +2104,41 @@ impl HalSurface {
 
     pub(crate) fn configure(
         &mut self,
-        _device: &HalDevice,
+        device: &HalDevice,
         config: &SurfaceConfiguration,
     ) -> GpuResult<()> {
-        self.width = config.width.max(1);
-        self.height = config.height.max(1);
-        let _ = self.gl.call(
-            "viewport",
-            &[
-                Value::from(0.0),
-                Value::from(0.0),
-                Value::from(self.width as f64),
-                Value::from(self.height as f64),
-            ],
-        );
+        if !matches!(config.format, TextureFormat::Rgba8Unorm | TextureFormat::Bgra8Unorm) {
+            return unsupported(&format!("a surface of {:?}", config.format));
+        }
+        if let Some(canvas) = &self.canvas {
+            let drawn = device.gl.get("canvas");
+            if drawn.type_of() == Type::Object && !drawn.equal(canvas) {
+                return Err(GpuError::SurfaceError(
+                    "a WebGL2 device draws only to the canvas of its adapter; create the surface first"
+                        .to_string(),
+                ));
+            }
+            // The frames have the size of the canvas.
+            for (name, size) in [("width", config.width), ("height", config.height)] {
+                if canvas.get(name).float() != size as f64 {
+                    canvas.set(name, size as f64);
+                }
+            }
+        }
+        self.gl = Some(device.gl.clone());
         Ok(())
     }
 
     pub(crate) fn get_current_texture(&self) -> GpuResult<HalSurfaceTexture> {
-        let gw = self.gl.get("drawingBufferWidth").float() as u32;
-        let gh = self.gl.get("drawingBufferHeight").float() as u32;
-        let w = if gw > 0 { gw } else { self.width.max(1) };
-        let h = if gh > 0 { gh } else { self.height.max(1) };
+        let Some(gl) = &self.gl else {
+            return Err(GpuError::SurfaceError(
+                "the surface is not configured".to_string(),
+            ));
+        };
+        let read = |name: &str| (gl.get(name).float() as u32).max(1);
         Ok(HalSurfaceTexture {
-            width: w,
-            height: h,
+            width: read("drawingBufferWidth"),
+            height: read("drawingBufferHeight"),
         })
     }
 }
@@ -1902,6 +2148,11 @@ impl HalSurfaceTexture {
         HalTextureView {
             texture: None,
             format,
+            dimension: TextureViewDimension::D2,
+            base_mip: 0,
+            mips: 1,
+            base_layer: 0,
+            layers: 1,
             width: self.width,
             height: self.height,
         }
@@ -1909,6 +2160,14 @@ impl HalSurfaceTexture {
 
     pub(crate) fn present(self) -> GpuResult<()> {
         Ok(())
+    }
+}
+
+#[cfg(not(feature = "webgpu"))]
+impl HalTexture {
+    #[inline]
+    pub(crate) fn as_webgl(&self) -> GpuResult<&HalTexture> {
+        Ok(self)
     }
 }
 

@@ -3,6 +3,12 @@
 
 use gpu::*;
 
+/// Whether the tests run in a browser.
+#[cfg(target_arch = "wasm32")]
+const IS_WEB: bool = true;
+#[cfg(not(target_arch = "wasm32"))]
+const IS_WEB: bool = false;
+
 fn device() -> Option<(Device, Queue)> {
     let instance = Instance::new(Backends::PRIMARY);
     let adapter = instance.request_adapter(&RequestAdapterOptions::default());
@@ -229,9 +235,14 @@ fn queue_writes_are_ordered_with_submits() {
     run(&device, &queue, &pipeline, &groups);
     queue.write_buffer(&input, 0, &2u32.to_le_bytes()).unwrap();
     // Not a whole word: it has to wait for the pass too.
-    queue.write_buffer(&input, 5, &[7]).unwrap();
+    let odd = queue.write_buffer(&input, 5, &[7]);
     assert_eq!(read(&device, &output, 1), [1]);
-    assert_eq!(read(&device, &input, 2), [2, 0x700]);
+    // The browser writes only whole words.
+    if IS_WEB {
+        assert!(odd.is_err());
+    } else {
+        assert_eq!(read(&device, &input, 2), [2, 0x700]);
+    }
 }
 
 #[test]
@@ -501,6 +512,8 @@ fn bindings_of_all_groups_keep_apart() {
     assert_eq!(read(&device, &second[1], 1), [1023]);
 }
 
+// Browsers may round timestamps to zero.
+#[cfg(not(target_arch = "wasm32"))]
 #[test]
 fn timestamps_are_taken_around_the_passes() {
     let Some((device, queue)) = device() else {
@@ -550,6 +563,8 @@ fn timestamps_are_taken_around_the_passes() {
     assert!(t[0] != 0 && t[1] > t[0] && t[2] > t[1], "{:?}", t);
 }
 
+// WebGPU has one occlusion set in a pass.
+#[cfg(not(target_arch = "wasm32"))]
 #[test]
 fn a_pass_fills_several_occlusion_sets() {
     let Some((device, queue)) = device() else {
@@ -633,6 +648,8 @@ fn a_pass_fills_several_occlusion_sets() {
 }
 
 /// The values of expressions, computed on the device. The statements stand in front of each.
+// This is about our translators, which WebGPU does without.
+#[cfg(not(target_arch = "wasm32"))]
 #[test]
 fn shaders_compute_what_wgsl_says() {
     let Some((device, queue)) = device() else {
