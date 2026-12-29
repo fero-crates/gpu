@@ -9,6 +9,7 @@ use std::{
 };
 
 use crate::{
+    check,
     error::{GpuError, GpuResult},
     hal::{
         BoundEntry, BoundResource, ComputeCmd, RecordedCommand, RenderCmd, VERTEX_BUFFER_SLOT_BASE,
@@ -1621,16 +1622,7 @@ impl HalDevice {
         offset: u64,
         data: &[u8],
     ) -> GpuResult<()> {
-        if offset + (data.len() as u64) > buffer.size {
-            return Err(GpuError::Validation(
-                format!(
-                "write_buffer out of bounds: offset {} + len {} > buffer size {}",
-                offset,
-                data.len(),
-                buffer.size
-            ),
-            ));
-        }
+        check::range("write_buffer", offset, data.len() as u64, buffer.size)?;
         if data.is_empty() {
             return Ok(());
         }
@@ -1691,14 +1683,7 @@ impl HalDevice {
         offset: u64,
         size: u64,
     ) -> GpuResult<Vec<u8>> {
-        if offset + size > buffer.size {
-            return Err(GpuError::Validation(
-                format!(
-                "read_buffer_blocking out of bounds: offset {} + size {} > buffer size {}",
-                offset, size, buffer.size
-            ),
-            ));
-        }
+        check::range("read_blocking", offset, size, buffer.size)?;
         if !buffer.is_shared {
             return Err(GpuError::Validation(
                 "buffer must include BufferUsages::MAP_READ to read back on CPU".to_string(),
@@ -2815,11 +2800,7 @@ impl HalBuffer {
                 "cannot write directly to a private GPU buffer; use queue.write_buffer".to_string(),
             ));
         }
-        if offset + (data.len() as u64) > self.size {
-            return Err(GpuError::Validation(
-                "write_mapped out of bounds".to_string(),
-            ));
-        }
+        check::range("write_mapped", offset, data.len() as u64, self.size)?;
         if data.is_empty() {
             return Ok(());
         }

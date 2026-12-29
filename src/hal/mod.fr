@@ -184,6 +184,8 @@ pub(crate) struct BoundEntry {
     #[allow(dead_code)]
     pub(crate) ty: BindingType,
     pub(crate) resource: BoundResource,
+    /// Largest dynamic offset that keeps the bound range inside its buffer.
+    pub(crate) dynamic_room: u64,
 }
 
 /// Recorded color attachment for a render pass.

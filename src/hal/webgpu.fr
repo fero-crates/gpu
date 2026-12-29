@@ -8,7 +8,7 @@
 use std::js::{FromJs, Promise, Type, Value, copy_bytes_to_fero, copy_bytes_to_js, global};
 
 use crate::{
-    BindGroupLayout, PipelineLayout,
+    BindGroupLayout, PipelineLayout, check,
     error::{GpuError, GpuResult},
     hal::{BoundEntry, BoundResource, ComputeCmd, RecordedCommand, RenderCmd},
     types::{
@@ -836,11 +836,7 @@ impl HalDevice {
         offset: u64,
         data: &[u8],
     ) -> GpuResult<()> {
-        if offset + data.len() as u64 > buffer.size {
-            return Err(GpuError::Validation(
-                "write_buffer out of bounds".to_string(),
-            ));
-        }
+        check::range("write_buffer", offset, data.len() as u64, buffer.size)?;
         let arr = global()
             .get("Uint8Array")
             .new(&[Value::from(data.len() as f64)]);
@@ -899,11 +895,7 @@ impl HalDevice {
         offset: u64,
         size: u64,
     ) -> GpuResult<Vec<u8>> {
-        if offset + size > buffer.size {
-            return Err(GpuError::Validation(
-                "read_buffer_blocking out of bounds".to_string(),
-            ));
-        }
+        check::range("read_blocking", offset, size, buffer.size)?;
         if size == 0 {
             return Ok(Vec::new());
         }
@@ -1498,11 +1490,7 @@ impl HalDevice {
 
 impl HalBuffer {
     pub(crate) fn write_mapped(&self, offset: u64, data: &[u8]) -> GpuResult<()> {
-        if offset + data.len() as u64 > self.size {
-            return Err(GpuError::Validation(
-                "write_mapped out of bounds".to_string(),
-            ));
-        }
+        check::range("write_mapped", offset, data.len() as u64, self.size)?;
         if data.is_empty() {
             return Ok(());
         }

@@ -11,6 +11,7 @@ use std::{
 };
 
 use crate::{
+    check,
     error::{GpuError, GpuResult},
     hal::{BoundEntry, BoundResource, ComputeCmd, RecordedCommand, RenderCmd},
     types::{
@@ -4171,11 +4172,7 @@ impl HalDevice {
         offset: u64,
         data: &[u8],
     ) -> GpuResult<()> {
-        if offset + data.len() as u64 > buffer.inner.size {
-            return Err(GpuError::Validation(
-                "write_buffer out of bounds".to_string(),
-            ));
-        }
+        check::range("write_buffer", offset, data.len() as u64, buffer.inner.size)?;
         if data.is_empty() {
             return Ok(());
         }
@@ -4233,11 +4230,7 @@ impl HalDevice {
         offset: u64,
         size: u64,
     ) -> GpuResult<Vec<u8>> {
-        if offset + size > buffer.inner.size {
-            return Err(GpuError::Validation(
-                "read_buffer_blocking out of bounds".to_string(),
-            ));
-        }
+        check::range("read_blocking", offset, size, buffer.inner.size)?;
         if !buffer.inner.host_visible {
             return Err(GpuError::Validation(
                 "buffer must include BufferUsages::MAP_READ to read back on CPU".to_string(),
@@ -5472,11 +5465,7 @@ impl HalDevice {
 
 impl HalBuffer {
     pub(crate) fn write_mapped(&self, offset: u64, data: &[u8]) -> GpuResult<()> {
-        if offset + data.len() as u64 > self.inner.size {
-            return Err(GpuError::Validation(
-                "write_mapped out of bounds".to_string(),
-            ));
-        }
+        check::range("write_mapped", offset, data.len() as u64, self.inner.size)?;
         if !self.inner.host_visible {
             return Err(GpuError::Validation(
                 "cannot map device-local Vulkan buffer directly".to_string(),

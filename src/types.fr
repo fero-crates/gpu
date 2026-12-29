@@ -940,6 +940,10 @@ impl Extent3d {
             depth_or_array_layers: 1,
         }
     }
+
+    pub(crate) const fn is_empty(self) -> bool {
+        self.width == 0 || self.height == 0 || self.depth_or_array_layers == 0
+    }
 }
 
 impl Default for Extent3d {
@@ -1578,7 +1582,8 @@ pub struct TexelCopyBufferLayout {
     pub offset: u64,
     /// Bytes per row of texels (`None` for single-row copies).
     pub bytes_per_row: Option<u32>,
-    /// Number of rows per 2D image slice (`None` for single-slice copies).
+    /// Number of rows per 2D image slice (`None` for single-slice copies). For compressed
+    /// formats these are rows of blocks.
     pub rows_per_image: Option<u32>,
 }
 

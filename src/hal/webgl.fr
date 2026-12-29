@@ -14,6 +14,7 @@ use std::{
 };
 
 use crate::{
+    check,
     error::{GpuError, GpuResult},
     hal::{BoundEntry, BoundResource, RecordedCommand, RenderCmd},
     shader::{GlslSamplerBinding, GlslUniformBlock, compile_wgsl_to_glsl_stage},
@@ -1017,11 +1018,7 @@ impl HalDevice {
         if data.is_empty() {
             return Ok(());
         }
-        if offset + (data.len() as u64) > buffer.size {
-            return Err(GpuError::Validation(
-                "write_buffer out of bounds".to_string(),
-            ));
-        }
+        check::range("write_buffer", offset, data.len() as u64, buffer.size)?;
         let arr = global()
             .get("Uint8Array")
             .new(&[Value::from(data.len() as f64)]);
@@ -1821,6 +1818,7 @@ impl HalDevice {
 
 impl HalBuffer {
     pub(crate) fn write_mapped(&self, offset: u64, data: &[u8]) -> GpuResult<()> {
+        check::range("write_mapped", offset, data.len() as u64, self.size)?;
         if data.is_empty() {
             return Ok(());
         }

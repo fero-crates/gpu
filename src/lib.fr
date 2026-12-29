@@ -65,6 +65,7 @@
 
 #![deny(missing_docs)]
 
+mod check;
 mod error;
 mod hal;
 mod shader;
@@ -99,12 +100,15 @@ pub use types::{
     TlasInstance, VertexAttribute, VertexBufferLayout, VertexFormat, VertexState, VertexStepMode,
 };
 
-use crate::hal::{
-    BlasGeometryBuildRecord, BoundEntry, BoundResource, ColorAttachmentRecord, ComputeCmd,
-    DepthStencilAttachmentRecord, HalAdapter, HalBlas, HalBuffer, HalComputePipeline, HalDevice,
-    HalInstance, HalQuerySet, HalRenderPipeline, HalSampler, HalShaderModule, HalSurface,
-    HalSurfaceTexture, HalTexture, HalTextureView, HalTlas, RecordedCommand, RenderCmd,
-    TlasInstanceBuildRecord, validate_bind_group_entries,
+use crate::{
+    check::{PassState, TextureShape},
+    hal::{
+        BlasGeometryBuildRecord, BoundEntry, BoundResource, ColorAttachmentRecord, ComputeCmd,
+        DepthStencilAttachmentRecord, HalAdapter, HalBlas, HalBuffer, HalComputePipeline,
+        HalDevice, HalInstance, HalQuerySet, HalRenderPipeline, HalSampler, HalShaderModule,
+        HalSurface, HalSurfaceTexture, HalTexture, HalTextureView, HalTlas, RecordedCommand,
+        RenderCmd, TlasInstanceBuildRecord, validate_bind_group_entries,
+    },
 };
 
 // ---------------------------------------------------------------------------
@@ -154,6 +158,7 @@ impl Instance {
         Ok(Surface {
             inner,
             format: TextureFormat::Bgra8UnormSrgb,
+            usage: TextureUsages::RENDER_ATTACHMENT,
         })
     }
 }
@@ -212,6 +217,7 @@ impl Device {
     }
     /// Allocates an uninitialized GPU [`Buffer`].
     pub fn create_buffer(&self, desc: &BufferDescriptor) -> GpuResult<Buffer> {
+        check::buffer(desc)?;
         let inner = self.inner.create_buffer(desc)?;
         Ok(Buffer {
             inner,
@@ -240,6 +246,7 @@ impl Device {
 
     /// Allocates a GPU [`Texture`].
     pub fn create_texture(&self, desc: &TextureDescriptor) -> GpuResult<Texture> {
+        check::texture(desc)?;
         let inner = self.inner.create_texture(desc)?;
         Ok(Texture {
             inner,
@@ -274,6 +281,7 @@ impl Device {
     ) -> RenderBundleEncoder {
         RenderBundleEncoder {
             commands: Vec::new(),
+            state: PassState::default(),
             validation_error: None,
         }
     }
@@ -303,6 +311,21 @@ impl Device {
     /// Creates a [`BindGroup`] binding concrete buffers, textures, and samplers to a layout.
     pub fn create_bind_group(&self, desc: &BindGroupDescriptor) -> GpuResult<BindGroup> {
         let mut bound = Vec::with_capacity(desc.entries.len());
+        for slot in desc.layout.entries.iter() {
+            let n = desc
+                .entries
+                .iter()
+                .filter(|e| e.binding == slot.binding)
+                .count();
+            if n != 1 {
+                return Err(GpuError::Validation(
+                    format!(
+                    "binding {} of the BindGroupLayout has {n} entries in the BindGroup",
+                    slot.binding
+                ),
+                ));
+            }
+        }
         for entry in desc.entries.iter() {
             let (visibility, ty) = validate_bind_group_entries(&desc.layout.entries, entry.binding)
                 .ok_or_else(|| {
@@ -313,6 +336,7 @@ impl Device {
                         ),
                     )
                 })?;
+            let dynamic_room = check_binding(entry.binding, &ty, &entry.resource)?;
             let resource = match &entry.resource {
                 BindingResource::Buffer {
                     buffer,
@@ -342,6 +366,7 @@ impl Device {
                 visibility,
                 ty,
                 resource,
+                dynamic_room,
             });
         }
         Ok(BindGroup {
@@ -371,7 +396,10 @@ impl Device {
         desc: &RenderPipelineDescriptor,
     ) -> GpuResult<RenderPipeline> {
         let inner = self.inner.create_render_pipeline(desc)?;
-        Ok(RenderPipeline { inner })
+        Ok(RenderPipeline {
+            inner,
+            required_groups: required_groups(desc.layout),
+        })
     }
 
     /// Creates a [`ComputePipeline`].
@@ -380,7 +408,10 @@ impl Device {
         desc: &ComputePipelineDescriptor,
     ) -> GpuResult<ComputePipeline> {
         let inner = self.inner.create_compute_pipeline(desc)?;
-        Ok(ComputePipeline { inner })
+        Ok(ComputePipeline {
+            inner,
+            required_groups: required_groups(desc.layout),
+        })
     }
 
     /// Creates a new [`CommandEncoder`] to record copy, render, and compute commands.
@@ -411,6 +442,7 @@ impl Queue {
                 "write_buffer requires BufferUsages::COPY_DST".to_string(),
             ));
         }
+        check::range("write_buffer", offset, data.len() as u64, buffer.size)?;
         self.inner.write_buffer(&buffer.inner, offset, data)
     }
 
@@ -426,6 +458,18 @@ impl Queue {
             return Err(GpuError::Validation(
                 "write_texture requires TextureUsages::COPY_DST".to_string(),
             ));
+        }
+        let shape = dst.texture.shape();
+        check::texture_region("write_texture", &shape, dst.mip_level, dst.origin, size)?;
+        check::texture_data(
+            "write_texture",
+            shape.format,
+            &layout,
+            size,
+            data.len() as u64,
+        )?;
+        if size.is_empty() {
+            return Ok(());
         }
         self.inner.write_texture(
             &dst.texture.inner,
@@ -543,11 +587,13 @@ impl Buffer {
 
     /// Writes `data` directly into a CPU-accessible buffer at `offset`.
     pub fn write_mapped(&self, offset: u64, data: &[u8]) -> GpuResult<()> {
+        check::range("write_mapped", offset, data.len() as u64, self.size)?;
         self.inner.write_mapped(offset, data)
     }
 
     /// Waits for pending GPU work to complete and reads `size` bytes starting at `offset`.
     pub fn read_blocking(&self, device: &Device, offset: u64, size: u64) -> GpuResult<Vec<u8>> {
+        check::range("read_blocking", offset, size, self.size)?;
         device.inner.read_buffer_blocking(&self.inner, offset, size)
     }
 
@@ -640,12 +686,14 @@ impl QuerySet {
 #[derive(Clone)]
 pub struct RenderBundle {
     commands: Arc<Vec<RenderCmd>>,
+    state: PassState,
     validation_error: Option<String>,
 }
 
 /// Encoder used to pre-record reusable draw calls into a [`RenderBundle`].
 pub struct RenderBundleEncoder {
     commands: Vec<RenderCmd>,
+    state: PassState,
     validation_error: Option<String>,
 }
 
@@ -658,17 +706,14 @@ impl RenderBundleEncoder {
 
     /// Sets the active [`RenderPipeline`].
     pub fn set_pipeline(&mut self, pipeline: &RenderPipeline) {
+        self.state.set_pipeline(pipeline.required_groups);
         self.commands
             .push(RenderCmd::SetPipeline(pipeline.inner.clone()));
     }
 
     /// Binds a [`BindGroup`] to `index` (`@group(index)`).
     pub fn set_bind_group(&mut self, index: u32, bind_group: &BindGroup) {
-        self.commands.push(RenderCmd::SetBindGroup {
-            group: index,
-            entries: bind_group.entries.clone(),
-            dynamic_offsets: Vec::new(),
-        });
+        self.set_bind_group_with_offsets(index, bind_group, &[]);
     }
 
     /// Binds a [`BindGroup`] to `index` with per-buffer dynamic byte offsets.
@@ -678,6 +723,11 @@ impl RenderBundleEncoder {
         bind_group: &BindGroup,
         dynamic_offsets: &[u32],
     ) {
+        if let Err(msg) = check_dynamic_offsets(&bind_group.entries, dynamic_offsets) {
+            self.record_error(&msg);
+            return;
+        }
+        self.state.set_group(index);
         self.commands.push(RenderCmd::SetBindGroup {
             group: index,
             entries: bind_group.entries.clone(),
@@ -693,6 +743,10 @@ impl RenderBundleEncoder {
             );
             return;
         }
+        if offset > buffer.size {
+            self.record_error("set_vertex_buffer offset is outside the buffer");
+            return;
+        }
         self.commands.push(RenderCmd::SetVertexBuffer {
             slot,
             buffer: buffer.inner.clone(),
@@ -706,6 +760,11 @@ impl RenderBundleEncoder {
             self.record_error("RenderBundleEncoder::set_index_buffer requires BufferUsages::INDEX");
             return;
         }
+        if offset > buffer.size || offset % check::index_size(format) != 0 {
+            self.record_error("set_index_buffer offset is outside the buffer or not aligned");
+            return;
+        }
+        self.state.set_index_buffer(format, offset, buffer.size);
         self.commands.push(RenderCmd::SetIndexBuffer {
             buffer: buffer.inner.clone(),
             format,
@@ -732,6 +791,7 @@ impl RenderBundleEncoder {
         first_vertex: u32,
         first_instance: u32,
     ) {
+        self.state.draw();
         self.commands.push(RenderCmd::Draw {
             vertex_count,
             instance_count,
@@ -749,6 +809,12 @@ impl RenderBundleEncoder {
         base_vertex: i32,
         first_instance: u32,
     ) {
+        let end = if index_count == 0 || instance_count == 0 {
+            0
+        } else {
+            first_index as u64 + index_count as u64
+        };
+        self.state.draw_indexed(end);
         self.commands.push(RenderCmd::DrawIndexed {
             index_count,
             instance_count,
@@ -764,6 +830,11 @@ impl RenderBundleEncoder {
             self.record_error("RenderBundleEncoder::draw_indirect requires BufferUsages::INDIRECT");
             return;
         }
+        if !indirect_ok(indirect_buffer, indirect_offset, 16) {
+            self.record_error("draw_indirect offset is outside the buffer or not a multiple of 4");
+            return;
+        }
+        self.state.draw();
         self.commands.push(RenderCmd::DrawIndirect {
             indirect_buffer: indirect_buffer.inner.clone(),
             indirect_offset,
@@ -778,6 +849,13 @@ impl RenderBundleEncoder {
             );
             return;
         }
+        if !indirect_ok(indirect_buffer, indirect_offset, 20) {
+            self.record_error(
+                "draw_indexed_indirect offset is outside the buffer or not a multiple of 4",
+            );
+            return;
+        }
+        self.state.draw_indexed(0);
         self.commands.push(RenderCmd::DrawIndexedIndirect {
             indirect_buffer: indirect_buffer.inner.clone(),
             indirect_offset,
@@ -788,6 +866,7 @@ impl RenderBundleEncoder {
     pub fn finish(self, _desc: &RenderBundleDescriptor) -> RenderBundle {
         RenderBundle {
             commands: Arc::new(self.commands),
+            state: self.state,
             validation_error: self.validation_error,
         }
     }
@@ -848,9 +927,27 @@ impl Texture {
     }
 
     /// Creates a [`TextureView`] referencing a subresource of this texture.
+    ///
+    /// Without a `dimension` the view has the dimension of the texture: a 2D texture with more
+    /// than one layer gives a [`TextureViewDimension::D2Array`] view, unless `array_layer_count`
+    /// is `Some(1)`.
     pub fn create_view(&self, desc: &TextureViewDescriptor) -> GpuResult<TextureView> {
+        check::view(&self.shape(), desc)?;
         let inner = self.inner.create_view(desc)?;
-        Ok(TextureView { inner })
+        Ok(TextureView {
+            inner,
+            usage: self.usage,
+            is_depth: self.format.is_depth_stencil(),
+        })
+    }
+
+    fn shape(&self) -> TextureShape {
+        TextureShape {
+            size: self.size,
+            format: self.format,
+            dimension: self.dimension,
+            mip_level_count: self.mip_level_count,
+        }
     }
 
     /// Generates a full box-filtered RGBA8 mipmap chain starting at `(width, height)` down to
@@ -934,6 +1031,8 @@ impl Texture {
 #[derive(Clone)]
 pub struct TextureView {
     inner: HalTextureView,
+    usage: TextureUsages,
+    is_depth: bool,
 }
 
 /// Texture sampler state defining filtering and address wrapping behavior.
@@ -972,17 +1071,136 @@ pub struct ShaderModule {
 #[derive(Clone)]
 pub struct RenderPipeline {
     inner: HalRenderPipeline,
+    required_groups: u64,
 }
 
 /// Compiled compute pipeline state.
 #[derive(Clone)]
 pub struct ComputePipeline {
     inner: HalComputePipeline,
+    required_groups: u64,
 }
 
 // ---------------------------------------------------------------------------
 // Command Recording & Passes
 // ---------------------------------------------------------------------------
+
+/// Bit mask of the groups that must be set before a draw: those with at least one binding.
+fn required_groups(layout: Option<&PipelineLayout>) -> u64 {
+    let mut mask = 0u64;
+    if let Some(layout) = layout {
+        for (i, group) in layout.layouts.iter().enumerate() {
+            if !group.entries.is_empty() {
+                mask |= 1u64.checked_shl(i as u32).unwrap_or(0);
+            }
+        }
+    }
+    mask
+}
+
+/// Checks a resource against its slot. Returns the largest dynamic offset that keeps the bound
+/// range inside the buffer.
+fn check_binding(binding: u32, ty: &BindingType, resource: &BindingResource) -> GpuResult<u64> {
+    let fail = |msg: &str| Err(GpuError::Validation(format!("binding {binding}: {msg}")));
+    let check_usage = |buffer: &Buffer, ty: BufferBindingType| {
+        let (usage, name) = match ty {
+            BufferBindingType::Uniform => (BufferUsages::UNIFORM, "UNIFORM"),
+            _ => (BufferUsages::STORAGE, "STORAGE"),
+        };
+        if buffer.usage.contains(usage) {
+            Ok(())
+        } else {
+            fail(&format!("the buffer needs BufferUsages::{name}")).map(|_: u64| ())
+        }
+    };
+    let check_view = |view: &TextureView, usage: TextureUsages, name: &str| {
+        if view.usage.contains(usage) {
+            Ok(())
+        } else {
+            fail(&format!("the texture needs TextureUsages::{name}")).map(|_: u64| ())
+        }
+    };
+    match (ty, resource) {
+        (
+            BindingType::Buffer { ty },
+            BindingResource::Buffer {
+                buffer,
+                offset,
+                size,
+            },
+        ) => {
+            check_usage(buffer, *ty)?;
+            let len = size.unwrap_or(buffer.size.saturating_sub(*offset));
+            if len == 0 || !check::range_ok(*offset, len, buffer.size) {
+                return fail(
+                    &format!(
+                    "{len} bytes at offset {offset} do not fit in the buffer of {} bytes",
+                    buffer.size
+                ),
+                );
+            }
+            // A range without a size reaches to the end of the buffer wherever it starts.
+            Ok(match size {
+                Some(size) => buffer.size - offset - size,
+                None => len - 1,
+            })
+        }
+        (BindingType::Sampler(_), BindingResource::Sampler(_)) => Ok(0),
+        (BindingType::Texture { .. }, BindingResource::TextureView(view)) => {
+            check_view(view, TextureUsages::TEXTURE_BINDING, "TEXTURE_BINDING")?;
+            Ok(0)
+        }
+        (BindingType::StorageTexture { .. }, BindingResource::TextureView(view)) => {
+            check_view(view, TextureUsages::STORAGE_BINDING, "STORAGE_BINDING")?;
+            Ok(0)
+        }
+        (BindingType::TextureArray { count, .. }, BindingResource::TextureViewArray(views)) => {
+            if views.len() > *count as usize {
+                return fail(&format!("{} views for an array of {count}", views.len()));
+            }
+            for view in views.iter() {
+                check_view(view, TextureUsages::TEXTURE_BINDING, "TEXTURE_BINDING")?;
+            }
+            Ok(0)
+        }
+        (BindingType::BufferArray { ty, count }, BindingResource::BufferArray(buffers)) => {
+            if buffers.len() > *count as usize {
+                return fail(&format!("{} buffers for an array of {count}", buffers.len()));
+            }
+            for buffer in buffers.iter() {
+                check_usage(buffer, *ty)?;
+            }
+            Ok(0)
+        }
+        (BindingType::AccelerationStructure, BindingResource::AccelerationStructure(_)) => Ok(0),
+        _ => fail(&format!("the resource does not match the layout's {ty:?}")),
+    }
+}
+
+/// Checks the dynamic offsets of a bind group: one for each buffer, in the order of the entries.
+fn check_dynamic_offsets(entries: &[BoundEntry], offsets: &[u32]) -> Result<(), String> {
+    let mut left = offsets.iter();
+    for e in entries.iter() {
+        if !matches!(e.resource, BoundResource::Buffer { .. }) {
+            continue;
+        }
+        let Some(&offset) = left.next() else { break };
+        if offset as u64 > e.dynamic_room {
+            return Err(format!(
+                "dynamic offset {offset} moves binding {} past the end of its buffer",
+                e.binding
+            ));
+        }
+    }
+    if left.next().is_some() {
+        return Err("more dynamic offsets than buffers in the bind group".to_string());
+    }
+    Ok(())
+}
+
+fn indirect_ok(buffer: &Buffer, offset: u64, len: u64) -> bool {
+    offset % 4 == 0 && check::range_ok(offset, len, buffer.size)
+}
 
 /// Records GPU copy commands, render passes, and compute passes into a [`CommandBuffer`].
 pub struct CommandEncoder {
@@ -994,6 +1212,34 @@ impl CommandEncoder {
     fn record_error(&mut self, msg: &str) {
         if self.validation_error.is_none() {
             self.validation_error = Some(msg.to_string());
+        }
+    }
+
+    /// Checks the texture region and the buffer range of a copy. An empty copy is no error, but
+    /// there is nothing to record for it either.
+    fn copy_ok(
+        &mut self,
+        what: &str,
+        texture: &TexelCopyTextureInfo,
+        buffer: Option<&TexelCopyBufferInfo>,
+        size: Extent3d,
+    ) -> bool {
+        let shape = texture.texture.shape();
+        let mut result =
+            check::texture_region(what, &shape, texture.mip_level, texture.origin, size);
+        if let (Ok(()), Some(b)) = (&result, buffer) {
+            result = check::texture_data(what, shape.format, &b.layout, size, b.buffer.size);
+        }
+        match result {
+            Ok(()) => !size.is_empty(),
+            Err(GpuError::Validation(msg)) => {
+                self.record_error(&msg);
+                false
+            }
+            Err(e) => {
+                self.record_error(&e.to_string());
+                false
+            }
         }
     }
 
@@ -1014,7 +1260,8 @@ impl CommandEncoder {
             self.record_error("copy_buffer_to_buffer destination requires BufferUsages::COPY_DST");
             return;
         }
-        if src_offset.saturating_add(size) > src.size || dst_offset.saturating_add(size) > dst.size
+        if !check::range_ok(src_offset, size, src.size)
+            || !check::range_ok(dst_offset, size, dst.size)
         {
             self.record_error("copy_buffer_to_buffer range exceeds buffer size");
             return;
@@ -1045,6 +1292,9 @@ impl CommandEncoder {
             );
             return;
         }
+        if !self.copy_ok("copy_buffer_to_texture", &dst, Some(&src), size) {
+            return;
+        }
         self.commands.push(RecordedCommand::CopyBufferToTexture {
             src: src.buffer.inner.clone(),
             src_layout: src.layout,
@@ -1068,6 +1318,9 @@ impl CommandEncoder {
         }
         if !dst.buffer.usage.contains(BufferUsages::COPY_DST) {
             self.record_error("copy_texture_to_buffer destination requires BufferUsages::COPY_DST");
+            return;
+        }
+        if !self.copy_ok("copy_texture_to_buffer", &src, Some(&dst), size) {
             return;
         }
         self.commands.push(RecordedCommand::CopyTextureToBuffer {
@@ -1097,6 +1350,18 @@ impl CommandEncoder {
             );
             return;
         }
+        if src.texture.format.block_copy_size() != dst.texture.format.block_copy_size()
+            || src.texture.format.block_dimensions() != dst.texture.format.block_dimensions()
+            || src.texture.format.is_depth_stencil() != dst.texture.format.is_depth_stencil()
+        {
+            self.record_error("copy_texture_to_texture needs textures of matching formats");
+            return;
+        }
+        if !self.copy_ok("copy_texture_to_texture source", &src, None, size)
+            || !self.copy_ok("copy_texture_to_texture destination", &dst, None, size)
+        {
+            return;
+        }
         self.commands.push(RecordedCommand::CopyTextureToTexture {
             src: src.texture.inner.clone(),
             src_mip: src.mip_level,
@@ -1108,9 +1373,30 @@ impl CommandEncoder {
         });
     }
 
+    fn check_attachment(&mut self, view: &TextureView, depth: bool) {
+        if !view.usage.contains(TextureUsages::RENDER_ATTACHMENT) {
+            self.record_error("a render pass attachment requires TextureUsages::RENDER_ATTACHMENT");
+        } else if view.is_depth != depth {
+            self.record_error(
+                "a depth texture must be the depth-stencil attachment, and only a depth texture",
+            );
+        }
+    }
+
     /// Begins recording a graphics [`RenderPass`]. Drop the returned pass to finish it.
     pub fn begin_render_pass(&mut self, desc: &RenderPassDescriptor) -> RenderPass {
+        if desc.color_attachments.len() > 8 {
+            self.record_error("a render pass can have at most 8 color attachments");
+        }
         let mut color_attachments = Vec::with_capacity(desc.color_attachments.len());
+        for a in desc.color_attachments.iter() {
+            for view in [Some(a.view), a.resolve_target].into_iter().flatten() {
+                self.check_attachment(view, false);
+            }
+        }
+        if let Some(ref ds) = desc.depth_stencil_attachment {
+            self.check_attachment(ds.view, true);
+        }
         for a in desc.color_attachments.iter() {
             let resolve_target = a.resolve_target.map(|rt| rt.inner.clone());
             color_attachments.push(ColorAttachmentRecord {
@@ -1135,6 +1421,7 @@ impl CommandEncoder {
             color_attachments,
             depth_stencil_attachment,
             commands: Vec::new(),
+            state: PassState::default(),
         }
     }
 
@@ -1143,6 +1430,7 @@ impl CommandEncoder {
         ComputePass {
             encoder: self,
             commands: Vec::new(),
+            state: PassState::default(),
         }
     }
 
@@ -1181,7 +1469,7 @@ impl CommandEncoder {
             return;
         }
         let byte_size = (query_count as u64).saturating_mul(8);
-        if destination_offset.saturating_add(byte_size) > destination.size {
+        if !check::range_ok(destination_offset, byte_size, destination.size) {
             self.record_error("resolve_query_set destination range exceeds buffer size");
             return;
         }
@@ -1265,22 +1553,20 @@ pub struct RenderPass<'a> {
     color_attachments: Vec<ColorAttachmentRecord>,
     depth_stencil_attachment: Option<DepthStencilAttachmentRecord>,
     commands: Vec<RenderCmd>,
+    state: PassState,
 }
 
 impl<'a> RenderPass<'a> {
     /// Sets the active [`RenderPipeline`].
     pub fn set_pipeline(&mut self, pipeline: &RenderPipeline) {
+        self.state.set_pipeline(pipeline.required_groups);
         self.commands
             .push(RenderCmd::SetPipeline(pipeline.inner.clone()));
     }
 
     /// Binds a [`BindGroup`] to `index` (`@group(index)`).
     pub fn set_bind_group(&mut self, index: u32, bind_group: &BindGroup) {
-        self.commands.push(RenderCmd::SetBindGroup {
-            group: index,
-            entries: bind_group.entries.clone(),
-            dynamic_offsets: Vec::new(),
-        });
+        self.set_bind_group_with_offsets(index, bind_group, &[]);
     }
 
     /// Binds a [`BindGroup`] to `index` with per-buffer dynamic byte offsets.
@@ -1290,6 +1576,11 @@ impl<'a> RenderPass<'a> {
         bind_group: &BindGroup,
         dynamic_offsets: &[u32],
     ) {
+        if let Err(msg) = check_dynamic_offsets(&bind_group.entries, dynamic_offsets) {
+            self.encoder.record_error(&msg);
+            return;
+        }
+        self.state.set_group(index);
         self.commands.push(RenderCmd::SetBindGroup {
             group: index,
             entries: bind_group.entries.clone(),
@@ -1302,6 +1593,11 @@ impl<'a> RenderPass<'a> {
         if !buffer.usage.contains(BufferUsages::VERTEX) {
             self.encoder
                 .record_error("set_vertex_buffer requires BufferUsages::VERTEX");
+            return;
+        }
+        if offset > buffer.size {
+            self.encoder
+                .record_error("set_vertex_buffer offset is outside the buffer");
             return;
         }
         self.commands.push(RenderCmd::SetVertexBuffer {
@@ -1318,6 +1614,12 @@ impl<'a> RenderPass<'a> {
                 .record_error("set_index_buffer requires BufferUsages::INDEX");
             return;
         }
+        if offset > buffer.size || offset % check::index_size(format) != 0 {
+            self.encoder
+                .record_error("set_index_buffer offset is outside the buffer or not aligned");
+            return;
+        }
+        self.state.set_index_buffer(format, offset, buffer.size);
         self.commands.push(RenderCmd::SetIndexBuffer {
             buffer: buffer.inner.clone(),
             format,
@@ -1398,6 +1700,7 @@ impl<'a> RenderPass<'a> {
                 self.encoder.record_error(err);
                 return;
             }
+            self.state.run_bundle(&bundle.state);
             for cmd in bundle.commands.iter() {
                 self.commands.push(cmd.clone());
             }
@@ -1412,6 +1715,7 @@ impl<'a> RenderPass<'a> {
         first_vertex: u32,
         first_instance: u32,
     ) {
+        self.state.draw();
         self.commands.push(RenderCmd::Draw {
             vertex_count,
             instance_count,
@@ -1429,6 +1733,12 @@ impl<'a> RenderPass<'a> {
         base_vertex: i32,
         first_instance: u32,
     ) {
+        let end = if index_count == 0 || instance_count == 0 {
+            0
+        } else {
+            first_index as u64 + index_count as u64
+        };
+        self.state.draw_indexed(end);
         self.commands.push(RenderCmd::DrawIndexed {
             index_count,
             instance_count,
@@ -1446,6 +1756,12 @@ impl<'a> RenderPass<'a> {
                 .record_error("draw_indirect requires BufferUsages::INDIRECT");
             return;
         }
+        if !indirect_ok(indirect_buffer, indirect_offset, 16) {
+            self.encoder
+                .record_error("draw_indirect offset is outside the buffer or not a multiple of 4");
+            return;
+        }
+        self.state.draw();
         self.commands.push(RenderCmd::DrawIndirect {
             indirect_buffer: indirect_buffer.inner.clone(),
             indirect_offset,
@@ -1460,6 +1776,13 @@ impl<'a> RenderPass<'a> {
                 .record_error("draw_indexed_indirect requires BufferUsages::INDIRECT");
             return;
         }
+        if !indirect_ok(indirect_buffer, indirect_offset, 20) {
+            self.encoder.record_error(
+                "draw_indexed_indirect offset is outside the buffer or not a multiple of 4",
+            );
+            return;
+        }
+        self.state.draw_indexed(0);
         self.commands.push(RenderCmd::DrawIndexedIndirect {
             indirect_buffer: indirect_buffer.inner.clone(),
             indirect_offset,
@@ -1469,6 +1792,9 @@ impl<'a> RenderPass<'a> {
 
 impl<'a> Drop for RenderPass<'a> {
     fn drop(&mut self) {
+        if let Some(msg) = self.state.error() {
+            self.encoder.record_error(&msg);
+        }
         let color_attachments = std::mem::take(&mut self.color_attachments);
         let depth_stencil_attachment = self.depth_stencil_attachment.take();
         let commands = std::mem::take(&mut self.commands);
@@ -1485,22 +1811,20 @@ impl<'a> Drop for RenderPass<'a> {
 pub struct ComputePass<'a> {
     encoder: &'a mut CommandEncoder,
     commands: Vec<ComputeCmd>,
+    state: PassState,
 }
 
 impl<'a> ComputePass<'a> {
     /// Sets the active [`ComputePipeline`].
     pub fn set_pipeline(&mut self, pipeline: &ComputePipeline) {
+        self.state.set_pipeline(pipeline.required_groups);
         self.commands
             .push(ComputeCmd::SetPipeline(pipeline.inner.clone()));
     }
 
     /// Binds a [`BindGroup`] to `index` (`@group(index)`).
     pub fn set_bind_group(&mut self, index: u32, bind_group: &BindGroup) {
-        self.commands.push(ComputeCmd::SetBindGroup {
-            group: index,
-            entries: bind_group.entries.clone(),
-            dynamic_offsets: Vec::new(),
-        });
+        self.set_bind_group_with_offsets(index, bind_group, &[]);
     }
 
     /// Binds a [`BindGroup`] to `index` with per-buffer dynamic byte offsets.
@@ -1510,6 +1834,11 @@ impl<'a> ComputePass<'a> {
         bind_group: &BindGroup,
         dynamic_offsets: &[u32],
     ) {
+        if let Err(msg) = check_dynamic_offsets(&bind_group.entries, dynamic_offsets) {
+            self.encoder.record_error(&msg);
+            return;
+        }
+        self.state.set_group(index);
         self.commands.push(ComputeCmd::SetBindGroup {
             group: index,
             entries: bind_group.entries.clone(),
@@ -1519,6 +1848,7 @@ impl<'a> ComputePass<'a> {
 
     /// Dispatches a 3D grid of `(x, y, z)` compute workgroups.
     pub fn dispatch_workgroups(&mut self, x: u32, y: u32, z: u32) {
+        self.state.draw();
         self.commands
             .push(ComputeCmd::DispatchWorkgroups { x, y, z });
     }
@@ -1530,6 +1860,13 @@ impl<'a> ComputePass<'a> {
                 .record_error("dispatch_workgroups_indirect requires BufferUsages::INDIRECT");
             return;
         }
+        if !indirect_ok(indirect_buffer, indirect_offset, 12) {
+            self.encoder.record_error(
+                "dispatch_workgroups_indirect offset is outside the buffer or not a multiple of 4",
+            );
+            return;
+        }
+        self.state.draw();
         self.commands.push(ComputeCmd::DispatchWorkgroupsIndirect {
             indirect_buffer: indirect_buffer.inner.clone(),
             indirect_offset,
@@ -1539,6 +1876,9 @@ impl<'a> ComputePass<'a> {
 
 impl<'a> Drop for ComputePass<'a> {
     fn drop(&mut self) {
+        if let Some(msg) = self.state.error() {
+            self.encoder.record_error(&msg);
+        }
         let commands = std::mem::take(&mut self.commands);
         self.encoder
             .commands
@@ -1560,6 +1900,7 @@ pub struct CommandBuffer {
 pub struct Surface {
     inner: HalSurface,
     format: TextureFormat,
+    usage: TextureUsages,
 }
 
 impl Surface {
@@ -1572,6 +1913,7 @@ impl Surface {
     pub fn configure(&mut self, device: &Device, config: &SurfaceConfiguration) -> GpuResult<()> {
         self.inner.configure(&device.inner, config)?;
         self.format = config.format;
+        self.usage = config.usage;
         Ok(())
     }
 
@@ -1581,6 +1923,7 @@ impl Surface {
         Ok(SurfaceTexture {
             inner,
             format: self.format,
+            usage: self.usage,
         })
     }
 }
@@ -1589,6 +1932,7 @@ impl Surface {
 pub struct SurfaceTexture {
     inner: HalSurfaceTexture,
     format: TextureFormat,
+    usage: TextureUsages,
 }
 
 impl SurfaceTexture {
@@ -1596,6 +1940,8 @@ impl SurfaceTexture {
     pub fn create_view(&self) -> TextureView {
         TextureView {
             inner: self.inner.create_view(self.format),
+            usage: self.usage,
+            is_depth: false,
         }
     }
 

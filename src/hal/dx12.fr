@@ -10,6 +10,7 @@ use std::{
 };
 
 use crate::{
+    check,
     error::{GpuError, GpuResult},
     hal::{BoundEntry, BoundResource, ComputeCmd, RecordedCommand, RenderCmd},
     types::{
@@ -1876,7 +1877,10 @@ impl HalDevice {
         cpu_accessible: bool,
     ) -> GpuResult<HalBuffer> {
         // CBV buffers require 256-byte alignment in DX12
-        let aligned_size = ((size.max(4) + 255) & !255).max(256);
+        let aligned_size = size
+            .max(4)
+            .checked_next_multiple_of(256)
+            .ok_or_else(|| GpuError::ResourceCreation("buffer size overflow".to_string()))?;
         let hp = D3d12HeapProperties {
             ty: heap_type,
             cpu_page_property: 0,
@@ -2477,11 +2481,7 @@ impl HalDevice {
         offset: u64,
         data: &[u8],
     ) -> GpuResult<()> {
-        if offset + data.len() as u64 > buffer.inner.size {
-            return Err(GpuError::Validation(
-                "write_buffer out of bounds".to_string(),
-            ));
-        }
+        check::range("write_buffer", offset, data.len() as u64, buffer.inner.size)?;
         if data.is_empty() {
             return Ok(());
         }
@@ -2560,11 +2560,7 @@ impl HalDevice {
         offset: u64,
         size: u64,
     ) -> GpuResult<Vec<u8>> {
-        if offset + size > buffer.inner.size {
-            return Err(GpuError::Validation(
-                "read_buffer_blocking out of bounds".to_string(),
-            ));
-        }
+        check::range("read_blocking", offset, size, buffer.inner.size)?;
         self.poll_wait();
         let mut out = vec![0u8; size as usize];
         if size == 0 {
@@ -4502,11 +4498,7 @@ unsafe fn dump_info_queue(device: ComRaw, tag: &str) {
 
 impl HalBuffer {
     pub(crate) fn write_mapped(&self, offset: u64, data: &[u8]) -> GpuResult<()> {
-        if offset + data.len() as u64 > self.inner.size {
-            return Err(GpuError::Validation(
-                "write_mapped out of bounds".to_string(),
-            ));
-        }
+        check::range("write_mapped", offset, data.len() as u64, self.inner.size)?;
         if !self.inner.cpu_accessible {
             // DEFAULT-heap buffer (e.g. a STORAGE buffer created with `mapped_at_creation`):
             // upload through a staging buffer instead of mapping.
