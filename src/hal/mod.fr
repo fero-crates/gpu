@@ -127,7 +127,8 @@ use crate::types::{
     IndexFormat, LoadOp, Origin3d, ShaderStages, StoreOp, TexelCopyBufferLayout, VertexFormat,
 };
 
-/// Metal buffer index where vertex buffer slots begin (`0..23` reserved for bind groups).
+/// Metal buffer index where vertex buffer slots begin (bind groups and the table of buffer sizes
+/// are in front of it).
 #[cfg(all(target_os = "macos", feature = "metal"))]
 pub(crate) const VERTEX_BUFFER_SLOT_BASE: u32 = 24;
 

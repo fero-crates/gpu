@@ -889,7 +889,7 @@ fn main() -> Out {
         "float4 color [[color(0)]]",
         "float4 id [[color(1)]]",
         "fragment Out _wgsl_main(",
-        "constant uint* _wgsl_sizes [[buffer(30)]]",
+        "constant uint* _wgsl_sizes [[buffer(23)]]",
         "uint total(",
         "constant uint* _wgsl_sizes)",
         "_wgsl_sizes[0] / uint(sizeof(src[0]))",

@@ -3,8 +3,9 @@
 use std::{collections::HashMap, fmt::Write};
 
 use crate::{
-    error::GpuResult,
+    error::{GpuError, GpuResult},
     shader::{
+        MslSlot, SlotKind,
         parser::{
             AddressSpace, Attr, Expr, FuncDecl, GlobalVar, Module, ShaderStage, Stmt, StructDecl,
             TypeArg, TypeExpr, parse_u32_lit,
@@ -17,6 +18,7 @@ struct MslCtx<'a> {
     structs: &'a [StructDecl],
     helper_globals: &'a HashMap<String, Vec<String>>,
     globals: &'a [GlobalVar],
+    slots: &'a [MslSlot],
     helpers: &'a [String],
     /// The module calls `arrayLength`: every function gets the sizes of the bound buffers.
     uses_sizes: bool,
@@ -30,6 +32,91 @@ pub(crate) struct MslTranslation {
     pub(crate) workgroup_sizes: HashMap<String, [u32; 3]>,
     /// The functions read the table of buffer sizes at `SIZES_SLOT`.
     pub(crate) uses_sizes: bool,
+    /// The slots of the resources.
+    pub(crate) slots: Vec<MslSlot>,
+}
+
+/// How many slots of each kind the translator hands out. Vertex buffers are behind the slots of
+/// the buffers and the table of sizes.
+const BUFFER_SLOTS: u32 = SIZES_SLOT;
+const TEXTURE_SLOTS: u32 = 128;
+const SAMPLER_SLOTS: u32 = 16;
+
+/// The kind of slot of a resource and how many of them it takes.
+fn slot_kind(ty: &TypeExpr) -> (SlotKind, u32) {
+    let count = match ty.generics.get(1) {
+        Some(TypeArg::Int(n)) => (*n).max(1),
+        _ => 1,
+    };
+    let element = match ty.generics.first() {
+        Some(TypeArg::Type(t)) => t.name.as_str(),
+        _ => "",
+    };
+    match ty.name.as_str() {
+        "sampler" | "sampler_comparison" => (SlotKind::Sampler, 1),
+        "binding_array" => (SlotKind::Texture, count),
+        "array" if element.starts_with("texture_") => (SlotKind::Texture, count),
+        name if name.starts_with("texture_") => (SlotKind::Texture, 1),
+        _ => (SlotKind::Buffer, 1),
+    }
+}
+
+/// Gives every resource its natural slot, or a free one if that is taken or out of range.
+fn assign_slots(globals: &[GlobalVar]) -> GpuResult<Vec<MslSlot>> {
+    let mut slots: Vec<MslSlot> = Vec::new();
+    let mut taken: Vec<(SlotKind, u32, u32)> = Vec::new();
+    let mut late = Vec::new();
+    let free = |taken: &[(SlotKind, u32, u32)], kind: SlotKind, slot: u32, count: u32| {
+        !taken.iter().any(|t| {
+            t.0 == kind && slot < t.1.saturating_add(t.2) && t.1 < slot.saturating_add(count)
+        })
+    };
+    let limit = |kind: SlotKind| match kind {
+        SlotKind::Buffer => BUFFER_SLOTS,
+        SlotKind::Texture => TEXTURE_SLOTS,
+        SlotKind::Sampler => SAMPLER_SLOTS,
+    };
+    for g in globals.iter() {
+        let Some(binding) = get_attr_u32(&g.attrs, "binding") else {
+            continue;
+        };
+        let group = get_attr_u32(&g.attrs, "group").unwrap_or(0);
+        let (kind, count) = slot_kind(&g.ty);
+        let slot = kind.natural(group, binding);
+        if count <= limit(kind) && slot <= limit(kind) - count && free(&taken, kind, slot, count) {
+            taken.push((kind, slot, count));
+            slots.push(MslSlot {
+                kind,
+                group,
+                binding,
+                slot,
+            });
+        } else {
+            late.push((g, kind, group, binding, count));
+        }
+    }
+    for (g, kind, group, binding, count) in late {
+        let slot = (0..limit(kind))
+            .find(|s| limit(kind) - s >= count && free(&taken, kind, *s, count))
+            .ok_or_else(|| {
+                GpuError::ShaderCompilation(
+                    format!(
+                    "Metal has no {:?} slot left for `{}`: a shader can use {}",
+                    kind,
+                    g.name,
+                    limit(kind)
+                ),
+                )
+            })?;
+        taken.push((kind, slot, count));
+        slots.push(MslSlot {
+            kind,
+            group,
+            binding,
+            slot,
+        });
+    }
+    Ok(slots)
 }
 
 /// WGSL allows these names, but in MSL they are keywords, types, macros or the functions which
@@ -139,7 +226,7 @@ inline uint3 __fero_unpack(packed_uint3 v) { return uint3(v); }
 "#;
 
 /// The buffer slot of the table of bound buffer sizes in bytes, by buffer slot.
-pub(crate) const SIZES_SLOT: u32 = 30;
+pub(crate) const SIZES_SLOT: u32 = 23;
 const SIZES_NAME: &str = "_wgsl_sizes";
 
 /// The MSL name of a WGSL function: Metal does not allow an entry point called `main`.
@@ -163,6 +250,16 @@ fn calls_array_length(module: &Module) -> bool {
     })
 }
 
+/// The slot of a resource.
+fn slot_of(g: &GlobalVar, slots: &[MslSlot]) -> Option<u32> {
+    let group = get_attr_u32(&g.attrs, "group").unwrap_or(0);
+    let binding = get_attr_u32(&g.attrs, "binding")?;
+    slots
+        .iter()
+        .find(|s| s.group == group && s.binding == binding)
+        .map(|s| s.slot)
+}
+
 /// `arrayLength(&buffer)` or `arrayLength(&buffer.last_field)`, from the size of the binding.
 fn emit_array_length(pointer: &Expr, ctx: &MslCtx) -> String {
     let place = match pointer {
@@ -180,8 +277,7 @@ fn emit_array_length(pointer: &Expr, ctx: &MslCtx) -> String {
     let Some(g) = global else {
         return "0u".to_string();
     };
-    let slot = get_attr_u32(&g.attrs, "group").unwrap_or(0) * 6
-        + get_attr_u32(&g.attrs, "binding").unwrap_or(0);
+    let slot = slot_of(g, ctx.slots).unwrap_or(0);
     let p = emit_expr(place, ctx);
     match place {
         Expr::Field { .. } => {
@@ -199,6 +295,7 @@ pub(crate) fn emit_msl(module: &Module) -> GpuResult<MslTranslation> {
     out.push_str("#include <metal_stdlib>\nusing namespace metal;\n\n");
     out.push_str(MSL_PRELUDE);
 
+    let slots = assign_slots(&module.globals)?;
     let helper_globals = compute_helper_globals(module);
     let helpers: Vec<String> = module
         .functions
@@ -210,6 +307,7 @@ pub(crate) fn emit_msl(module: &Module) -> GpuResult<MslTranslation> {
         structs: &module.structs,
         helper_globals: &helper_globals,
         globals: &module.globals,
+        slots: &slots,
         helpers: &helpers,
         uses_sizes: calls_array_length(module),
         packed: packed_fields(module),
@@ -291,11 +389,12 @@ pub(crate) fn emit_msl(module: &Module) -> GpuResult<MslTranslation> {
         source: out,
         workgroup_sizes,
         uses_sizes: ctx.uses_sizes,
+        slots,
     })
 }
 
 fn is_forwardable_global(g: &GlobalVar) -> bool {
-    g.space == AddressSpace::Workgroup || emit_global_param_inner(g, false).is_some()
+    g.space == AddressSpace::Workgroup || emit_global_param_inner(g, None).is_some()
 }
 
 fn compute_helper_globals(module: &Module) -> HashMap<String, Vec<String>> {
@@ -487,7 +586,7 @@ fn emit_func(out: &mut String, f: &FuncDecl, module: &Module, ctx: &MslCtx) {
     // or forward referenced globals as untagged parameters into helper functions.
     if f.stage != ShaderStage::Helper {
         for g in module.globals.iter() {
-            if let Some(pstr) = emit_global_param_inner(g, true) {
+            if let Some(pstr) = emit_global_param_inner(g, Some(ctx.slots)) {
                 params.push(pstr);
             }
         }
@@ -496,7 +595,7 @@ fn emit_func(out: &mut String, f: &FuncDecl, module: &Module, ctx: &MslCtx) {
             if let Some(g) = module.globals.iter().find(|x| &x.name == gname) {
                 if g.space == AddressSpace::Workgroup {
                     params.push(format!("threadgroup {}& {}", msl_type(&g.ty), g.name));
-                } else if let Some(pstr) = emit_global_param_inner(g, false) {
+                } else if let Some(pstr) = emit_global_param_inner(g, None) {
                     params.push(pstr);
                 }
             }
@@ -529,102 +628,43 @@ fn emit_func(out: &mut String, f: &FuncDecl, module: &Module, ctx: &MslCtx) {
     out.push_str("}\n");
 }
 
-fn emit_global_param_inner(g: &GlobalVar, with_attr: bool) -> Option<String> {
-    let group = get_attr_u32(&g.attrs, "group").unwrap_or(0);
-    let binding = get_attr_u32(&g.attrs, "binding")?;
-
-    // Match gpu::hal::metal slot convention:
-    // buffers: group*6 + binding, textures: group*8 + binding, samplers: group*4 + binding
-    if g.ty.name == "binding_array"
-        || (g.ty.name == "array"
-            && matches!(
-                g.ty.generics.first(),
-                Some(TypeArg::Type(t)) if t.name.starts_with("texture_")
-            ))
-    {
-        let idx = group * 8 + binding;
-        return Some(if with_attr {
-            format!("{} {} [[texture({})]]", msl_type(&g.ty), g.name, idx)
-        } else {
-            format!("{} {}", msl_type(&g.ty), g.name)
-        });
+/// The parameter for a resource. With `slots` it is one of an entry point and names its slot.
+fn emit_global_param_inner(g: &GlobalVar, slots: Option<&[MslSlot]>) -> Option<String> {
+    get_attr_u32(&g.attrs, "binding")?;
+    let attr = match slots {
+        Some(slots) => {
+            let table = match slot_kind(&g.ty).0 {
+                SlotKind::Buffer => "buffer",
+                SlotKind::Texture => "texture",
+                SlotKind::Sampler => "sampler",
+            };
+            format!(" [[{}({})]]", table, slot_of(g, slots)?)
+        }
+        None => String::new(),
+    };
+    let ty = msl_type(&g.ty);
+    if slot_kind(&g.ty).0 != SlotKind::Buffer {
+        return Some(format!("{} {}{}", ty, g.name, attr));
     }
     if g.ty.name == "acceleration_structure" {
-        let idx = group * 6 + binding;
-        return Some(if with_attr {
+        return Some(
             format!(
-                "metal::raytracing::instance_acceleration_structure {} [[buffer({})]]",
-                g.name, idx
-            )
-        } else {
-            format!(
-                "metal::raytracing::instance_acceleration_structure {}",
-                g.name
-            )
-        });
+            "metal::raytracing::instance_acceleration_structure {}{}",
+            g.name, attr
+        ),
+        );
     }
-    if g.ty.name == "texture_2d"
-        || g.ty.name == "texture_depth_2d"
-        || g.ty.name == "texture_storage_2d"
-        || g.ty.name == "texture_cube"
-        || g.ty.name == "texture_2d_array"
-    {
-        let idx = group * 8 + binding;
-        return Some(if with_attr {
-            format!("{} {} [[texture({})]]", msl_type(&g.ty), g.name, idx)
-        } else {
-            format!("{} {}", msl_type(&g.ty), g.name)
-        });
-    }
-    if g.ty.name == "sampler" || g.ty.name == "sampler_comparison" {
-        let idx = group * 4 + binding;
-        return Some(if with_attr {
-            format!("sampler {} [[sampler({})]]", g.name, idx)
-        } else {
-            format!("sampler {}", g.name)
-        });
-    }
-
-    let idx = group * 6 + binding;
-    let attr = if with_attr {
-        format!(" [[buffer({})]]", idx)
-    } else {
-        String::new()
+    let place = match g.space {
+        AddressSpace::Uniform => "constant",
+        AddressSpace::StorageRead => "device const",
+        AddressSpace::StorageReadWrite => "device",
+        _ => return None,
     };
-    match g.space {
-        AddressSpace::Uniform => Some(format!("constant {}& {}{}", msl_type(&g.ty), g.name, attr)),
-        AddressSpace::StorageRead => {
-            if g.ty.name == "array" && g.ty.generics.len() == 1 {
-                if let TypeArg::Type(ref elem) = g.ty.generics[0] {
-                    return Some(
-                        format!(
-                        "device const {}* {}{}",
-                        msl_type(elem),
-                        g.name,
-                        attr
-                    ),
-                    );
-                }
-            }
-            Some(
-                format!(
-                "device const {}& {}{}",
-                msl_type(&g.ty),
-                g.name,
-                attr
-            ),
-            )
-        }
-        AddressSpace::StorageReadWrite => {
-            if g.ty.name == "array" && g.ty.generics.len() == 1 {
-                if let TypeArg::Type(ref elem) = g.ty.generics[0] {
-                    return Some(format!("device {}* {}{}", msl_type(elem), g.name, attr));
-                }
-            }
-            Some(format!("device {}& {}{}", msl_type(&g.ty), g.name, attr))
-        }
-        _ => None,
+    if g.space != AddressSpace::Uniform && g.ty.name == "array" && g.ty.generics.len() == 1 {
+        // A runtime array: `ty` is the type of its elements.
+        return Some(format!("{} {}* {}{}", place, ty, g.name, attr));
     }
+    Some(format!("{} {}& {}{}", place, ty, g.name, attr))
 }
 
 fn emit_stmt(out: &mut String, stmt: &Stmt, indent: usize, ctx: &MslCtx) {

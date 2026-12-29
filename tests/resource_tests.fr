@@ -1,0 +1,633 @@
+//! What the resources do on a real device. Every test ends early if there is none, unless
+//! `FERO_GPU_REQUIRE_DEVICE` is set.
+
+use gpu::*;
+
+fn device() -> Option<(Device, Queue)> {
+    let instance = Instance::new(Backends::PRIMARY);
+    let adapter = instance.request_adapter(&RequestAdapterOptions::default());
+    if std::env::var("FERO_GPU_REQUIRE_DEVICE").is_ok() {
+        let adapter = adapter.unwrap();
+        return Some(
+            adapter
+                .request_device(&DeviceDescriptor::default())
+                .unwrap(),
+        );
+    }
+    adapter
+        .ok()?
+        .request_device(&DeviceDescriptor::default())
+        .ok()
+}
+
+/// A storage buffer that can be written and read back.
+fn buffer(device: &Device, size: u64) -> Buffer {
+    let usage = BufferUsages::STORAGE
+        | BufferUsages::UNIFORM
+        | BufferUsages::COPY_SRC
+        | BufferUsages::COPY_DST
+        | BufferUsages::MAP_READ;
+    device
+        .create_buffer(&BufferDescriptor {
+            label: None,
+            size,
+            usage,
+            mapped_at_creation: false,
+        })
+        .unwrap()
+}
+
+fn texture(
+    device: &Device,
+    size: (u32, u32, u32),
+    mips: u32,
+    dimension: TextureDimension,
+) -> Texture {
+    device
+        .create_texture(&TextureDescriptor {
+            label: None,
+            size: Extent3d {
+                width: size.0,
+                height: size.1,
+                depth_or_array_layers: size.2,
+            },
+            mip_level_count: mips,
+            sample_count: 1,
+            dimension,
+            format: TextureFormat::Rgba8Unorm,
+            usage: if dimension == TextureDimension::D3 {
+                TextureUsages::COPY_SRC | TextureUsages::COPY_DST | TextureUsages::TEXTURE_BINDING
+            } else {
+                TextureUsages::COPY_SRC
+                    | TextureUsages::COPY_DST
+                    | TextureUsages::TEXTURE_BINDING
+                    | TextureUsages::RENDER_ATTACHMENT
+            },
+        })
+        .unwrap()
+}
+
+fn words(bytes: &[u8]) -> Vec<u32> {
+    bytes
+        .chunks_exact(4)
+        .map(|c| u32::from_le_bytes([c[0], c[1], c[2], c[3]]))
+        .collect()
+}
+
+fn read(device: &Device, b: &Buffer, count: u64) -> Vec<u32> {
+    words(&b.read_blocking(device, 0, count * 4).unwrap())
+}
+
+fn layout_entry(binding: u32, ty: BindingType) -> BindGroupLayoutEntry {
+    BindGroupLayoutEntry {
+        binding,
+        visibility: ShaderStages::COMPUTE,
+        ty,
+    }
+}
+
+const STORAGE: BindingType = BindingType::Buffer {
+    ty: BufferBindingType::Storage { read_only: false },
+};
+
+fn whole(b: &Buffer) -> BindingResource {
+    BindingResource::Buffer {
+        buffer: b,
+        offset: 0,
+        size: None,
+    }
+}
+
+/// A compute pipeline for `main` with bind groups for `groups`.
+fn compute(
+    device: &Device,
+    wgsl: &str,
+    groups: &[Vec<(u32, BindingType, BindingResource)>],
+) -> (ComputePipeline, Vec<BindGroup>) {
+    let module = device
+        .create_shader_module(&ShaderModuleDescriptor {
+            label: None,
+            source: ShaderSource::Wgsl(wgsl),
+        })
+        .unwrap();
+    let mut layouts = Vec::new();
+    let mut bound = Vec::new();
+    for g in groups.iter() {
+        let entries: Vec<BindGroupLayoutEntry> = g
+            .iter()
+            .map(|(binding, ty, _)| layout_entry(*binding, *ty))
+            .collect();
+        let layout = device.create_bind_group_layout(&BindGroupLayoutDescriptor {
+            label: None,
+            entries: &entries,
+        });
+        let entries: Vec<BindGroupEntry> = g
+            .iter()
+            .map(|(binding, _, resource)| BindGroupEntry {
+                binding: *binding,
+                resource: resource.clone(),
+            })
+            .collect();
+        bound.push(
+            device
+                .create_bind_group(&BindGroupDescriptor {
+                    label: None,
+                    layout: &layout,
+                    entries: &entries,
+                })
+                .unwrap(),
+        );
+        layouts.push(layout);
+    }
+    let refs: Vec<&BindGroupLayout> = layouts.iter().collect();
+    let layout = device.create_pipeline_layout(&PipelineLayoutDescriptor {
+        label: None,
+        bind_group_layouts: &refs,
+    });
+    let pipeline = device
+        .create_compute_pipeline(&ComputePipelineDescriptor {
+            label: None,
+            layout: Some(&layout),
+            module: &module,
+            entry_point: "main",
+            workgroup_size: [0, 0, 0],
+        })
+        .unwrap();
+    (pipeline, bound)
+}
+
+fn dispatch(pass: &mut ComputePass, pipeline: &ComputePipeline, groups: &[BindGroup]) {
+    pass.set_pipeline(pipeline);
+    for (i, g) in groups.iter().enumerate() {
+        pass.set_bind_group(i as u32, g);
+    }
+    pass.dispatch_workgroups(1, 1, 1);
+}
+
+fn run(device: &Device, queue: &Queue, pipeline: &ComputePipeline, groups: &[BindGroup]) {
+    let mut encoder = device.create_command_encoder(&CommandEncoderDescriptor::default());
+    {
+        let mut pass = encoder.begin_compute_pass();
+        dispatch(&mut pass, pipeline, groups);
+    }
+    queue.submit(vec![encoder.finish()]).unwrap();
+}
+
+fn clear(encoder: &mut CommandEncoder, view: &TextureView, color: Color) {
+    let _pass = encoder.begin_render_pass(&RenderPassDescriptor {
+        label: None,
+        color_attachments: &[RenderPassColorAttachment {
+            view,
+            resolve_target: None,
+            load_op: LoadOp::Clear(color),
+            store_op: StoreOp::Store,
+        }],
+        depth_stencil_attachment: None,
+    });
+}
+
+fn at(texture: &Texture, mip_level: u32, z: u32) -> TexelCopyTextureInfo {
+    TexelCopyTextureInfo {
+        texture,
+        mip_level,
+        origin: Origin3d { x: 0, y: 0, z },
+        aspect: TextureAspect::All,
+    }
+}
+
+fn rows(offset: u64, bytes_per_row: u32, rows_per_image: u32) -> TexelCopyBufferLayout {
+    TexelCopyBufferLayout {
+        offset,
+        bytes_per_row: Some(bytes_per_row),
+        rows_per_image: Some(rows_per_image),
+    }
+}
+
+#[test]
+fn queue_writes_are_ordered_with_submits() {
+    let Some((device, queue)) = device() else {
+        return;
+    };
+    let input = buffer(&device, 8);
+    let output = buffer(&device, 4);
+    let slow = r#"
+@group(0) @binding(0) var<storage, read_write> a: array<u32>;
+@group(0) @binding(1) var<storage, read_write> b: array<u32>;
+@compute @workgroup_size(1) fn main() {
+    var x: u32 = 1u;
+    for (var i: u32 = 0u; i < 5000000u; i = i + 1u) { x = x * 1664525u + 1013904223u; }
+    b[0] = a[0];
+    if (x == 77u) { b[0] = 9u; }
+}
+"#;
+    let (pipeline, groups) = compute(
+        &device,
+        slow,
+        &[vec![(0, STORAGE, whole(&input)), (1, STORAGE, whole(&output))]],
+    );
+    queue.write_buffer(&input, 0, &1u32.to_le_bytes()).unwrap();
+    run(&device, &queue, &pipeline, &groups);
+    queue.write_buffer(&input, 0, &2u32.to_le_bytes()).unwrap();
+    // Not a whole word: it has to wait for the pass too.
+    queue.write_buffer(&input, 5, &[7]).unwrap();
+    assert_eq!(read(&device, &output, 1), [1]);
+    assert_eq!(read(&device, &input, 2), [2, 0x700]);
+}
+
+#[test]
+fn many_small_writes_arrive() {
+    let Some((device, queue)) = device() else {
+        return;
+    };
+    let target = buffer(&device, 400_000);
+    // An unfinished submit makes the writes go through the queue.
+    let texture = texture(&device, (64, 64, 1), 1, TextureDimension::D2);
+    let view = texture
+        .create_view(&TextureViewDescriptor::default())
+        .unwrap();
+    let mut encoder = device.create_command_encoder(&CommandEncoderDescriptor::default());
+    clear(&mut encoder, &view, Color::RED);
+    queue.submit(vec![encoder.finish()]).unwrap();
+    for i in 0..1000u32 {
+        let bytes: Vec<u8> = (0..100u32)
+            .flat_map(|k| (i * 100 + k).to_le_bytes())
+            .collect();
+        queue.write_buffer(&target, i as u64 * 400, &bytes).unwrap();
+        if i == 500 {
+            let encoder = device.create_command_encoder(&CommandEncoderDescriptor::default());
+            queue.submit(vec![encoder.finish()]).unwrap();
+        }
+    }
+    let all = read(&device, &target, 100_000);
+    assert!(all.iter().enumerate().all(|(i, v)| *v == i as u32));
+}
+
+#[test]
+fn views_select_mip_levels_and_layers() {
+    let Some((device, queue)) = device() else {
+        return;
+    };
+    let texture = texture(&device, (4, 4, 3), 2, TextureDimension::D2);
+    let result = buffer(&device, 6 * 256);
+    let mut encoder = device.create_command_encoder(&CommandEncoderDescriptor::default());
+    for mip in 0..2u32 {
+        for layer in 0..3u32 {
+            let view = texture
+                .create_view(&TextureViewDescriptor {
+                    dimension: Some(TextureViewDimension::D2),
+                    base_mip_level: mip,
+                    mip_level_count: Some(1),
+                    base_array_layer: layer,
+                    array_layer_count: Some(1),
+                    ..Default::default()
+                })
+                .unwrap();
+            let red = (mip * 3 + layer) as f64 * 40.0 / 255.0;
+            clear(
+                &mut encoder,
+                &view,
+                Color {
+                    r: red,
+                    g: 0.0,
+                    b: 0.0,
+                    a: 0.0,
+                },
+            );
+        }
+    }
+    for mip in 0..2u32 {
+        for layer in 0..3u32 {
+            let offset = (mip * 3 + layer) as u64 * 256;
+            encoder.copy_texture_to_buffer(
+                at(&texture, mip, layer),
+                TexelCopyBufferInfo {
+                    buffer: &result,
+                    layout: rows(offset, 256, 1),
+                },
+                Extent3d::d2(1, 1),
+            );
+        }
+    }
+    queue.submit(vec![encoder.finish()]).unwrap();
+    let bytes = result.read_blocking(&device, 0, 6 * 256).unwrap();
+    let red: Vec<u8> = (0..6usize).map(|i| bytes[i * 256]).collect();
+    assert_eq!(red, [0, 40, 80, 120, 160, 200]);
+}
+
+#[test]
+fn layers_and_depth_are_copied() {
+    let Some((device, queue)) = device() else {
+        return;
+    };
+    for dimension in [TextureDimension::D2, TextureDimension::D3] {
+        let first = texture(&device, (2, 2, 4), 1, dimension);
+        let second = texture(&device, (2, 2, 4), 1, dimension);
+        // Four images of 2x2 texels, each with its number in every byte.
+        let data: Vec<u8> = (0..64u8).map(|i| i / 16 + 1).collect();
+        let all = Extent3d {
+            width: 2,
+            height: 2,
+            depth_or_array_layers: 4,
+        };
+        queue
+            .write_texture(at(&first, 0, 0), &data, rows(0, 8, 2), all)
+            .unwrap();
+        queue
+            .write_texture(
+                at(&first, 0, 2),
+                &[9u8; 16],
+                rows(0, 8, 2),
+                Extent3d::d2(2, 2),
+            )
+            .unwrap();
+        let result = buffer(&device, 4 * 512);
+        let mut encoder = device.create_command_encoder(&CommandEncoderDescriptor::default());
+        encoder.copy_texture_to_texture(at(&first, 0, 0), at(&second, 0, 0), all);
+        encoder.copy_texture_to_buffer(
+            at(&second, 0, 0),
+            TexelCopyBufferInfo {
+                buffer: &result,
+                layout: rows(0, 256, 2),
+            },
+            all,
+        );
+        queue.submit(vec![encoder.finish()]).unwrap();
+        let bytes = result.read_blocking(&device, 0, 4 * 512).unwrap();
+        let got: Vec<u8> = (0..4usize).map(|z| bytes[z * 512 + 256 + 4]).collect();
+        assert_eq!(got, [1, 2, 9, 4], "{:?}", dimension);
+    }
+}
+
+#[test]
+fn a_cube_view_samples_its_faces() {
+    let Some((device, queue)) = device() else {
+        return;
+    };
+    let faces = texture(&device, (1, 1, 6), 1, TextureDimension::D2);
+    let data: Vec<u8> = (0..24u8).map(|i| i / 4 * 10).collect();
+    let six = Extent3d {
+        width: 1,
+        height: 1,
+        depth_or_array_layers: 6,
+    };
+    queue
+        .write_texture(at(&faces, 0, 0), &data, rows(0, 4, 1), six)
+        .unwrap();
+    let view = faces
+        .create_view(&TextureViewDescriptor {
+            dimension: Some(TextureViewDimension::Cube),
+            ..Default::default()
+        })
+        .unwrap();
+    let sampler = device
+        .create_sampler(&SamplerDescriptor::default())
+        .unwrap();
+    let output = buffer(&device, 8);
+    let wgsl = r#"
+@group(0) @binding(0) var faces: texture_cube<f32>;
+@group(0) @binding(1) var smp: sampler;
+@group(0) @binding(2) var<storage, read_write> b: array<f32>;
+@compute @workgroup_size(1) fn main() {
+    b[0] = textureSampleLevel(faces, smp, vec3<f32>(0.0, 1.0, 0.0), 0.0).x * 255.0;
+    b[1] = textureSampleLevel(faces, smp, vec3<f32>(0.0, 0.0, -1.0), 0.0).x * 255.0;
+}
+"#;
+    let cube = BindingType::Texture {
+        sample_type: TextureSampleType::Float { filterable: true },
+        view_dimension: TextureViewDimension::Cube,
+    };
+    let (pipeline, groups) = compute(
+        &device,
+        wgsl,
+        &[vec![
+                (0, cube, BindingResource::TextureView(&view)),
+                (1, BindingType::Sampler(SamplerBindingType::Filtering), BindingResource::Sampler(&sampler)),
+                (2, STORAGE, whole(&output)),
+            ]],
+    );
+    run(&device, &queue, &pipeline, &groups);
+    let got: Vec<f32> = read(&device, &output, 2)
+        .into_iter()
+        .map(f32::from_bits)
+        .collect();
+    assert!((got[0] - 20.0).abs() < 0.5 && (got[1] - 50.0).abs() < 0.5, "{:?}", got);
+}
+
+#[test]
+fn depth_stencil_formats_and_samplers_are_portable() {
+    let Some((device, _queue)) = device() else {
+        return;
+    };
+    for format in [
+        TextureFormat::Depth24PlusStencil8,
+        TextureFormat::Depth32FloatStencil8,
+    ] {
+        let t = device
+            .create_texture(&TextureDescriptor {
+                label: None,
+                size: Extent3d::d2(8, 8),
+                mip_level_count: 1,
+                sample_count: 1,
+                dimension: TextureDimension::D2,
+                format,
+                usage: TextureUsages::RENDER_ATTACHMENT | TextureUsages::TEXTURE_BINDING,
+            })
+            .unwrap();
+        for aspect in [
+            TextureAspect::All,
+            TextureAspect::DepthOnly,
+            TextureAspect::StencilOnly,
+        ] {
+            t.create_view(&TextureViewDescriptor {
+                aspect,
+                ..Default::default()
+            })
+            .unwrap();
+        }
+    }
+    device
+        .create_sampler(&SamplerDescriptor {
+            anisotropy_clamp: 64,
+            ..Default::default()
+        })
+        .unwrap();
+}
+
+#[test]
+fn bindings_of_all_groups_keep_apart() {
+    let Some((device, queue)) = device() else {
+        return;
+    };
+    // @binding(6) and (7) of group 0 and the first ones of group 1 need different Metal slots.
+    let first: Vec<Buffer> = (0..8u32).map(|_| buffer(&device, 4)).collect();
+    let second: Vec<Buffer> = (0..2u32).map(|_| buffer(&device, 4)).collect();
+    for (i, b) in first.iter().chain(second.iter()).enumerate() {
+        queue
+            .write_buffer(b, 0, &(1u32 << i).to_le_bytes())
+            .unwrap();
+    }
+    let declared: String = (0..10u32)
+        .map(|i| {
+            let (group, binding) = (i / 8, i % 8);
+            format!(
+                "@group({group}) @binding({binding}) var<storage, read_write> b{i}: array<u32>;\n"
+            )
+        })
+        .collect();
+    let sum: Vec<String> = (0..10u32)
+        .map(|i| format!("b{i}[0] * arrayLength(&b{i})"))
+        .collect();
+    let wgsl = format!(
+        "{declared}@compute @workgroup_size(1) fn main() {{ b9[0] = {}; }}",
+        sum.join(" + ")
+    );
+    let (pipeline, groups) = compute(
+        &device,
+        &wgsl,
+        &[
+            first
+                .iter()
+                .enumerate()
+                .map(|(i, b)| (i as u32, STORAGE, whole(b)))
+                .collect(),
+            second
+                .iter()
+                .enumerate()
+                .map(|(i, b)| (i as u32, STORAGE, whole(b)))
+                .collect(),
+        ],
+    );
+    run(&device, &queue, &pipeline, &groups);
+    assert_eq!(read(&device, &second[1], 1), [1023]);
+}
+
+#[test]
+fn timestamps_are_taken_around_the_passes() {
+    let Some((device, queue)) = device() else {
+        return;
+    };
+    let stamps = match device.create_query_set(&QuerySetDescriptor {
+        label: None,
+        ty: QueryType::Timestamp,
+        count: 3,
+    }) {
+        Ok(q) => q,
+        Err(e) => {
+            assert!(matches!(e, GpuError::Unsupported(_)), "{:?}", e);
+            return;
+        }
+    };
+    let output = buffer(&device, 4);
+    let slow = r#"
+@group(0) @binding(0) var<storage, read_write> b: array<u32>;
+@compute @workgroup_size(1) fn main() {
+    var x: u32 = 1u;
+    for (var i: u32 = 0u; i < 2000000u; i = i + 1u) { x = x * 1664525u + 1013904223u; }
+    b[0] = b[0] + x;
+}
+"#;
+    let (pipeline, groups) = compute(&device, slow, &[vec![(0, STORAGE, whole(&output))]]);
+    let result = buffer(&device, 256 * 2);
+    let mut encoder = device.create_command_encoder(&CommandEncoderDescriptor::default());
+    encoder.write_timestamp(&stamps, 0);
+    for i in 1..3u32 {
+        {
+            let mut pass = encoder.begin_compute_pass();
+            dispatch(&mut pass, &pipeline, &groups);
+        }
+        encoder.write_timestamp(&stamps, i);
+    }
+    encoder.resolve_query_set(&stamps, 0, 3, &result, 256);
+    queue.submit(vec![encoder.finish()]).unwrap();
+    let bytes = result.read_blocking(&device, 256, 24).unwrap();
+    let t: Vec<u64> = (0..3usize)
+        .map(|i| {
+            let mut b = [0u8; 8];
+            b.copy_from_slice(&bytes[i * 8..i * 8 + 8]);
+            u64::from_le_bytes(b)
+        })
+        .collect();
+    assert!(t[0] != 0 && t[1] > t[0] && t[2] > t[1], "{:?}", t);
+}
+
+#[test]
+fn a_pass_fills_several_occlusion_sets() {
+    let Some((device, queue)) = device() else {
+        return;
+    };
+    let wgsl = r#"
+@vertex fn vs(@builtin(vertex_index) i: u32) -> @builtin(position) vec4<f32> {
+    let x = f32(i32(i & 1u) * 4 - 1);
+    let y = f32(i32(i >> 1u) * 4 - 1);
+    return vec4<f32>(x, y, 0.0, 1.0);
+}
+@fragment fn fs() -> @location(0) vec4<f32> { return vec4<f32>(1.0, 0.0, 0.0, 1.0); }
+"#;
+    let module = device
+        .create_shader_module(&ShaderModuleDescriptor {
+            label: None,
+            source: ShaderSource::Wgsl(wgsl),
+        })
+        .unwrap();
+    let pipeline = device
+        .create_render_pipeline(&RenderPipelineDescriptor {
+            label: None,
+            layout: None,
+            vertex: VertexState {
+                module: &module,
+                entry_point: "vs",
+                buffers: &[],
+            },
+            primitive: PrimitiveState::default(),
+            depth_stencil: None,
+            multisample: MultisampleState::default(),
+            fragment: Some(FragmentState {
+                module: &module,
+                entry_point: "fs",
+                targets: &[ColorTargetState::opaque(TextureFormat::Rgba8Unorm)],
+            }),
+        })
+        .unwrap();
+    let sets: Vec<QuerySet> = (0..2u32)
+        .map(|_| {
+            device
+                .create_query_set(&QuerySetDescriptor {
+                    label: None,
+                    ty: QueryType::Occlusion,
+                    count: 4,
+                })
+                .unwrap()
+        })
+        .collect();
+    let target = texture(&device, (8, 8, 1), 1, TextureDimension::D2);
+    let view = target
+        .create_view(&TextureViewDescriptor::default())
+        .unwrap();
+    let result = buffer(&device, 512);
+    let mut encoder = device.create_command_encoder(&CommandEncoderDescriptor::default());
+    {
+        let mut pass = encoder.begin_render_pass(&RenderPassDescriptor {
+            label: None,
+            color_attachments: &[RenderPassColorAttachment {
+                view: &view,
+                resolve_target: None,
+                load_op: LoadOp::Clear(Color::BLACK),
+                store_op: StoreOp::Store,
+            }],
+            depth_stencil_attachment: None,
+        });
+        pass.set_pipeline(&pipeline);
+        // Most of this rectangle is outside of the attachment.
+        pass.set_scissor_rect(4, 4, 100, 100);
+        pass.begin_occlusion_query(&sets[0], 1);
+        pass.end_occlusion_query();
+        pass.begin_occlusion_query(&sets[1], 1);
+        pass.draw(3, 1, 0, 0);
+        pass.end_occlusion_query();
+    }
+    encoder.resolve_query_set(&sets[0], 1, 1, &result, 0);
+    encoder.resolve_query_set(&sets[1], 1, 1, &result, 256);
+    queue.submit(vec![encoder.finish()]).unwrap();
+    let got = read(&device, &result, 128);
+    assert_eq!((got[0], got[64]), (0, 16));
+}

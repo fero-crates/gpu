@@ -126,16 +126,59 @@ use crate::error::GpuResult;
 ))]
 use crate::shader::parser::{AddressSpace, parse_u32_lit};
 
+/// The three tables of slots that a Metal stage has.
+#[cfg(any(
+    all(target_os = "macos", feature = "metal"),
+    all(test, feature = "wgsl")
+))]
+#[derive(Copy, Clone, Debug, PartialEq, Eq)]
+pub(crate) enum SlotKind {
+    Buffer,
+    Texture,
+    Sampler,
+}
+
+#[cfg(any(
+    all(target_os = "macos", feature = "metal"),
+    all(test, feature = "wgsl")
+))]
+impl SlotKind {
+    /// The slot of `@group(group) @binding(binding)` in MSL source, and in translated WGSL unless
+    /// two resources would share it.
+    pub(crate) fn natural(self, group: u32, binding: u32) -> u32 {
+        let per_group = match self {
+            SlotKind::Buffer => 6,
+            SlotKind::Texture => 8,
+            SlotKind::Sampler => 4,
+        };
+        group.wrapping_mul(per_group).wrapping_add(binding)
+    }
+}
+
+/// Where the translated MSL expects a resource.
+#[cfg(any(
+    all(target_os = "macos", feature = "metal"),
+    all(test, feature = "wgsl")
+))]
+#[derive(Copy, Clone, Debug, PartialEq, Eq)]
+pub(crate) struct MslSlot {
+    pub(crate) kind: SlotKind,
+    pub(crate) group: u32,
+    pub(crate) binding: u32,
+    pub(crate) slot: u32,
+}
+
 // Stubs for the macOS Metal backend when `wgsl` is disabled.
 #[cfg(all(not(feature = "wgsl"), target_os = "macos", feature = "metal"))]
 pub(crate) struct MslTranslation {
     pub(crate) source: String,
     pub(crate) workgroup_sizes: HashMap<String, [u32; 3]>,
     pub(crate) uses_sizes: bool,
+    pub(crate) slots: Vec<MslSlot>,
 }
 
 #[cfg(all(not(feature = "wgsl"), target_os = "macos", feature = "metal"))]
-pub(crate) const SIZES_SLOT: u32 = 30;
+pub(crate) const SIZES_SLOT: u32 = 23;
 
 #[cfg(all(not(feature = "wgsl"), target_os = "macos", feature = "metal"))]
 pub(crate) fn entry_name(name: &str) -> &str {
