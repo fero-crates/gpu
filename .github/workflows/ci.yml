@@ -58,6 +58,14 @@ jobs:
           FERO_GPU_REQUIRE_DEVICE: "1"
         run: fero test --check -D warnings -- --test-threads=1
 
+      # And in parallel, as programs may use the crate: with the newer WARP, which does not crash.
+      - name: Run GPU tests in parallel (Windows DX12, newer WARP)
+        if: runner.os == 'Windows'
+        shell: bash
+        env:
+          FERO_GPU_REQUIRE_DEVICE: "1"
+        run: bash .github/test-new-warp.sh
+
       - name: Run GPU tests (macOS Metal)
         if: runner.os == 'macOS'
         run: fero test --check -D warnings
