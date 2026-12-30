@@ -19,6 +19,7 @@ Cross-platform, safe, WebGPU-inspired GPU compute and rendering library for Fero
 - What the API or a device cannot do is an error (`GpuError::Validation` or `GpuError::Unsupported`), not a silent wrong result. WGSL with type errors is refused, also where a driver would accept the generated code.
 - On Direct3D 12 the GPU cannot copy into a `UNIFORM` or `MAP_WRITE` buffer (use `Queue::write_buffer`), and `@builtin(vertex_index)` and `@builtin(instance_index)` start at 0, without `first_vertex`, `base_vertex` and `first_instance`.
 - Timestamps are in ticks of the device on Vulkan and Direct3D 12, and the length of a tick is not available yet.
+- **Software Direct3D 12 (WARP):** the WARP of Windows 10.0.26100 can crash in its shader compiler when several devices are used from several threads at once. Use one device at a time there, or put the newer `d3d10warp.dll` of the NuGet package `Microsoft.Direct3D.WARP` next to the program.
 
 ## Quick Start
 

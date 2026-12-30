@@ -962,6 +962,11 @@ struct Dx12Runtime {
 /// Held while a software device executes a command list. D3D12 allows queues to execute at the
 /// same time, but WARP then crashes on its worker threads when the queues belong to different
 /// devices of one process, so those take turns. Hardware devices never take this lock.
+///
+/// It is not enough for devices used from several threads: the WARP of Windows (10.0.26100) also
+/// compiles shaders on its threads after a call has returned, and crashes when devices do so at
+/// once, whatever is locked here. Microsoft's newer one (NuGet `Microsoft.Direct3D.WARP`, tried
+/// with 1.0.23) does not; its `d3d10warp.dll` is used if it is next to the program.
 static WARP_EXECUTION: Mutex<()> = Mutex::new(());
 
 /// Descriptors of the render targets or the depth buffers of texture views. They live as long as

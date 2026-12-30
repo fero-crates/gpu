@@ -50,11 +50,13 @@ jobs:
           FERO_GPU_REQUIRE_DEVICE: "1"
         run: fero test --check -D warnings
 
+      # One test at a time: the WARP of Windows crashes when devices compile shaders at once
+      # (WARP_EXECUTION in src/hal/dx12.fr).
       - name: Run GPU tests (Windows DX12 WARP)
         if: runner.os == 'Windows'
         env:
           FERO_GPU_REQUIRE_DEVICE: "1"
-        run: fero test --check -D warnings
+        run: fero test --check -D warnings -- --test-threads=1
 
       - name: Run GPU tests (macOS Metal)
         if: runner.os == 'macOS'
