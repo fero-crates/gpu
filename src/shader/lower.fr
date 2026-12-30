@@ -1979,7 +1979,7 @@ impl Lowering {
         }
         let length = vec_size(&b.ty)
             .or_else(|| mat_size(&b.ty).map(|m| m.0))
-            .or(array_len(&b.ty));
+            .or_else(|| array_len(&b.ty));
         if let Some(Val::Int(n)) = i.val {
             if n < 0 || length.is_some_and(|len| n >= len as i64) {
                 return self.err(

@@ -673,8 +673,7 @@ fn io_var(
         interpolate: attrs
             .iter()
             .find(|a| a.name == "interpolate")
-            .map(|a| a.args.clone())
-            .unwrap_or_default(),
+            .map_or_default(|a| a.args.clone()),
         param,
         field: field.map(|f| f.to_string()),
     })

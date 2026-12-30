@@ -1130,7 +1130,7 @@ fn check_binding(binding: u32, ty: &BindingType, resource: &BindingResource) -> 
             },
         ) => {
             check_usage(buffer, *ty)?;
-            let len = size.unwrap_or(buffer.size.saturating_sub(*offset));
+            let len = size.unwrap_or_else(|| buffer.size.saturating_sub(*offset));
             if len == 0 || !check::range_ok(*offset, len, buffer.size) {
                 return fail(
                     &format!(

@@ -874,11 +874,7 @@ impl Msl<'_> {
         let _ = writeln!(out, "    {} _wgsl_r = {};", ret_ty, call);
         let _ = writeln!(out, "    {} _wgsl_o;", ret);
         for v in outputs.iter() {
-            let part = v
-                .field
-                .as_ref()
-                .map(|x| format!(".{}", x))
-                .unwrap_or_default();
+            let part = v.field.as_ref().map_or_default(|x| format!(".{}", x));
             let _ = writeln!(out, "    _wgsl_o.{} = _wgsl_r{};", v.name, part);
         }
         out.push_str("    return _wgsl_o;\n}\n");

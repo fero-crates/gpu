@@ -843,11 +843,7 @@ impl Hlsl<'_> {
         let _ = writeln!(out, "    {} _wgsl_r = {};", hlsl_type(ret_ty)?, call);
         let _ = writeln!(out, "    {} _wgsl_o;", ret);
         for v in outputs.iter() {
-            let part = v
-                .field
-                .as_ref()
-                .map(|x| format!(".{}", x))
-                .unwrap_or_default();
+            let part = v.field.as_ref().map_or_default(|x| format!(".{}", x));
             let _ = writeln!(out, "    _wgsl_o.{} = _wgsl_r{};", v.name, part);
         }
         out.push_str("    return _wgsl_o;\n}\n");
@@ -1088,7 +1084,7 @@ impl Hlsl<'_> {
         let (whole_name, part_name) = (hlsl_type(whole)?, hlsl_type(part)?);
         let name = format!("__fero_set_{}", whole_name);
         let n = vec_size(whole)
-            .or(mat_size(whole).map(|(c, _)| c))
+            .or_else(|| mat_size(whole).map(|(c, _)| c))
             .unwrap_or(1);
         let mut source = format!("void {name}(inout {whole_name} v, uint i, {part_name} x) {{\n");
         source.push_str("    switch (i) {\n");

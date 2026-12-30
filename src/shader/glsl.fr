@@ -833,11 +833,7 @@ impl Glsl<'_> {
             }
         }
         for v in outputs.iter() {
-            let part = v
-                .field
-                .as_ref()
-                .map(|x| format!(".{}", x))
-                .unwrap_or_default();
+            let part = v.field.as_ref().map_or_default(|x| format!(".{}", x));
             let to = match (v.builtin.as_deref(), v.location) {
                 (Some("position"), _) if is_vertex => "gl_Position".to_string(),
                 (Some("frag_depth"), _) => "gl_FragDepth".to_string(),
