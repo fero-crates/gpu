@@ -1,6 +1,8 @@
 //! Windows multi-backend HAL dispatcher supporting both Direct3D 12 (`Backends::DX12`) and
 //! Vulkan 1.1 (`Backends::VULKAN`) on Windows.
 
+use std::sync::{Arc, OnceLock};
+
 use crate::{
     check::ViewRange,
     error::{GpuError, GpuResult},
@@ -17,8 +19,9 @@ use crate::{
 
 #[derive(Clone)]
 pub(crate) struct HalInstance {
-    dx12: Option<dx12::HalInstance>,
-    vulkan: Option<vulkan::HalInstance>,
+    backends: Backends,
+    dx12: Arc<OnceLock<dx12::HalInstance>>,
+    vulkan: Arc<OnceLock<vulkan::HalInstance>>,
 }
 
 #[derive(Clone)]
@@ -105,27 +108,41 @@ pub(crate) enum HalSurfaceTexture {
 
 impl HalInstance {
     pub(crate) fn new(backends: Backends) -> HalInstance {
-        let dx12 = if backends.contains(Backends::DX12) {
-            Some(dx12::HalInstance::new(backends))
-        } else {
-            None
-        };
-        let vulkan = if backends.contains(Backends::VULKAN) {
-            Some(vulkan::HalInstance::new(backends))
-        } else {
-            None
-        };
-        HalInstance { dx12, vulkan }
+        HalInstance {
+            backends,
+            dx12: Arc::new(OnceLock::new()),
+            vulkan: Arc::new(OnceLock::new()),
+        }
+    }
+
+    fn dx12(&self) -> Option<&dx12::HalInstance> {
+        if !self.backends.contains(Backends::DX12) {
+            return None;
+        }
+        Some(
+            self.dx12
+                .get_or_init(|| dx12::HalInstance::new(self.backends)),
+        )
+    }
+
+    fn vulkan(&self) -> Option<&vulkan::HalInstance> {
+        if !self.backends.contains(Backends::VULKAN) {
+            return None;
+        }
+        Some(
+            self.vulkan
+                .get_or_init(|| vulkan::HalInstance::new(self.backends)),
+        )
     }
 
     pub(crate) fn enumerate_adapters(&self) -> Vec<HalAdapter> {
         let mut out = Vec::new();
-        if let Some(ref d) = self.dx12 {
+        if let Some(d) = self.dx12() {
             for a in d.enumerate_adapters().into_iter() {
                 out.push(HalAdapter::Dx12(a));
             }
         }
-        if let Some(ref v) = self.vulkan {
+        if let Some(v) = self.vulkan() {
             for a in v.enumerate_adapters().into_iter() {
                 out.push(HalAdapter::Vulkan(a));
             }
@@ -143,18 +160,18 @@ impl HalInstance {
     pub(crate) fn request_adapter(&self, options: &RequestAdapterOptions) -> GpuResult<HalAdapter> {
         let prefer_vulkan = Self::prefer_vulkan();
         if prefer_vulkan {
-            if let Some(ref v) = self.vulkan {
+            if let Some(v) = self.vulkan() {
                 if let Ok(a) = v.request_adapter(options) {
                     return Ok(HalAdapter::Vulkan(a));
                 }
             }
         }
-        if let Some(ref d) = self.dx12 {
+        if let Some(d) = self.dx12() {
             if let Ok(a) = d.request_adapter(options) {
                 return Ok(HalAdapter::Dx12(a));
             }
         }
-        if let Some(ref v) = self.vulkan {
+        if let Some(v) = self.vulkan() {
             if let Ok(a) = v.request_adapter(options) {
                 return Ok(HalAdapter::Vulkan(a));
             }
@@ -166,18 +183,18 @@ impl HalInstance {
 
     pub(crate) fn create_surface(&self, target: SurfaceTarget) -> GpuResult<HalSurface> {
         if Self::prefer_vulkan() {
-            if let Some(ref v) = self.vulkan {
+            if let Some(v) = self.vulkan() {
                 if let Ok(s) = v.create_surface(target) {
                     return Ok(HalSurface::Vulkan(s));
                 }
             }
         }
-        if let Some(ref d) = self.dx12 {
+        if let Some(d) = self.dx12() {
             if let Ok(s) = d.create_surface(target) {
                 return Ok(HalSurface::Dx12(s));
             }
         }
-        if let Some(ref v) = self.vulkan {
+        if let Some(v) = self.vulkan() {
             return v.create_surface(target).map(HalSurface::Vulkan);
         }
         Err(GpuError::Unsupported(

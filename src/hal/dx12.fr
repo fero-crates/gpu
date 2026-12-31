@@ -5,8 +5,12 @@ use std::{
     collections::HashMap,
     ffi::CString,
     mem::transmute,
+    path::{Path, PathBuf},
     ptr,
-    sync::{Arc, Mutex},
+    sync::{
+        Arc, Mutex, OnceLock,
+        atomic::{AtomicU64, Ordering},
+    },
 };
 
 use crate::{
@@ -946,6 +950,14 @@ type FnD3dCompile = extern "C" fn(
     *mut ComRaw,
 ) -> HResult;
 
+struct D3dCompilerDll {
+    _dll: WinDll,
+    compile: FnD3dCompile,
+}
+
+unsafe impl Send for D3dCompilerDll {}
+unsafe impl Sync for D3dCompilerDll {}
+
 struct Dx12Runtime {
     /// `FERO_GPU_DEBUG` was set: the D3D12 debug layer is enabled and validation messages are
     /// printed to stderr after every submission.
@@ -953,10 +965,234 @@ struct Dx12Runtime {
     factory: ComPtr,
     create_device: FnCreateDevice,
     serialize_root_sig: FnSerializeRootSig,
-    d3d_compile: Option<FnD3dCompile>,
-    _d3dcompiler: Option<WinDll>,
+    d3d_compiler: OnceLock<Option<D3dCompilerDll>>,
+    shader_cache: Mutex<HashMap<[u8; 32], Arc<Vec<u8>>>>,
+    shader_cache_dir: Option<PathBuf>,
     _dxgi: WinDll,
     _d3d12: WinDll,
+}
+
+const DXBC_CACHE_MAGIC: &[u8; 8] = b"FGDXBC01";
+const DXBC_CACHE_VERSION: &[u8] = b"fero-gpu-dxbc-v1\0";
+static DXBC_TMP_COUNTER: AtomicU64 = AtomicU64::new(0);
+
+/// Pure-Rust SHA-256 (FIPS 180-4) used to key the in-memory and on-disk DXBC shader cache
+/// without adding external dependencies.
+fn sha256(parts: &[&[u8]]) -> [u8; 32] {
+    const K: [u32; 64] = [
+        0x428a2f98, 0x71374491, 0xb5c0fbcf, 0xe9b5dba5, 0x3956c25b, 0x59f111f1, 0x923f82a4,
+        0xab1c5ed5, 0xd807aa98, 0x12835b01, 0x243185be, 0x550c7dc3, 0x72be5d74, 0x80deb1fe,
+        0x9bdc06a7, 0xc19bf174, 0xe49b69c1, 0xefbe4786, 0x0fc19dc6, 0x240ca1cc, 0x2de92c6f,
+        0x4a7484aa, 0x5cb0a9dc, 0x76f988da, 0x983e5152, 0xa831c66d, 0xb00327c8, 0xbf597fc7,
+        0xc6e00bf3, 0xd5a79147, 0x06ca6351, 0x14292967, 0x27b70a85, 0x2e1b2138, 0x4d2c6dfc,
+        0x53380d13, 0x650a7354, 0x766a0abb, 0x81c2c92e, 0x92722c85, 0xa2bfe8a1, 0xa81a664b,
+        0xc24b8b70, 0xc76c51a3, 0xd192e819, 0xd6990624, 0xf40e3585, 0x106aa070, 0x19a4c116,
+        0x1e376c08, 0x2748774c, 0x34b0bcb5, 0x391c0cb3, 0x4ed8aa4a, 0x5b9cca4f, 0x682e6ff3,
+        0x748f82ee, 0x78a5636f, 0x84c87814, 0x8cc70208, 0x90befffa, 0xa4506ceb, 0xbef9a3f7,
+        0xc67178f2,
+    ];
+    let mut h: [u32; 8] = [
+        0x6a09e667, 0xbb67ae85, 0x3c6ef372, 0xa54ff53a, 0x510e527f, 0x9b05688c, 0x1f83d9ab,
+        0x5be0cd19,
+    ];
+    let mut buf = [0u8; 64];
+    let mut buf_len = 0usize;
+    let mut total_bytes: u64 = 0;
+
+    let compress = |h: &mut [u32; 8], block: &[u8; 64]| {
+        let mut w = [0u32; 64];
+        for i in 0..16 {
+            w[i] = u32::from_be_bytes([
+                block[i * 4],
+                block[i * 4 + 1],
+                block[i * 4 + 2],
+                block[i * 4 + 3],
+            ]);
+        }
+        for i in 16..64 {
+            let s0 = w[i - 15].rotate_right(7) ^ w[i - 15].rotate_right(18) ^ (w[i - 15] >> 3);
+            let s1 = w[i - 2].rotate_right(17) ^ w[i - 2].rotate_right(19) ^ (w[i - 2] >> 10);
+            w[i] = w[i - 16]
+                .wrapping_add(s0)
+                .wrapping_add(w[i - 7])
+                .wrapping_add(s1);
+        }
+        let [mut a, mut b, mut c, mut d, mut e, mut f, mut g, mut hh] = *h;
+        for i in 0..64 {
+            let s1 = e.rotate_right(6) ^ e.rotate_right(11) ^ e.rotate_right(25);
+            let ch = (e & f) ^ ((!e) & g);
+            let t1 = hh
+                .wrapping_add(s1)
+                .wrapping_add(ch)
+                .wrapping_add(K[i])
+                .wrapping_add(w[i]);
+            let s0 = a.rotate_right(2) ^ a.rotate_right(13) ^ a.rotate_right(22);
+            let maj = (a & b) ^ (a & c) ^ (b & c);
+            let t2 = s0.wrapping_add(maj);
+            hh = g;
+            g = f;
+            f = e;
+            e = d.wrapping_add(t1);
+            d = c;
+            c = b;
+            b = a;
+            a = t1.wrapping_add(t2);
+        }
+        h[0] = h[0].wrapping_add(a);
+        h[1] = h[1].wrapping_add(b);
+        h[2] = h[2].wrapping_add(c);
+        h[3] = h[3].wrapping_add(d);
+        h[4] = h[4].wrapping_add(e);
+        h[5] = h[5].wrapping_add(f);
+        h[6] = h[6].wrapping_add(g);
+        h[7] = h[7].wrapping_add(hh);
+    };
+
+    for &part in parts {
+        total_bytes = total_bytes.wrapping_add(part.len() as u64);
+        let mut idx = 0usize;
+        if buf_len > 0 {
+            let take = (64 - buf_len).min(part.len());
+            buf[buf_len..buf_len + take].copy_from_slice(&part[..take]);
+            buf_len += take;
+            idx += take;
+            if buf_len == 64 {
+                compress(&mut h, &buf);
+                buf_len = 0;
+            }
+        }
+        while idx + 64 <= part.len() {
+            let mut block = [0u8; 64];
+            block.copy_from_slice(&part[idx..idx + 64]);
+            compress(&mut h, &block);
+            idx += 64;
+        }
+        if idx < part.len() {
+            let rem = part.len() - idx;
+            buf[..rem].copy_from_slice(&part[idx..]);
+            buf_len = rem;
+        }
+    }
+
+    let bit_len = total_bytes.wrapping_mul(8);
+    buf[buf_len] = 0x80;
+    buf_len += 1;
+    if buf_len > 56 {
+        buf[buf_len..64].fill(0);
+        compress(&mut h, &buf);
+        buf_len = 0;
+    }
+    buf[buf_len..56].fill(0);
+    buf[56..64].copy_from_slice(&bit_len.to_be_bytes());
+    compress(&mut h, &buf);
+
+    let mut out = [0u8; 32];
+    for i in 0..8 {
+        out[i * 4..i * 4 + 4].copy_from_slice(&h[i].to_be_bytes());
+    }
+    out
+}
+
+fn dxbc_cache_key(hlsl: &str, entry: &str, target: &str, flags: u32) -> [u8; 32] {
+    let flags_b = flags.to_le_bytes();
+    let t_len = (target.len() as u64).to_le_bytes();
+    let e_len = (entry.len() as u64).to_le_bytes();
+    let h_len = (hlsl.len() as u64).to_le_bytes();
+    sha256(&[
+        DXBC_CACHE_VERSION,
+        &flags_b,
+        &t_len,
+        target.as_bytes(),
+        &e_len,
+        entry.as_bytes(),
+        &h_len,
+        hlsl.as_bytes(),
+    ])
+}
+
+fn hex_key(key: &[u8; 32]) -> String {
+    const HEX: &[u8; 16] = b"0123456789abcdef";
+    let mut s = String::with_capacity(64);
+    for &b in key.iter() {
+        s.push(HEX[(b >> 4) as usize] as char);
+        s.push(HEX[(b & 0x0f) as usize] as char);
+    }
+    s
+}
+
+fn default_dxbc_cache_dir() -> Option<PathBuf> {
+    if std::env::var_os("FERO_GPU_NO_SHADER_CACHE").is_some() {
+        return None;
+    }
+    if let Some(custom) = std::env::var_os("FERO_GPU_SHADER_CACHE_DIR") {
+        if !custom.is_empty() {
+            return Some(PathBuf::from(custom));
+        }
+    }
+    if let Some(local) = std::env::var_os("LOCALAPPDATA") {
+        if !local.is_empty() {
+            return Some(PathBuf::from(local).join("fero-gpu").join("dxbc-v1"));
+        }
+    }
+    Some(std::env::temp_dir().join("fero-gpu").join("dxbc-v1"))
+}
+
+fn read_dxbc_cache(dir: &Path, key: &[u8; 32]) -> Option<Vec<u8>> {
+    let path = dir.join(format!("{}.dxbc", hex_key(key)));
+    let raw = std::fs::read(&path).ok()?;
+    const HDR: usize = 8 + 32 + 4;
+    if raw.len() <= HDR || &raw[..8] != DXBC_CACHE_MAGIC || &raw[8..40] != key {
+        return None;
+    }
+    let payload_len = u32::from_le_bytes([raw[40], raw[41], raw[42], raw[43]]) as usize;
+    if payload_len == 0 || raw.len() != HDR + payload_len {
+        return None;
+    }
+    Some(raw[HDR..].to_vec())
+}
+
+fn write_dxbc_cache(dir: &Path, key: &[u8; 32], dxbc: &[u8]) {
+    if dxbc.is_empty() || dxbc.len() > (u32::MAX as usize) {
+        return;
+    }
+    if std::fs::create_dir_all(dir).is_err() {
+        return;
+    }
+    let hex = hex_key(key);
+    let seq = DXBC_TMP_COUNTER.fetch_add(1, Ordering::Relaxed);
+    let tmp = dir.join(format!("{}.{}.{}.tmp", hex, std::process::id(), seq));
+    let dst = dir.join(format!("{}.dxbc", hex));
+    let mut buf = Vec::with_capacity(8 + 32 + 4 + dxbc.len());
+    buf.extend_from_slice(DXBC_CACHE_MAGIC);
+    buf.extend_from_slice(key);
+    buf.extend_from_slice(&(dxbc.len() as u32).to_le_bytes());
+    buf.extend_from_slice(dxbc);
+    if std::fs::write(&tmp, &buf).is_ok() {
+        if std::fs::rename(&tmp, &dst).is_err() {
+            let _ = std::fs::remove_file(&tmp);
+        }
+    } else {
+        let _ = std::fs::remove_file(&tmp);
+    }
+}
+
+impl Dx12Runtime {
+    fn d3d_compile(&self) -> Option<FnD3dCompile> {
+        self.d3d_compiler
+            .get_or_init(|| unsafe {
+                let dll = WinDll::load(b"d3dcompiler_47.dll\0")?;
+                let sym = dll.sym(b"D3DCompile\0");
+                if sym.is_null() {
+                    return None;
+                }
+                Some(D3dCompilerDll {
+                    _dll: dll,
+                    compile: transmute(sym),
+                })
+            })
+            .as_ref()
+            .map(|c| c.compile)
+    }
 }
 
 /// Held while a software device executes a command list. D3D12 allows queues to execute at the
@@ -1109,8 +1345,31 @@ impl Dx12DeviceInner {
         }
     }
 
-    fn compile_hlsl(&self, hlsl: &str, entry: &str, target: &str) -> GpuResult<Vec<u8>> {
-        let compile = self.rt.d3d_compile.ok_or_else(|| {
+    fn compile_hlsl(&self, hlsl: &str, entry: &str, target: &str) -> GpuResult<Arc<Vec<u8>>> {
+        let flags: u32 = 0;
+        let key = dxbc_cache_key(hlsl, entry, target, flags);
+        if let Some(hit) = self
+            .rt
+            .shader_cache
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .get(&key)
+            .cloned()
+        {
+            return Ok(hit);
+        }
+        if let Some(ref dir) = self.rt.shader_cache_dir {
+            if let Some(bytes) = read_dxbc_cache(dir, &key) {
+                let arc = Arc::new(bytes);
+                self.rt
+                    .shader_cache
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .insert(key, arc.clone());
+                return Ok(arc);
+            }
+        }
+        let compile = self.rt.d3d_compile().ok_or_else(|| {
             GpuError::ShaderCompilation("d3dcompiler_47.dll D3DCompile unavailable".to_string())
         })?;
         let c_entry = CString::new(entry).unwrap_or_else(|_| CString::new("main").unwrap());
@@ -1125,7 +1384,7 @@ impl Dx12DeviceInner {
             ptr::null(),
             c_entry.as_ptr(),
             c_target.as_ptr(),
-            0,
+            flags,
             0,
             &mut code_blob as *mut ComRaw,
             &mut err_blob as *mut ComRaw,
@@ -1153,7 +1412,16 @@ impl Dx12DeviceInner {
         }
         let code_guard = ComPtr::from_owned(code_blob);
         let bytes = unsafe { d3d_blob_bytes(code_guard.raw()) };
-        Ok(bytes)
+        if let Some(ref dir) = self.rt.shader_cache_dir {
+            write_dxbc_cache(dir, &key, &bytes);
+        }
+        let arc = Arc::new(bytes);
+        self.rt
+            .shader_cache
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .insert(key, arc.clone());
+        Ok(arc)
     }
 
     fn create_root_signature(
@@ -1607,7 +1875,6 @@ impl HalInstance {
                 .ok_or_else(|| GpuError::NoAdapter("failed to load d3d12.dll".to_string()))?;
             let dxgi = WinDll::load(b"dxgi.dll\0")
                 .ok_or_else(|| GpuError::NoAdapter("failed to load dxgi.dll".to_string()))?;
-            let d3dcompiler = WinDll::load(b"d3dcompiler_47.dll\0");
 
             // Opt-in D3D12 debug layer (must be enabled before the device is created).
             let debug = std::env::var_os("FERO_GPU_DEBUG").is_some();
@@ -1658,27 +1925,16 @@ impl HalInstance {
                 ));
             }
 
-            let d3d_compile = match d3dcompiler {
-                Some(ref dll) => {
-                    let p = dll.sym(b"D3DCompile\0");
-                    if p.is_null() {
-                        None
-                    } else {
-                        Some(transmute(p))
-                    }
-                }
-                None => None,
-            };
-
             Ok(Arc::new(Dx12Runtime {
                 debug,
                 _d3d12: d3d12,
                 _dxgi: dxgi,
-                _d3dcompiler: d3dcompiler,
                 factory: ComPtr::from_owned(factory_raw),
                 create_device: transmute(cd_ptr),
                 serialize_root_sig: transmute(srs_ptr),
-                d3d_compile,
+                d3d_compiler: OnceLock::new(),
+                shader_cache: Mutex::new(HashMap::new()),
+                shader_cache_dir: default_dxbc_cache_dir(),
             }))
         }
     }
@@ -5179,5 +5435,62 @@ mod tests {
         assert!(!rows(512, 256, 3, (4, 3, 2)).is_direct());
         assert!(rows(512, 256, 4, (4, 3, 2)).is_direct());
         assert!(!rows(256, 256, 4, (4, 3, 1)).is_direct());
+    }
+
+    #[test]
+    fn sha256_known_vectors() {
+        assert_eq!(
+            hex_key(&sha256(&[])),
+            "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
+        );
+        assert_eq!(
+            hex_key(&sha256(&[b"abc"])),
+            "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad"
+        );
+        assert_eq!(
+            hex_key(&sha256(&[
+                b"abcdbcdecdefdefgefghfghighijhijk",
+                b"ijkljklmklmnlmnomnopnopq"
+            ])),
+            "248d6a61d20638b8e5c026930c3e6039a33ce45964ff2167f6ecedd419db06c1"
+        );
+    }
+
+    #[test]
+    fn dxbc_disk_cache_round_trip_and_corruption_rejection() {
+        let dir = std::env::temp_dir().join(
+            format!(
+            "fero_gpu_dxbc_cache_test_{}",
+            std::process::id()
+        ),
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+
+        let k1 = dxbc_cache_key("float4 main():SV_Target{return 1;}", "main", "ps_5_1", 0);
+        let k2 = dxbc_cache_key("float4 main():SV_Target{return 1;}", "main", "vs_5_1", 0);
+        let k3 = dxbc_cache_key("float4 main():SV_Target{return 1;}", "main", "ps_5_1", 1);
+        assert_ne!(k1, k2);
+        assert_ne!(k1, k3);
+        assert_eq!(read_dxbc_cache(&dir, &k1), None);
+
+        let payload = vec![0x44, 0x58, 0x42, 0x43, 1, 2, 3, 4, 5];
+        write_dxbc_cache(&dir, &k1, &payload);
+        assert_eq!(read_dxbc_cache(&dir, &k1), Some(payload.clone()));
+
+        // Truncated file is cleanly ignored.
+        let path = dir.join(format!("{}.dxbc", hex_key(&k1)));
+        let mut raw = std::fs::read(&path).unwrap();
+        raw.pop();
+        std::fs::write(&path, &raw).unwrap();
+        assert_eq!(read_dxbc_cache(&dir, &k1), None);
+
+        // Wrong magic is cleanly ignored.
+        write_dxbc_cache(&dir, &k1, &payload);
+        let mut raw = std::fs::read(&path).unwrap();
+        raw[0] = b'X';
+        std::fs::write(&path, &raw).unwrap();
+        assert_eq!(read_dxbc_cache(&dir, &k1), None);
+
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

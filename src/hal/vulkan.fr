@@ -4254,9 +4254,7 @@ impl HalDevice {
             .create_compute_pipelines
             .ok_or_else(|| missing("vkCreateComputePipelines"))?;
         let auto_bindings = if desc.layout.is_none() {
-            vk_shader(&desc.module.inner)
-                .map(|s| s.inner.bindings.clone())
-                .unwrap_or_default()
+            vk_shader(&desc.module.inner).map_or_default(|s| s.inner.bindings.clone())
         } else {
             Vec::new()
         };
